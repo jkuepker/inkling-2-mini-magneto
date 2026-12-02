@@ -1,0 +1,1134 @@
+// src/model/engine.cpp — Top-level `InklingEngine` and `Engine::create` connecting
+// `HipDevice`, `DynamoWeightsVram`, `DeviceArena`, `KVCacheManager`, `KernelRegistry`,
+// `InklingGraph`, `ContinuousBatchScheduler`, `SuffixAutomaton`, optional `JsonSchemaGrammar`,
+// and live `PrometheusSnapshot` / `SlotStatus` / `ServerInfo` telemetry.
+
+#include "dflash_drafter.hpp"
+#include "inkling_graph.hpp"
+#include "magneto/engine.hpp"
+#include "magneto/tokenizer.hpp"
+
+#include "../cache/cache_internal.hpp"
+#include "../cache/scheduler.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace magneto {
+
+// ============================================================================
+// AdaptiveSpecState (`cut(r) = clamp(1.34 * sqrt(r), 0.30, 0.80)`)
+// ============================================================================
+void AdaptiveSpecState::update(uint32_t verify_rows, double verify_ms) noexcept {
+    if (verify_rows == 0 || verify_ms <= 0.0 || !std::isfinite(verify_ms)) return;
+    constexpr double kAlpha = 0.15;
+    if (verify_rows == 1u) {
+        if (samples == 0) {
+            t1_ms_ema = verify_ms;
+        } else {
+            t1_ms_ema = (1.0 - kAlpha) * t1_ms_ema + kAlpha * verify_ms;
+        }
+        ++samples;
+        return;
+    }
+
+    if (t1_ms_ema > 0.0) {
+        const double ratio = verify_ms / t1_ms_ema;
+        const double inst_slope = std::clamp(
+            (ratio - 1.0) / static_cast<double>(verify_rows - 1u), 0.01, 1.0);
+        if (samples == 0) {
+            row_slope_r = inst_slope;
+        } else {
+            row_slope_r = (1.0 - kAlpha) * row_slope_r + kAlpha * inst_slope;
+        }
+        current_cut = std::clamp(
+            1.34f * std::sqrt(static_cast<float>(row_slope_r)), 0.30f, 0.80f);
+        ++samples;
+    }
+}
+
+float AdaptiveSpecState::recommended_cut(const SpecConfig& cfg) const noexcept {
+    if (!cfg.adaptive_cut) {
+        return cfg.fixed_cut;
+    }
+    return std::clamp(current_cut, 0.30f, 0.80f);
+}
+
+// ============================================================================
+// InklingEngine Implementation
+// ============================================================================
+namespace {
+
+bool is_valid_dflash_dir(const std::filesystem::path& p) noexcept {
+    std::error_code ec;
+    return !p.empty() &&
+           std::filesystem::exists(p / "config.json", ec) &&
+           std::filesystem::exists(p / "model.safetensors", ec);
+}
+
+std::string resolve_dflash_model_dir(const EngineConfig& cfg) {
+    if (!cfg.dflash_model_dir.empty()) {
+        return cfg.dflash_model_dir;
+    }
+    const bool wants_dflash =
+        (cfg.spec.mode == SpecMode::DFlash2 ||
+         cfg.spec.mode == SpecMode::DFlash2Tree ||
+         cfg.spec.mode == SpecMode::Cascade);
+    if (!wants_dflash) {
+        return {};
+    }
+    if (const char* env = std::getenv("MAGNETO_DFLASH_DIR"); env != nullptr && env[0] != '\0') {
+        if (is_valid_dflash_dir(env)) return std::string(env);
+    }
+    if (!cfg.model_path.empty()) {
+        const auto sib = std::filesystem::path(cfg.model_path).parent_path() / "dflash2-nvfp4-qat";
+        if (is_valid_dflash_dir(sib)) return sib.string();
+    }
+    static constexpr const char* kDefaults[] = {
+        "/models/magneto/weights/dflash2-nvfp4-qat",
+        "/data/models/magneto/weights/dflash2-nvfp4-qat",
+        "weights/dflash2-nvfp4-qat",
+    };
+    for (const char* c : kDefaults) {
+        if (is_valid_dflash_dir(c)) return std::string(c);
+    }
+    return {};
+}
+
+class InklingEngine final : public Engine {
+public:
+    struct OwnedDeps {
+        std::unique_ptr<HipDevice>         device;
+        std::unique_ptr<DeviceArena>       arena;
+        std::unique_ptr<DynamoWeightsVram> weights;
+        std::unique_ptr<KVCacheManager>    kv_mgr;
+        std::unique_ptr<KernelRegistry>    kernels;
+        std::unique_ptr<DFlash2Drafter>    dflash;
+        std::unique_ptr<Tokenizer>         tokenizer;
+    };
+
+    InklingEngine(EngineConfig cfg, OwnedDeps deps)
+        : cfg_(std::move(cfg)),
+          deps_(std::move(deps)),
+          runtime_spec_enabled_(cfg_.spec.mode != SpecMode::Off) {}
+
+    ~InklingEngine() override {
+        stop();
+    }
+
+    Status init() {
+        // Wire discrete-VRAM GPU ring snapshot unroll/reroll hooks into KVCacheManager.
+        wire_kv_ring_transfer_hooks(*deps_.kv_mgr, *deps_.kernels);
+
+        graph_ = std::make_unique<InklingGraph>(
+            cfg_, *deps_.weights, *deps_.device,
+            deps_.device->compute_stream(), *deps_.kernels,
+            *deps_.kv_mgr, *deps_.arena);
+        Status st = graph_->init();
+        if (!st.ok()) return st;
+
+        if (deps_.dflash && deps_.dflash->is_ready()) {
+            st = graph_->attach_dflash(deps_.dflash.get());
+            if (!st.ok()) return st;
+            graph_->set_dflash_ingest_enabled(runtime_spec_enabled_.load(std::memory_order_relaxed));
+        }
+
+        scheduler_ = std::make_unique<cache::ContinuousBatchScheduler>(
+            cfg_, *deps_.kv_mgr, deps_.device->compute_stream());
+
+        const uint32_t max_seqs = std::max<uint32_t>(1u, cfg_.max_num_seqs);
+        sidecars_.resize(max_seqs);
+        const size_t grammar_words = (kVocabSizeReal + 31u) / 32u;
+        for (auto& sc : sidecars_) {
+            sc.suffix = SuffixAutomaton::create(
+                cfg_.spec.suffix_min_ngram,
+                cfg_.spec.suffix_confident_match,
+                cfg_.spec.suffix_max_k,
+                cfg_.spec.suffix_cooldown_steps);
+            sc.grammar_bitset.assign(grammar_words, 0xFFFFFFFFu);
+        }
+
+        // Populate redacted ServerInfo metadata
+        const auto& caps = deps_.device->caps();
+        const auto& mcfg = deps_.weights->config();
+        server_info_.model_id           = cfg_.served_model_name;
+        server_info_.model_root         = std::filesystem::path(cfg_.model_path).parent_path().string();
+        server_info_.git_sha            = "magneto-dev";
+        server_info_.system_fingerprint = build_system_fingerprint(mcfg, cfg_, server_info_.git_sha);
+        server_info_.device_name        = caps.name;
+        server_info_.gcn_arch           = caps.gcn_arch_name;
+        server_info_.weight_tier        = weight_tier_name(mcfg.weight_tier);
+        server_info_.draft_tier         = draft_tier_name(mcfg.draft_tier);
+        server_info_.kv_dtype           = kv_dtype_name(cfg_.kv_dtype);
+        server_info_.spec_mode          = spec_mode_name(cfg_.spec.mode);
+        server_info_.dflash_model       = cfg_.dflash_model_dir;
+        server_info_.dflash_prec        = (deps_.dflash && deps_.dflash->is_ready())
+                                              ? (deps_.dflash->loaded_nvfp4_qat() ? "nvfp4_qat" : "bf16")
+                                              : "";
+        server_info_.max_model_len      = cfg_.max_model_len;
+        server_info_.max_num_seqs       = cfg_.max_num_seqs;
+        server_info_.prefill_chunk      = cfg_.prefill_chunk;
+        server_info_.busy_chunk         = cfg_.busy_chunk;
+        server_info_.spec_max_k         = cfg_.spec.max_draft_k;
+        server_info_.device_id          = caps.device_id;
+        server_info_.hip_graphs_enabled = cfg_.use_hip_graphs;
+        server_info_.ssd_cache_on       = !cfg_.ssd_cache_dir.empty();
+
+        ready_.store(true, std::memory_order_release);
+        return Status::Ok();
+    }
+
+    Status start() override {
+        std::lock_guard<std::mutex> lk(life_mu_);
+        if (running_.load(std::memory_order_acquire)) {
+            return Status::Ok();
+        }
+        stop_requested_.store(false, std::memory_order_release);
+        running_.store(true, std::memory_order_release);
+        worker_ = std::thread(&InklingEngine::worker_loop, this);
+        return Status::Ok();
+    }
+
+    void stop() override {
+        {
+            std::lock_guard<std::mutex> lk(life_mu_);
+            if (!running_.load(std::memory_order_acquire)) {
+                return;
+            }
+            stop_requested_.store(true, std::memory_order_release);
+        }
+        wake_cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        running_.store(false, std::memory_order_release);
+
+        // Fail any unserved synchronous prompt_logprobs jobs cleanly
+        {
+            std::lock_guard<std::mutex> lk(wake_mu_);
+            while (!plp_jobs_.empty()) {
+                auto job = std::move(plp_jobs_.front());
+                plp_jobs_.pop_front();
+                job->done.set_value(Status::Err(ErrorCode::Cancelled, "Engine stopped"));
+            }
+        }
+
+        if (deps_.kv_mgr) {
+            cache::flush_kv_cache_async_writes(*deps_.kv_mgr);
+        }
+    }
+
+    bool is_ready() const noexcept override {
+        return ready_.load(std::memory_order_acquire);
+    }
+
+    Status submit(GenerationRequest req, TokenCallback on_event) override {
+        if (!ready_.load(std::memory_order_acquire)) {
+            return Status::Err(ErrorCode::Busy, "Engine not ready");
+        }
+        if (req.request_id == 0) {
+            req.request_id = next_internal_req_id_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!req.cancel_flag) {
+            req.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        }
+
+        const uint64_t rid = req.request_id;
+        auto cancel_flag         = req.cancel_flag;
+        auto delivered_terminal  = std::make_shared<std::atomic<bool>>(false);
+        auto early_tok0_emitted  = std::make_shared<std::atomic<bool>>(false);
+        auto deferred_prefill_us = std::make_shared<std::atomic<uint64_t>>(0);
+
+        RequestMeta meta{};
+        meta.sampling            = req.sampling;
+        meta.json_schema         = req.json_schema;
+        meta.cancel_flag         = cancel_flag;
+        meta.delivered_terminal  = delivered_terminal;
+        meta.early_tok0_emitted  = early_tok0_emitted;
+        meta.deferred_prefill_us = deferred_prefill_us;
+        meta.raw_callback        = on_event;
+
+        {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            request_meta_[rid] = std::move(meta);
+        }
+
+        TokenCallback wrapped_cb = [this, rid, delivered_terminal, early_tok0_emitted,
+                                    deferred_prefill_us, cb = std::move(on_event)](
+                                       const TokenStreamEvent& ev) {
+            const bool dedup_tok0 = !ev.token_ids.empty() &&
+                                    early_tok0_emitted->exchange(false, std::memory_order_acq_rel);
+            const bool is_terminal = (ev.finish_reason != FinishReason::None);
+            if (is_terminal) {
+                if (delivered_terminal->exchange(true, std::memory_order_acq_rel)) {
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(meta_mu_);
+                    request_meta_.erase(rid);
+                }
+            }
+            if (!cb) return;
+
+            if (!dedup_tok0 && !is_terminal) {
+                cb(ev);
+                return;
+            }
+
+            TokenStreamEvent out_ev = ev;
+            if (dedup_tok0 && !out_ev.token_ids.empty()) {
+                out_ev.token_ids.erase(out_ev.token_ids.begin());
+            }
+            if (out_ev.token_ids.empty() && !is_terminal) {
+                return;
+            }
+            if (is_terminal) {
+                const double def_ms =
+                    static_cast<double>(deferred_prefill_us->load(std::memory_order_acquire)) * 1e-3;
+                if (def_ms > 0.0 && out_ev.metrics.prompt_ms > def_ms) {
+                    out_ev.metrics.prompt_ms -= def_ms;
+                }
+            }
+            cb(out_ev);
+        };
+
+        Status st = scheduler_->enqueue(std::move(req), std::move(wrapped_cb));
+        if (!st.ok()) {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            request_meta_.erase(rid);
+            return st;
+        }
+
+        wake_cv_.notify_one();
+        return Status::Ok();
+    }
+
+    Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens,
+                                uint32_t top_k,
+                                PromptLogprobsResult* out) override {
+        if (!ready_.load(std::memory_order_acquire)) {
+            return Status::Err(ErrorCode::Busy, "Engine not ready");
+        }
+        if (out == nullptr || prompt_tokens.empty()) {
+            return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: invalid args");
+        }
+
+        // If worker thread is active, route through it to serialize GPU stream & DeviceArena cleanly.
+        if (running_.load(std::memory_order_acquire)) {
+            auto job = std::make_shared<PromptLogprobsJob>();
+            job->prompt_tokens = &prompt_tokens;
+            job->top_k         = top_k;
+            job->out           = out;
+            auto fut = job->done.get_future();
+            {
+                std::lock_guard<std::mutex> lk(wake_mu_);
+                plp_jobs_.push_back(job);
+            }
+            wake_cv_.notify_one();
+            return fut.get();
+        }
+
+        std::lock_guard<std::mutex> glk(gpu_mu_);
+        return execute_prompt_logprobs_locked(prompt_tokens, top_k, out);
+    }
+
+    Status set_runtime_ab_flags(bool spec_enabled,
+                                bool head_screen_enabled,
+                                float cut_override) override {
+        runtime_spec_enabled_.store(spec_enabled, std::memory_order_relaxed);
+        runtime_cut_override_.store(cut_override, std::memory_order_relaxed);
+        if (graph_) {
+            graph_->set_head_screen_enabled(head_screen_enabled);
+            graph_->set_dflash_ingest_enabled(spec_enabled);
+        }
+        return Status::Ok();
+    }
+
+    PrometheusSnapshot metrics_snapshot() const override {
+        PrometheusSnapshot snap = scheduler_->metrics_snapshot();
+        snap.spec_enabled = runtime_spec_enabled_.load(std::memory_order_relaxed);
+        HipMemInfo mi{};
+        if (deps_.device && deps_.device->mem_info(&mi).ok()) {
+            snap.vram_used_bytes = (mi.total_bytes >= mi.free_bytes)
+                                       ? (mi.total_bytes - mi.free_bytes)
+                                       : mi.allocated_by_engine_bytes;
+            snap.vram_total_bytes = mi.total_bytes;
+        }
+        if (graph_) {
+            snap.hip_graph_hits_total   = graph_->graph_cache_hits();
+            snap.hip_graph_misses_total = graph_->graph_cache_misses();
+        }
+        return snap;
+    }
+
+    std::vector<SlotStatus> slots_status() const override {
+        return scheduler_->slots_status();
+    }
+
+    ServerInfo server_info() const override {
+        return server_info_;
+    }
+
+private:
+    struct RequestMeta {
+        SamplingParams                         sampling{};
+        std::string                            json_schema;
+        std::shared_ptr<std::atomic<bool>>     cancel_flag;
+        std::shared_ptr<std::atomic<bool>>     delivered_terminal;
+        std::shared_ptr<std::atomic<bool>>     early_tok0_emitted;
+        std::shared_ptr<std::atomic<uint64_t>> deferred_prefill_us;
+        TokenCallback                          raw_callback;
+    };
+
+    static void early_emit_first_token(const RequestMeta& meta, int32_t tok) {
+        if (tok < 0 || meta.sampling.max_tokens == 0u || !meta.raw_callback ||
+            !meta.early_tok0_emitted) {
+            return;
+        }
+        if (meta.cancel_flag && meta.cancel_flag->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (meta.delivered_terminal && meta.delivered_terminal->load(std::memory_order_acquire)) {
+            return;
+        }
+        meta.early_tok0_emitted->store(true, std::memory_order_release);
+        TokenStreamEvent ev{};
+        ev.token_ids.push_back(tok);
+        ev.finish_reason = FinishReason::None;
+        meta.raw_callback(ev);
+    }
+
+    struct SlotSidecar {
+        uint32_t                               bound_seq_id     = 0;
+        uint32_t                               generated_tokens = 0;
+        bool                                   prompt_ingested  = false;
+        bool                                   dflash_desynced  = false;
+        std::unique_ptr<SuffixAutomaton>       suffix;
+        std::unique_ptr<JsonSchemaGrammar>     grammar;
+        std::unique_ptr<ReasoningStreamParser> reasoning;
+        std::vector<uint32_t>                  grammar_bitset;
+        bool                                   has_grammar      = false;
+    };
+
+    struct PromptLogprobsJob {
+        const std::vector<int32_t>* prompt_tokens = nullptr;
+        uint32_t                    top_k         = 20;
+        PromptLogprobsResult*       out           = nullptr;
+        std::promise<Status>        done;
+    };
+
+    void ensure_sidecar_bound(SlotSidecar& sc, uint32_t seq_id, const RequestMeta& meta) {
+        if (sc.bound_seq_id == seq_id) return;
+        sc.bound_seq_id     = seq_id;
+        sc.generated_tokens = 0;
+        sc.prompt_ingested  = false;
+        sc.dflash_desynced  = false;
+        sc.has_grammar      = false;
+        sc.grammar.reset();
+        sc.reasoning.reset();
+        if (sc.suffix) sc.suffix->reset();
+
+        if (!meta.json_schema.empty() && deps_.tokenizer != nullptr) {
+            std::unique_ptr<JsonSchemaGrammar> g;
+            if (JsonSchemaGrammar::compile(*deps_.tokenizer, meta.json_schema, &g).ok() && g) {
+                sc.grammar   = std::move(g);
+                sc.reasoning = ReasoningStreamParser::create(*deps_.tokenizer);
+                sc.has_grammar = true;
+            }
+        }
+    }
+
+    void advance_sidecar_tokens(SlotSidecar& sc, const int32_t* toks, uint32_t count) {
+        if (toks == nullptr || count == 0) return;
+        sc.generated_tokens += count;
+        if (sc.suffix) {
+            sc.suffix->ingest(toks, count);
+        }
+        if (sc.has_grammar && sc.grammar && sc.reasoning) {
+            std::vector<ParsedStreamDelta> deltas;
+            for (uint32_t i = 0; i < count; ++i) {
+                deltas.clear();
+                sc.reasoning->feed(toks[i], &deltas);
+                bool is_content = false;
+                for (const auto& d : deltas) {
+                    if (d.channel == DeltaChannel::Content) {
+                        is_content = true;
+                        break;
+                    }
+                }
+                if (is_content && !sc.grammar->is_terminated()) {
+                    sc.grammar->advance(toks[i]);
+                }
+            }
+        }
+    }
+
+    bool lookup_meta(uint64_t request_id, RequestMeta* out) const {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        auto it = request_meta_.find(request_id);
+        if (it == request_meta_.end()) return false;
+        *out = it->second;
+        return true;
+    }
+
+    void fail_request(uint64_t request_id, const Status& err) {
+        RequestMeta meta{};
+        {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            auto it = request_meta_.find(request_id);
+            if (it == request_meta_.end()) return;
+            meta = std::move(it->second);
+            request_meta_.erase(it);
+        }
+        if (meta.cancel_flag) {
+            meta.cancel_flag->store(true, std::memory_order_release);
+        }
+        if (meta.delivered_terminal &&
+            !meta.delivered_terminal->exchange(true, std::memory_order_acq_rel) &&
+            meta.raw_callback) {
+            TokenStreamEvent ev{};
+            ev.finish_reason = FinishReason::Error;
+            ev.error_message = err.message;
+            meta.raw_callback(ev);
+        }
+    }
+
+    Status execute_prompt_logprobs_locked(const std::vector<int32_t>& prompt_tokens,
+                                          uint32_t top_k,
+                                          PromptLogprobsResult* out) {
+        const uint32_t tmp_seq_id = next_plp_seq_id_.fetch_add(1, std::memory_order_relaxed);
+        SequenceKVState* slot = nullptr;
+        Status st = deps_.kv_mgr->acquire_slot(tmp_seq_id, &slot);
+        if (!st.ok() || slot == nullptr) {
+            return st.ok() ? Status::Err(ErrorCode::Busy, "No free KV slot for prompt_logprobs") : st;
+        }
+        st = graph_->eval_prompt_logprobs(*slot, prompt_tokens, top_k, out);
+        deps_.kv_mgr->release_slot(tmp_seq_id);
+        return st;
+    }
+
+    void worker_loop() {
+        (void)deps_.device->set_current();
+        cache::SchedulerStepPlan plan;
+
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            // 1. Drain any pending synchronous `eval_prompt_logprobs` jobs first
+            std::shared_ptr<PromptLogprobsJob> plp_job;
+            {
+                std::lock_guard<std::mutex> lk(wake_mu_);
+                if (!plp_jobs_.empty()) {
+                    plp_job = std::move(plp_jobs_.front());
+                    plp_jobs_.pop_front();
+                }
+            }
+            if (plp_job) {
+                std::lock_guard<std::mutex> glk(gpu_mu_);
+                Status st = execute_prompt_logprobs_locked(
+                    *plp_job->prompt_tokens, plp_job->top_k, plp_job->out);
+                plp_job->done.set_value(std::move(st));
+                continue;
+            }
+
+            // 2. Schedule next continuous-batching GPU step
+            Status st = scheduler_->schedule_next_step(&plan);
+            if (!st.ok() || plan.empty()) {
+                std::unique_lock<std::mutex> lk(wake_mu_);
+                wake_cv_.wait_for(lk, std::chrono::milliseconds(1), [this]() {
+                    return stop_requested_.load(std::memory_order_acquire) ||
+                           !plp_jobs_.empty() ||
+                           scheduler_->has_work();
+                });
+                continue;
+            }
+
+            std::lock_guard<std::mutex> glk(gpu_mu_);
+            const auto t_step0 = std::chrono::steady_clock::now();
+
+            // 3. Execute scheduled prefill chunks (packed multi-request prefill when >= 2 requests
+            //    are queued, sharing all 48 visits of dense/MoE weights in ONE pass, plus early
+            //    token-0 emission BEFORE deferred DFlash2 prompt ingest & prefix-cache snapshots!).
+            if (!plan.prefill_tasks.empty()) {
+                struct PreparedPrefill {
+                    cache::PrefillTask pt{};
+                    RequestMeta        meta{};
+                    const uint32_t*    gmask_ptr   = nullptr;
+                    size_t             gmask_words = 0u;
+                };
+                std::vector<PreparedPrefill> prepared;
+                prepared.reserve(plan.prefill_tasks.size());
+
+                for (const auto& pt : plan.prefill_tasks) {
+                    if (pt.kv_slot == nullptr || pt.slot_id >= sidecars_.size()) continue;
+                    RequestMeta meta{};
+                    if (!lookup_meta(pt.request_id, &meta)) continue;
+
+                    auto& sc = sidecars_[pt.slot_id];
+                    const bool newly_bound = (sc.bound_seq_id != pt.seq_id);
+                    ensure_sidecar_bound(sc, pt.seq_id, meta);
+
+                    if (newly_bound && deps_.dflash && deps_.dflash->is_ready()) {
+                        const uint32_t win = deps_.dflash->config().sliding_window;
+                        const uint32_t df_lo = (pt.chunk_start > 0u)
+                                                   ? pt.chunk_start
+                                                   : ((pt.prompt_len > win) ? (pt.prompt_len - win) : 0u);
+                        deps_.dflash->reset_slot(pt.kv_slot->slot_index, df_lo);
+                    }
+
+                    const uint32_t* gmask_ptr = nullptr;
+                    size_t gmask_words = 0u;
+                    if (pt.is_final_chunk && sc.has_grammar && sc.grammar && !sc.grammar->is_terminated()) {
+                        sc.grammar->compute_allowed_mask(sc.grammar_bitset.data(), sc.grammar_bitset.size());
+                        gmask_ptr   = sc.grammar_bitset.data();
+                        gmask_words = sc.grammar_bitset.size();
+                    }
+
+                    prepared.push_back(PreparedPrefill{pt, std::move(meta), gmask_ptr, gmask_words});
+                }
+
+                const uint32_t pack_budget = graph_->max_chunk_rows();
+                size_t idx = 0u;
+                while (idx < prepared.size()) {
+                    size_t end = idx;
+                    uint32_t sum_tokens = 0u;
+                    while (end < prepared.size() &&
+                           (end - idx) < InklingGraph::kMaxBatchDecode) {
+                        const uint32_t ct = prepared[end].pt.chunk_tokens;
+                        if (end > idx && (sum_tokens + ct) > pack_budget) break;
+                        if (end == idx && ct > pack_budget) break;
+                        sum_tokens += ct;
+                        ++end;
+                    }
+
+                    const size_t group_n = end - idx;
+                    if (group_n >= 2u) {
+                        std::vector<PackedPrefillItem> items;
+                        items.reserve(group_n);
+                        for (size_t k = idx; k < end; ++k) {
+                            const auto& p = prepared[k];
+                            PackedPrefillItem it{};
+                            it.slot               = p.pt.kv_slot;
+                            it.all_tokens         = p.pt.token_ids;
+                            it.total_len          = p.pt.prompt_len;
+                            it.pos                = p.pt.chunk_start;
+                            it.chunk_len          = p.pt.chunk_tokens;
+                            it.is_final_chunk     = p.pt.is_final_chunk;
+                            it.sampling           = p.meta.sampling;
+                            it.grammar_mask_host  = p.gmask_ptr;
+                            it.grammar_mask_words = p.gmask_words;
+                            it.generated_so_far   = 0u;
+                            items.push_back(it);
+                        }
+
+                        PackedPrefillOutcome pout{};
+                        Status pst = graph_->run_prefill_packed(
+                            items, &pout, /*out_trace=*/nullptr, /*defer_dflash_ingest=*/true);
+                        if (!pst.ok()) {
+                            for (size_t k = idx; k < end; ++k) {
+                                fail_request(prepared[k].pt.request_id, pst);
+                            }
+                            idx = end;
+                            continue;
+                        }
+
+                        // Emit token 0 immediately to all finishing clients BEFORE deferred
+                        // DFlash2 prompt ingest, SuffixAutomaton ingest & prefix-cache snapshots!
+                        for (size_t gi = 0u; gi < group_n; ++gi) {
+                            const auto& p = prepared[idx + gi];
+                            if (p.pt.is_final_chunk && pout.first_tokens[gi] >= 0) {
+                                early_emit_first_token(p.meta, pout.first_tokens[gi]);
+                            }
+                        }
+                        const auto t_post0 = std::chrono::steady_clock::now();
+
+                        for (const auto& df : pout.deferred_dflash) {
+                            if (df.slot == nullptr || df.num_commit == 0u) continue;
+                            bool skip_dead = false;
+                            if (!cfg_.enable_prefix_cache) {
+                                for (size_t gi = 0u; gi < group_n; ++gi) {
+                                    const auto& p = prepared[idx + gi];
+                                    if (p.pt.kv_slot == df.slot && p.pt.is_final_chunk &&
+                                        (p.meta.sampling.max_tokens <= 1u || pout.eos_hits[gi])) {
+                                        skip_dead = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (skip_dead) continue;
+                            Status dst = graph_->ingest_dflash_taps(
+                                *df.slot, df.pos0, df.num_commit, df.tap_row_offset);
+                            if (!dst.ok()) {
+                                for (size_t gi = 0u; gi < group_n; ++gi) {
+                                    if (prepared[idx + gi].pt.kv_slot == df.slot) {
+                                        sidecars_[prepared[idx + gi].pt.slot_id].dflash_desynced = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        for (size_t gi = 0u; gi < group_n; ++gi) {
+                            const auto& p = prepared[idx + gi];
+                            auto& sc = sidecars_[p.pt.slot_id];
+                            const int32_t first_tok = p.pt.is_final_chunk ? pout.first_tokens[gi] : -1;
+                            if (p.pt.is_final_chunk) {
+                                if (sc.suffix && !sc.prompt_ingested &&
+                                    p.pt.token_ids != nullptr && p.pt.prompt_len > 0) {
+                                    sc.suffix->ingest(p.pt.token_ids, p.pt.prompt_len);
+                                    sc.prompt_ingested = true;
+                                }
+                                if (first_tok >= 0) {
+                                    advance_sidecar_tokens(sc, &first_tok, 1u);
+                                }
+                                if (p.meta.deferred_prefill_us) {
+                                    const uint64_t def_us = static_cast<uint64_t>(std::max<int64_t>(
+                                        0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                               std::chrono::steady_clock::now() - t_post0).count()));
+                                    p.meta.deferred_prefill_us->fetch_add(def_us, std::memory_order_relaxed);
+                                }
+                            }
+                            (void)scheduler_->complete_prefill_chunk(
+                                p.pt.slot_id, p.pt.chunk_tokens, first_tok);
+                        }
+                        idx = end;
+                    } else {
+                        const auto& p = prepared[idx];
+                        auto& sc = sidecars_[p.pt.slot_id];
+                        int32_t first_tok = -1;
+                        bool    first_eos = false;
+                        PendingDFlashIngest pend_df{};
+                        Status pst = graph_->run_prefill_step(
+                            *p.pt.kv_slot,
+                            p.pt.token_ids,
+                            p.pt.prompt_len,
+                            p.pt.chunk_start,
+                            p.pt.chunk_tokens,
+                            p.meta.sampling,
+                            p.gmask_ptr,
+                            p.gmask_words,
+                            /*generated_so_far=*/0u,
+                            /*export_taps=*/false,
+                            p.pt.is_final_chunk ? &first_tok : nullptr,
+                            p.pt.is_final_chunk ? &first_eos : nullptr,
+                            /*out_trace=*/nullptr,
+                            /*defer_dflash_ingest=*/true,
+                            &pend_df);
+                        if (!pst.ok()) {
+                            fail_request(p.pt.request_id, pst);
+                            ++idx;
+                            continue;
+                        }
+
+                        // Emit token 0 immediately BEFORE deferred DFlash2 prompt ingest,
+                        // SuffixAutomaton prompt ingest, and synchronous `capture_prompt_snapshot`!
+                        if (p.pt.is_final_chunk && first_tok >= 0) {
+                            early_emit_first_token(p.meta, first_tok);
+                        }
+                        const auto t_post0 = std::chrono::steady_clock::now();
+
+                        if (pend_df.slot != nullptr && pend_df.num_commit > 0u) {
+                            const bool skip_dead = !cfg_.enable_prefix_cache &&
+                                                   p.pt.is_final_chunk &&
+                                                   (p.meta.sampling.max_tokens <= 1u || first_eos);
+                            if (!skip_dead) {
+                                Status dst = graph_->ingest_dflash_taps(
+                                    *pend_df.slot, pend_df.pos0, pend_df.num_commit, pend_df.tap_row_offset);
+                                if (!dst.ok()) {
+                                    sc.dflash_desynced = true;
+                                }
+                            }
+                        }
+
+                        if (p.pt.is_final_chunk) {
+                            if (sc.suffix && !sc.prompt_ingested &&
+                                p.pt.token_ids != nullptr && p.pt.prompt_len > 0) {
+                                sc.suffix->ingest(p.pt.token_ids, p.pt.prompt_len);
+                                sc.prompt_ingested = true;
+                            }
+                            if (first_tok >= 0) {
+                                advance_sidecar_tokens(sc, &first_tok, 1u);
+                            }
+                            if (p.meta.deferred_prefill_us) {
+                                const uint64_t def_us = static_cast<uint64_t>(std::max<int64_t>(
+                                    0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now() - t_post0).count()));
+                                p.meta.deferred_prefill_us->fetch_add(def_us, std::memory_order_relaxed);
+                            }
+                        }
+                        (void)scheduler_->complete_prefill_chunk(
+                            p.pt.slot_id, p.pt.chunk_tokens, p.pt.is_final_chunk ? first_tok : -1);
+                        ++idx;
+                    }
+                }
+            }
+
+            // 4. Execute scheduled decode / speculative verify tasks
+            const bool spec_on = runtime_spec_enabled_.load(std::memory_order_relaxed);
+            const bool dflash_ready = (deps_.dflash != nullptr && deps_.dflash->is_ready());
+            const bool allow_dflash =
+                spec_on && dflash_ready &&
+                (cfg_.spec.mode == SpecMode::DFlash2 ||
+                 cfg_.spec.mode == SpecMode::DFlash2Tree ||
+                 cfg_.spec.mode == SpecMode::Cascade);
+            const bool allow_suffix =
+                spec_on &&
+                (cfg_.spec.mode == SpecMode::SuffixOnly ||
+                 cfg_.spec.mode == SpecMode::Cascade);
+
+            if (plan.decode_tasks.size() >= 2u) {
+                // Continuous batched multi-slot decode (B = 2..16): shares dense in_proj, wo_proj,
+                // Option-A UnionTable MoE, and lm_head across all active decode slots in ONE pass!
+                const size_t n_tasks = plan.decode_tasks.size();
+                for (size_t base = 0; base < n_tasks; base += InklingGraph::kMaxBatchDecode) {
+                    const size_t end = std::min<size_t>(n_tasks, base + InklingGraph::kMaxBatchDecode);
+                    std::vector<DecodeBatchItem> batch_items;
+                    std::vector<size_t>          batch_indices;
+                    batch_items.reserve(end - base);
+                    batch_indices.reserve(end - base);
+
+                    for (size_t idx = base; idx < end; ++idx) {
+                        const auto& dt = plan.decode_tasks[idx];
+                        if (dt.kv_slot == nullptr || dt.slot_id >= sidecars_.size()) continue;
+                        RequestMeta meta{};
+                        if (!lookup_meta(dt.request_id, &meta)) continue;
+
+                        auto& sc = sidecars_[dt.slot_id];
+                        ensure_sidecar_bound(sc, dt.seq_id, meta);
+
+                        const uint32_t* gmask_ptr = nullptr;
+                        size_t gmask_words = 0;
+                        if (sc.has_grammar && sc.grammar && !sc.grammar->is_terminated()) {
+                            sc.grammar->compute_allowed_mask(sc.grammar_bitset.data(), sc.grammar_bitset.size());
+                            gmask_ptr   = sc.grammar_bitset.data();
+                            gmask_words = sc.grammar_bitset.size();
+                        }
+
+                        DecodeBatchItem item{};
+                        item.slot               = dt.kv_slot;
+                        item.input_token        = dt.last_token;
+                        item.pos                = dt.pos0;
+                        item.sampling           = dt.sampling;
+                        item.grammar_mask_host  = gmask_ptr;
+                        item.grammar_mask_words = gmask_words;
+                        item.generated_so_far   = sc.generated_tokens;
+                        // Skip per-slot DFlash2 tap ingest (~90 MB weights/slot/step) during concurrent
+                        // batched decode; mark slot desynced so tail-1 steps fall back cleanly to HipGraph decode.
+                        item.capture_taps       = false;
+                        if (allow_dflash) {
+                            sc.dflash_desynced = true;
+                        }
+                        batch_items.push_back(item);
+                        batch_indices.push_back(idx);
+                    }
+
+                    if (batch_items.empty()) continue;
+
+                    DecodeBatchOutcome bout{};
+                    Status bst = graph_->run_decode_batch(batch_items, &bout);
+                    if (!bst.ok()) {
+                        for (size_t idx : batch_indices) {
+                            fail_request(plan.decode_tasks[idx].request_id, bst);
+                        }
+                        continue;
+                    }
+                    for (size_t bi = 0; bi < batch_indices.size(); ++bi) {
+                        const auto& dt = plan.decode_tasks[batch_indices[bi]];
+                        auto& sc = sidecars_[dt.slot_id];
+                        const int32_t next_tok = bout.next_tokens[bi];
+                        advance_sidecar_tokens(sc, &next_tok, 1u);
+                        (void)scheduler_->commit_decode_tokens(dt.slot_id, &next_tok, 1u);
+                    }
+                }
+            } else {
+                for (const auto& dt : plan.decode_tasks) {
+                    if (dt.kv_slot == nullptr || dt.slot_id >= sidecars_.size()) continue;
+                    RequestMeta meta{};
+                    if (!lookup_meta(dt.request_id, &meta)) continue;
+
+                    auto& sc = sidecars_[dt.slot_id];
+                    ensure_sidecar_bound(sc, dt.seq_id, meta);
+
+                    const uint32_t* gmask_ptr = nullptr;
+                    size_t gmask_words = 0;
+                    if (sc.has_grammar && sc.grammar && !sc.grammar->is_terminated()) {
+                        sc.grammar->compute_allowed_mask(sc.grammar_bitset.data(), sc.grammar_bitset.size());
+                        gmask_ptr   = sc.grammar_bitset.data();
+                        gmask_words = sc.grammar_bitset.size();
+                    }
+
+                    const uint32_t gen_rem = (dt.sampling.max_tokens > sc.generated_tokens)
+                                                 ? (dt.sampling.max_tokens - sc.generated_tokens)
+                                                 : 1u;
+
+                    // Stage-0 CPU Suffix-Automaton (<5 us prompt-lookup speculation)
+                    uint32_t suffix_k = 0;
+                    int32_t  suffix_draft[16]{};
+                    if (allow_suffix && sc.suffix && !sc.has_grammar &&
+                        (dt.sampling.temperature == 0.0f || cfg_.spec.sampled_spec) &&
+                        gen_rem > 1u &&
+                        dt.pos0 + 2u < cfg_.max_model_len) {
+                        const uint32_t room = std::min<uint32_t>(
+                            {cfg_.spec.suffix_max_k, 15u,
+                             cfg_.max_model_len - dt.pos0 - 1u,
+                             gen_rem - 1u});
+                        if (room >= 1u) {
+                            suffix_k = sc.suffix->propose(suffix_draft, room);
+                        }
+                    }
+
+                    if (suffix_k >= 1u) {
+                        SpecStepOutcome outcome{};
+                        Status vst = graph_->run_spec_verify_step(
+                            *dt.kv_slot,
+                            dt.last_token,
+                            dt.pos0,
+                            suffix_draft,
+                            /*draft_probs=*/nullptr,
+                            suffix_k,
+                            dt.sampling,
+                            gmask_ptr,
+                            gmask_words,
+                            sc.generated_tokens,
+                            &outcome,
+                            /*out_trace=*/nullptr,
+                            /*capture_taps=*/allow_dflash && !sc.dflash_desynced);
+                        if (!vst.ok()) {
+                            fail_request(dt.request_id, vst);
+                            continue;
+                        }
+                        sc.suffix->record_outcome(outcome.draft_proposed, outcome.draft_accepted);
+                        adaptive_spec_.update(suffix_k + 1u, outcome.step_ms);
+                        advance_sidecar_tokens(sc, outcome.emitted_tokens.data(),
+                                               static_cast<uint32_t>(outcome.emitted_tokens.size()));
+                        (void)scheduler_->commit_decode_tokens(
+                            dt.slot_id,
+                            outcome.emitted_tokens.data(),
+                            static_cast<uint32_t>(outcome.emitted_tokens.size()),
+                            outcome.draft_proposed,
+                            outcome.draft_accepted,
+                            /*from_suffix_automaton=*/true);
+                    } else if (allow_dflash && !sc.dflash_desynced && !sc.has_grammar && dt.sampling.logit_bias.empty() &&
+                               (dt.sampling.temperature == 0.0f || cfg_.spec.sampled_spec) &&
+                               gen_rem > 1u &&
+                               dt.pos0 + 2u < cfg_.max_model_len) {
+                        // Stage-1 QAT DFlash2 block-diffusion linear / tree speculative decode
+                        const uint32_t room = std::min<uint32_t>(
+                            {cfg_.spec.max_draft_k, kDFlashMaxDraft,
+                             cfg_.max_model_len - dt.pos0 - 1u,
+                             gen_rem - 1u});
+                        const float cut_ov  = runtime_cut_override_.load(std::memory_order_relaxed);
+                        const float eff_cut = (cut_ov >= 0.0f) ? cut_ov : adaptive_spec_.recommended_cut(cfg_.spec);
+                        const bool use_tree = (cfg_.spec.mode == SpecMode::DFlash2Tree);
+
+                        SpecStepOutcome outcome{};
+                        Status dst = graph_->run_dflash_step(
+                            *dt.kv_slot,
+                            dt.last_token,
+                            dt.pos0,
+                            room,
+                            use_tree,
+                            cfg_.spec.per_step_tau,
+                            eff_cut,
+                            dt.sampling,
+                            gmask_ptr,
+                            gmask_words,
+                            sc.generated_tokens,
+                            &outcome);
+                        if (!dst.ok()) {
+                            fail_request(dt.request_id, dst);
+                            continue;
+                        }
+                        adaptive_spec_.update(outcome.draft_proposed + 1u, outcome.step_ms);
+                        advance_sidecar_tokens(sc, outcome.emitted_tokens.data(),
+                                               static_cast<uint32_t>(outcome.emitted_tokens.size()));
+                        (void)scheduler_->commit_decode_tokens(
+                            dt.slot_id,
+                            outcome.emitted_tokens.data(),
+                            static_cast<uint32_t>(outcome.emitted_tokens.size()),
+                            outcome.draft_proposed,
+                            outcome.draft_accepted,
+                            /*from_suffix_automaton=*/false);
+                    } else {
+                        const auto t_dec0 = std::chrono::steady_clock::now();
+                        int32_t next_tok = 0;
+                        bool    eos_hit  = false;
+                        Status dst = graph_->run_decode_step(
+                            *dt.kv_slot,
+                            dt.last_token,
+                            dt.pos0,
+                            dt.sampling,
+                            gmask_ptr,
+                            gmask_words,
+                            sc.generated_tokens,
+                            &next_tok,
+                            &eos_hit,
+                            /*out_trace=*/nullptr,
+                            /*capture_taps=*/allow_dflash && !sc.dflash_desynced);
+                        if (!dst.ok()) {
+                            fail_request(dt.request_id, dst);
+                            continue;
+                        }
+                        const double dec_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_dec0).count();
+                        adaptive_spec_.update(1u, dec_ms);
+                        advance_sidecar_tokens(sc, &next_tok, 1u);
+                        (void)scheduler_->commit_decode_tokens(dt.slot_id, &next_tok, 1u);
+                    }
+                }
+            }
+
+            const double step_sec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_step0).count();
+            scheduler_->record_gpu_step_time(step_sec);
+        }
+    }
+
+    EngineConfig                                       cfg_;
+    OwnedDeps                                          deps_;
+    std::unique_ptr<InklingGraph>                      graph_;
+    std::unique_ptr<cache::ContinuousBatchScheduler>   scheduler_;
+    std::vector<SlotSidecar>                           sidecars_;
+    ServerInfo                                         server_info_{};
+    AdaptiveSpecState                                  adaptive_spec_{};
+
+    std::atomic<bool>     ready_{false};
+    std::atomic<bool>     running_{false};
+    std::atomic<bool>     stop_requested_{false};
+    std::atomic<bool>     runtime_spec_enabled_{false};
+    std::atomic<float>    runtime_cut_override_{-1.0f};
+    std::atomic<uint64_t> next_internal_req_id_{1ULL << 48};
+    std::atomic<uint32_t> next_plp_seq_id_{0x70000000u};
+
+    mutable std::mutex                         meta_mu_;
+    std::unordered_map<uint64_t, RequestMeta>  request_meta_;
+
+    std::mutex                                  life_mu_;
+    std::mutex                                  gpu_mu_;
+    std::mutex                                  wake_mu_;
+    std::condition_variable                     wake_cv_;
+    std::deque<std::shared_ptr<PromptLogprobsJob>> plp_jobs_;
+    std::thread                                 worker_;
+};
+
+} // namespace
+
+// ============================================================================
+// Engine::create — Full Discrete-VRAM ROCm/HIP Stack Bootstrap
+// ============================================================================
+Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
+    if (out == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "Engine::create: null out pointer");
+    }
+    if (cfg.model_path.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "Engine::create: model_path is empty");
+    }
+
+    // Resolve QAT DFlash2 directory BEFORE KVCacheManager::create so per-slot `dflash_kv_rings`
+    // (41.3 MiB/slot) are pre-allocated cleanly in VRAM when DFlash2 / DFlash2Tree / Cascade is active.
+    EngineConfig cfg_eff = cfg;
+    cfg_eff.dflash_model_dir = resolve_dflash_model_dir(cfg);
+    const bool wants_dflash =
+        (cfg_eff.spec.mode == SpecMode::DFlash2 ||
+         cfg_eff.spec.mode == SpecMode::DFlash2Tree ||
+         cfg_eff.spec.mode == SpecMode::Cascade);
+    const bool require_dflash =
+        (cfg_eff.spec.mode == SpecMode::DFlash2 || cfg_eff.spec.mode == SpecMode::DFlash2Tree);
+    if (require_dflash && cfg_eff.dflash_model_dir.empty()) {
+        return Status::Err(ErrorCode::IoError,
+                           "Engine::create: DFlash2 spec mode requested but dflash2-nvfp4-qat directory "
+                           "was not found (pass --dflash-model-dir or set MAGNETO_DFLASH_DIR)");
+    }
+
+    InklingEngine::OwnedDeps deps{};
+
+    const uint64_t pinned_cap = (cfg_eff.pinned_staging_mb > 0u)
+                                    ? (static_cast<uint64_t>(cfg_eff.pinned_staging_mb) << 20)
+                                    : kDefaultPinnedCapBytes;
+    Status st = HipDevice::create(cfg_eff.device_id, pinned_cap, &deps.device);
+    if (!st.ok()) return st;
+
+    // 1. Stream `.dynamo` v1 weights into discrete VRAM (never mmap-resident in host RAM).
+    WeightLoadOptions wopts{};
+    wopts.require_exact_inkling2_dims = true;
+    wopts.verify_xxh64_checksums      = false;
+    wopts.require_nonzero_blake3      = false;
+    wopts.require_complete_graph      = true;
+    wopts.skip_unused_mtp             = cfg_eff.skip_unused_mtp && (cfg_eff.spec.mode != SpecMode::DSpark);
+    wopts.unpack_ctrl_bf16            = cfg_eff.unpack_ctrl_bf16;
+    wopts.staging_bytes               = 64ULL << 20;
+    st = DynamoWeightsVram::load(cfg_eff.model_path, deps.device.get(), wopts, &deps.weights);
+    if (!st.ok()) return st;
+
+    // 2. Pre-allocate static 256 B-aligned `DeviceArena` (cleanly sized for prefill_chunk <= 2048).
+    const uint64_t arena_bytes = InklingGraph::required_arena_bytes(deps.weights->config(), cfg_eff);
+    st = DeviceArena::create(*deps.device, arena_bytes, &deps.arena);
+    if (!st.ok()) return st;
+
+    // 3. Initialize HIP KernelRegistry (composing MoeDispatcher + AttnDispatcher) BEFORE KV auto-sizing.
+    st = create_kernel_registry(*deps.device, &deps.kernels);
+    if (!st.ok()) return st;
+
+    // 4. Optional QAT DFlash2 block-diffusion drafter load & target LM head binding (BEFORE KV auto-sizing!).
+    if (wants_dflash && !cfg_eff.dflash_model_dir.empty()) {
+        auto df = std::make_unique<DFlash2Drafter>();
+        st = df->load_and_init(cfg_eff.dflash_model_dir, *deps.device,
+                               std::max<uint32_t>(cfg_eff.max_num_seqs, 16u));
+        if (!st.ok()) {
+            if (require_dflash) return st;
+        } else {
+            const GlobalWeights& gw = deps.weights->globals();
+            const ModelConfig& mcfg = deps.weights->config();
+            if (gw.has_head_screen && gw.screen_fp8.valid() && gw.screen_scale.valid()) {
+                QuantWeightView fp8_head{};
+                fp8_head.data       = gw.screen_fp8;
+                fp8_head.scales     = gw.screen_scale;
+                fp8_head.quant_kind = QuantKind::FP8_PerRow;
+                fp8_head.rows       = mcfg.dims.vocab_size_real;
+                fp8_head.cols       = mcfg.dims.hidden_size;
+                df->bind_target_head(fp8_head);
+            } else {
+                df->bind_target_head(gw.unembed);
+            }
+            if (!df->supports_head_kind(df->target_head().quant_kind)) {
+                if (require_dflash) {
+                    return Status::Err(ErrorCode::Unsupported,
+                                       "Engine::create: target LM head QuantKind unsupported by DFlash2Drafter");
+                }
+            } else {
+                deps.dflash = std::move(df);
+            }
+        }
+    }
+
+    // 5. Allocate discrete-VRAM KV slabs (auto-sizes from exact remaining free VRAM after weights/arena/kernels/dflash).
+    const Hash256 build_fp = compute_build_fingerprint(deps.weights->config(), cfg_eff);
+    st = KVCacheManager::create(*deps.device, cfg_eff, build_fp, &deps.kv_mgr);
+    if (!st.ok()) return st;
+
+    // 6. Optional tokenizer load for constrained JSON-Schema grammar compilation.
+    if (!cfg_eff.tokenizer_dir.empty() && std::filesystem::exists(cfg_eff.tokenizer_dir)) {
+        (void)Tokenizer::load(cfg_eff.tokenizer_dir, &deps.tokenizer);
+    }
+
+    auto eng = std::make_unique<InklingEngine>(cfg_eff, std::move(deps));
+    st = eng->init();
+    if (!st.ok()) return st;
+
+    *out = std::move(eng);
+    return Status::Ok();
+}
+
+} // namespace magneto

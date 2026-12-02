@@ -1,0 +1,734 @@
+#pragma once
+
+// src/model/inkling_graph.hpp — Exact 48-Visit `inkling2_loop` Discrete-VRAM Forward Graph
+//
+// Zero UMA / Zero `host_ptr` on GPU tensors:
+//   - All activation & scratch buffers live in a single pre-allocated 256 B-aligned `DeviceArena`
+//     (~650 MiB default at T_max=1024; zero runtime hipMalloc/hipFree during serving).
+//   - All small per-step H2D/D2H transfers (`StepParams`, `TokenFeedbackSlot`, token IDs,
+//     grammar mask, logit bias, draft IDs/probs, prompt_logprobs top-K) flow through bounded
+//     pre-allocated `PinnedBuffer`s accounted against `HipDevice::pinned_pool()`.
+//   - Supports chunked prefill, 1-row decode (with fixed-address `StepParams` + `HipGraphCache`),
+//     `R = 2..16` speculative verify (`rows_exact`, Option-A UnionTable + `d_u_count` ABI),
+//     continuous batched decode, and teacher-forced `eval_prompt_logprobs` (mandatory softcap-30).
+
+#include "dflash_drafter.hpp"
+#include "magneto/engine.hpp"
+#include "magneto/hip_ctx.hpp"
+#include "magneto/kernels.hpp"
+#include "magneto/kv_cache.hpp"
+#include "magneto/types.hpp"
+#include "model_config.hpp"
+#include "weights_vram.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace magneto {
+
+// Layout-identical mirror of `BatchSlotDesc` (96 B) in `src/kernels/attn_dispatch.hpp`
+// for fixed-address HIP Graph-invariant batched decode (`GraphMode::BatchedDecode`).
+struct alignas(16) BatchSlotDescAbi {
+    uint64_t swa_k_ptr          = 0ULL;
+    uint64_t swa_v_ptr          = 0ULL;
+    uint64_t conv_k_ptr         = 0ULL;
+    uint64_t conv_v_ptr         = 0ULL;
+    uint64_t hot_ptr            = 0ULL;
+    uint64_t scales_k_ptr       = 0ULL;
+    uint64_t scales_v_ptr       = 0ULL;
+    uint64_t page_table_ptr     = 0ULL;
+    uint64_t attn_conv_ring_ptr = 0ULL;
+    uint64_t mlp_conv_ring_ptr  = 0ULL;
+    uint32_t pos                = 0u;
+    uint32_t ring_cap           = 1040u;
+    uint32_t page_tokens        = 256u;
+    uint32_t pad                = 0u;
+};
+static_assert(sizeof(BatchSlotDescAbi) == 96u, "BatchSlotDescAbi must match 96 B BatchSlotDesc ABI");
+
+// Batched multi-slot dispatch descriptors (`B = 2..16`) for eliminating per-slot serial launches
+// in `run_decode_batch` while preserving clean seams for `@kernels-attn-loop`'s `grid.z = B` kernels.
+struct SConvBatchSlot {
+    DeviceView conv_ring; // [19, D] BF16 per-slot short-conv ring
+    uint32_t   pos = 0;   // Current token position for this slot
+};
+
+struct SConvStaticBatchDispatch {
+    DeviceView            x_bf16;          // [B, D] BF16 input rows
+    DeviceView            sconv_w;         // [4, D] BF16 static K=4 kernel
+    DeviceView            out_bf16;        // [B, D] BF16 output (used when !update_residual)
+    DeviceView            attn_out_bf16;   // [B, D] BF16 (used when update_residual)
+    DeviceView            blocks_bf16;     // [4, B, D] BF16 row-major across B (used when update_residual && is_block_first)
+    DeviceView            partial_bf16;    // [B, D] BF16 (used when update_residual)
+    DeviceView            slots_dev;       // Optional fixed-address BatchSlotDescAbi[B] in VRAM (HIP Graph)
+    const SConvBatchSlot* slots          = nullptr;
+    uint32_t              batch_size     = 0;
+    uint32_t              hidden_size    = kHiddenSize;
+    uint32_t              num_blocks     = 0;
+    bool                  is_block_first = false;
+    bool                  update_residual = false;
+    bool                  use_mlp_ring    = false; // When slots_dev.valid(): false=attn ring, true=mlp ring
+};
+
+// Single-sequence causal K=4 short-conv (+ optional residual update) for packed multi-request prefill.
+struct SConvStaticSeqDispatch {
+    DeviceView x_bf16;          // [T_seq, D] BF16 input slice
+    DeviceView sconv_w;         // [4, D] BF16 static K=4 kernel
+    DeviceView conv_ring;       // [19, D] BF16 per-slot ring
+    DeviceView out_bf16;        // Optional [T_seq, D] BF16 output (when !update_residual)
+    DeviceView attn_out_bf16;   // Optional [T_seq, D] BF16 attention conv output (when update_residual)
+    DeviceView blocks_bf16;     // Optional blocks target (leave invalid if caller copied blocks in bulk)
+    DeviceView partial_bf16;    // Optional [T_seq, D] BF16 residual accumulator (updated in-place)
+    uint32_t   num_rows       = 0;
+    uint32_t   hidden_size    = kHiddenSize;
+    uint32_t   pos0           = 0;
+    uint32_t   num_blocks     = 0;
+    bool       is_block_first = false;
+    bool       update_residual = false;
+};
+
+struct MlpMixRouteBatchedDispatch {
+    DeviceView      blocks;          // [4, T, D] BF16
+    DeviceView      partial;         // [T, D] BF16
+    DeviceView      attn_conv;       // [T, D] BF16 (post-sconv attention output)
+    DeviceView      mlp_query;       // [D] F32
+    DeviceView      msg_mlp;         // [T, D] F32 (when looped_pass)
+    QuantWeightView ctrl_down;       // (when looped_pass)
+    QuantWeightView ctrl_gain;       // (when looped_pass)
+    QuantWeightView ctrl_forget;     // (when looped_pass)
+    DeviceView      mlp_norm_w;      // [D] BF16
+    DeviceView      router_w;        // [128, D] BF16
+    DeviceView      router_bias;     // [128] F32
+    DeviceView      out_mlp_in;      // [T, D] BF16
+    DeviceView      out_expert_ids;  // [T, 8] I32
+    DeviceView      out_expert_wts;  // [T, 8] F32
+    DeviceView      out_union_table; // Option-A UnionTable (16B header + 128*24B; empty when skipping union)
+    DeviceView      out_u_count;     // [1] U32
+    DeviceView      scratch_ws;      // Primary transient device workspace (dead outside call)
+    DeviceView      scratch_ws2;     // Optional secondary transient workspace (for large packed prefill T)
+    uint32_t        num_blocks     = 0;
+    uint32_t        num_rows       = 1;
+    uint32_t        hidden_size    = kHiddenSize;
+    bool            is_block_first = false;
+    bool            looped_pass    = false;
+};
+
+struct NextVisitMixBatchedDispatch {
+    DeviceView      blocks;         // [4, T, D] BF16
+    DeviceView      partial;        // [T, D] BF16
+    DeviceView      next_attn_q;    // [Q, D] F32 (or output_query when is_final_visit)
+    DeviceView      next_msgs_qkv;  // [3, T, D] F32 (when next_is_looped && !is_final_visit)
+    QuantWeightView ctrl_down[3];   // (when next_is_looped && !is_final_visit)
+    QuantWeightView ctrl_gain[3];   // (when next_is_looped && !is_final_visit)
+    QuantWeightView ctrl_forget[3]; // (when next_is_looped && !is_final_visit)
+    DeviceView      next_norm_w[3]; // [D] BF16
+    DeviceView      out_x_q;        // [T, D] BF16 (or h_final when is_final_visit)
+    DeviceView      out_x_k;        // [T, D] BF16
+    DeviceView      out_x_v;        // [T, D] BF16
+    DeviceView      out_tap;        // Optional [T, D] BF16
+    DeviceView      scratch_ws;     // Primary transient device workspace (dead outside call)
+    DeviceView      scratch_ws2;    // Optional secondary transient workspace (dead `scratch_moe_mid_` for T<=2048)
+    uint32_t        next_blocks    = 0;
+    uint32_t        num_rows       = 1;
+    uint32_t        hidden_size    = kHiddenSize;
+    bool            next_is_full   = false;
+    bool            next_is_looped = false;
+    bool            is_final_visit = false;
+    bool            export_tap     = false;
+};
+
+// Extended kernel registry interface adding standalone `embed_norm`, `rmsnorm`, batched multi-slot
+// visit launchers/seams, packed multi-request prefill seams, and optional MoE speculative
+// tree-topology setters alongside the frozen `KernelRegistry` contract. Implemented in `src/kernels/registry.cpp`.
+class MagnetoKernelRegistry : public KernelRegistry {
+public:
+    virtual void launch_embed_norm(HipStream& s,
+                                   const DeviceView& token_ids,
+                                   const DeviceView& embed_w,
+                                   const DeviceView& embed_norm_w,
+                                   const DeviceView& out_x0,
+                                   uint32_t num_tokens,
+                                   uint32_t hidden_size,
+                                   uint32_t vocab_size,
+                                   float eps,
+                                   const DeviceView& step_params = DeviceView{}) = 0;
+
+    virtual void launch_rmsnorm(HipStream& s,
+                                const DeviceView& x_in,
+                                const DeviceView& norm_w,
+                                const DeviceView& out_x,
+                                uint32_t num_rows,
+                                uint32_t dim,
+                                float eps) = 0;
+
+    virtual bool supports_batched_visit_ops() const noexcept { return false; }
+    virtual bool supports_batched_decode_graph() const noexcept { return false; }
+
+    virtual void launch_attn_decode_batch(HipStream& s,
+                                          const AttnDecodeFusedDispatch* items,
+                                          uint32_t batch_size) {
+        for (uint32_t b = 0; b < batch_size; ++b) {
+            launch_attn_decode_fused(s, items[b]);
+        }
+    }
+
+    // Graph-invariant batched decode attention reading fixed-address `BatchSlotDescAbi[batch_size]` from VRAM.
+    virtual void launch_attn_decode_batch_dev(HipStream& s,
+                                              const AttnDecodeFusedDispatch& shared_tmpl,
+                                              const DeviceView& slots_dev,
+                                              uint32_t batch_size,
+                                              uint32_t max_pos_bucket) {
+        (void)s;
+        (void)shared_tmpl;
+        (void)slots_dev;
+        (void)batch_size;
+        (void)max_pos_bucket;
+    }
+
+    // Crisp seam for packed multi-request prefill attention (`N <= 16` heterogeneous prompts in one batch).
+    // Default implementation loops over per-request `launch_attn_prefill`; ready for `attn-p4`'s fused
+    // `AttnDispatcher::launch_attn_prefill_packed(...)` drop-in right after merge!
+    virtual void launch_attn_prefill_packed(HipStream& s,
+                                            const AttnPrefillDispatch* items,
+                                            uint32_t num_seqs) {
+        for (uint32_t i = 0; i < num_seqs; ++i) {
+            launch_attn_prefill(s, items[i]);
+        }
+    }
+
+    virtual void launch_sconv_static_batch(HipStream& s,
+                                           const SConvStaticBatchDispatch& p) {
+        (void)s;
+        (void)p;
+    }
+
+    virtual void launch_sconv_static_seq(HipStream& s,
+                                         const SConvStaticSeqDispatch& p) {
+        (void)s;
+        (void)p;
+    }
+
+    virtual void launch_mlp_mix_route_batched(HipStream& s,
+                                              const MlpMixRouteBatchedDispatch& p) {
+        (void)s;
+        (void)p;
+    }
+
+    virtual void launch_next_visit_mix_batched(HipStream& s,
+                                               const NextVisitMixBatchedDispatch& p) {
+        (void)s;
+        (void)p;
+    }
+
+    virtual void set_moe_tree_topology(const int8_t parent[16], uint32_t num_rows) {
+        (void)parent;
+        (void)num_rows;
+    }
+
+    virtual void clear_moe_tree_topology() noexcept {}
+};
+
+// Factory implemented in `src/kernels/registry.cpp` composing `MoeDispatcher` + `AttnDispatcher`.
+Status create_kernel_registry(HipDevice& device, std::unique_ptr<KernelRegistry>* out);
+
+// Wire `KernelRegistry::launch_kv_ring_unroll` / `launch_kv_ring_reroll` into `KVCacheManager`.
+void wire_kv_ring_transfer_hooks(KVCacheManager& kv_mgr, KernelRegistry& kernels);
+
+// Gate G1 (`inkling2-tiny`) exact architectural & numerical parity report.
+struct TinyCheckReport {
+    uint32_t num_tokens           = 0;
+    uint32_t vocab_size           = 0;
+    uint32_t num_visits           = 0;
+    // G1(a): Free-running FP32 activations vs `ref_logits.safetensors::logits_f64`
+    uint32_t f32_top1_matches     = 0;
+    float    f32_max_abs          = 0.0f;
+    float    f32_rel_l2           = 0.0f;
+    uint32_t f32_nonfinite        = 0;
+    // G1(b): Teacher-forced BF16 per-visit & final head vs `ref_dump_{f64,bf16_tf}.safetensors`
+    uint32_t bf16_tf_visits_passed = 0;
+    uint32_t bf16_top1_matches     = 0;
+    float    bf16_max_abs          = 0.0f;
+    float    bf16_rel_l2           = 0.0f;
+    uint32_t bf16_nonfinite        = 0;
+    // Bitwise schedule consistency (full 40-tok prefill == chunked [0..17)+[17..40) == sequential R=1 decode)
+    float    chunked_max_diff     = 0.0f;
+    float    decode_max_diff      = 0.0f;
+    bool     passed               = false;
+    double   eval_ms              = 0.0;
+};
+
+// Runs exact 16-visit `inkling2-tiny` Gate G1 verification against `<tiny_dir>/{config.json,
+// model-00001-of-00001.safetensors,ref_logits.safetensors}` (FP32, BF16, chunked, & sequential R=1).
+Status run_inkling2_tiny_check(const std::string& tiny_dir, TinyCheckReport* out);
+
+// Diagnostics recorded by `InklingGraph` during forward passes (for unit verification & telemetry).
+struct ForwardTraceStats {
+    uint32_t visits_executed           = 0;
+    uint32_t full_visits_executed      = 0;
+    uint32_t local_visits_executed     = 0;
+    uint32_t loop_restarts             = 0;
+    uint32_t prelude_saves             = 0;
+    uint32_t macro_fused_visits        = 0;
+    uint32_t prefill_visits            = 0;
+    uint32_t ctrl_bf16_uses            = 0;
+    uint32_t head_screen_calls         = 0;
+    uint32_t head_screen_eos_fallbacks = 0;
+    uint32_t full_lm_head_calls        = 0;
+    uint32_t taps_exported             = 0;
+    uint32_t hip_graph_replays         = 0;
+    uint32_t hip_graph_captures        = 0;
+    uint32_t batched_decode_calls      = 0;
+    uint32_t batched_decode_rows       = 0;
+    uint32_t packed_prefill_calls      = 0;
+    uint32_t packed_prefill_seqs       = 0;
+    uint32_t packed_prefill_tokens     = 0;
+    uint32_t dflash_draft_calls        = 0;
+    uint32_t dflash_ingest_calls       = 0;
+    uint32_t tree_compact_calls        = 0;
+    std::array<uint32_t, 4> tap_visit_ids = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+};
+
+// Descriptor for deferring final-chunk DFlash2 tap ingest until AFTER emitting token 0
+// (eliminates ~15-25 ms DFlash2 prompt-ingest latency from TTFT while keeping DFlash2 KV rings exact).
+struct PendingDFlashIngest {
+    SequenceKVState* slot           = nullptr;
+    uint32_t         pos0           = 0;
+    uint32_t         num_commit     = 0;
+    uint32_t         tap_row_offset = 0;
+};
+
+// Per-request descriptor for packed multi-request prefill (`N = 1..16`, sum(chunk_len) <= max_chunk_rows).
+struct PackedPrefillItem {
+    SequenceKVState* slot               = nullptr;
+    const int32_t*   all_tokens         = nullptr;
+    uint32_t         total_len          = 0;
+    uint32_t         pos                = 0;
+    uint32_t         chunk_len          = 0;
+    SamplingParams   sampling{};
+    const uint32_t*  grammar_mask_host  = nullptr;
+    size_t           grammar_mask_words = 0;
+    uint32_t         generated_so_far   = 0;
+    bool             is_final_chunk     = false;
+    bool             export_taps        = false;
+};
+
+struct PackedPrefillOutcome {
+    std::vector<int32_t>             first_tokens;    // size N (-1 when !is_final_chunk)
+    std::vector<bool>                eos_hits;        // size N (false when !is_final_chunk)
+    std::vector<PendingDFlashIngest> deferred_dflash; // populated when defer_dflash_ingest=true
+    double                           step_ms = 0.0;
+};
+
+// Result of a speculative K+1 (or tree R) verify step.
+struct SpecStepOutcome {
+    std::vector<int32_t> emitted_tokens;
+    uint32_t             draft_proposed = 0;
+    uint32_t             draft_accepted = 0;
+    bool                 used_suffix    = false;
+    bool                 used_dflash    = false;
+    bool                 used_tree      = false;
+    bool                 eos_hit        = false;
+    double               step_ms        = 0.0;
+};
+
+// Per-sequence descriptor for continuous batched multi-slot decode (`B = 1..16`).
+struct DecodeBatchItem {
+    SequenceKVState* slot               = nullptr;
+    int32_t          input_token        = 0;
+    uint32_t         pos                = 0;
+    SamplingParams   sampling{};
+    const uint32_t*  grammar_mask_host  = nullptr;
+    size_t           grammar_mask_words = 0;
+    uint32_t         generated_so_far   = 0;
+    bool             capture_taps       = false;
+};
+
+struct DecodeBatchOutcome {
+    std::vector<int32_t> next_tokens;
+    std::vector<bool>    eos_hits;
+    double               step_ms = 0.0;
+};
+
+// Exact 48-visit `inkling2_loop` discrete-VRAM graph executor.
+class InklingGraph {
+public:
+    static constexpr uint32_t kMaxBatchDecode = 16u;
+
+    InklingGraph(const EngineConfig& cfg,
+                 const DynamoWeightsVram& weights,
+                 HipDevice& device,
+                 HipStream& stream,
+                 KernelRegistry& kernels,
+                 KVCacheManager& kv_mgr,
+                 DeviceArena& arena);
+    ~InklingGraph() = default;
+
+    InklingGraph(const InklingGraph&) = delete;
+    InklingGraph& operator=(const InklingGraph&) = delete;
+
+    // Exact pre-allocation byte budget for `DeviceArena` (auto-scales cleanly for prefill_chunk <= 2048).
+    static uint64_t required_arena_bytes(const ModelConfig& mcfg, const EngineConfig& cfg) noexcept;
+
+    // Effective per-forward max chunk rows chosen from `cfg` / `MAGNETO_MAX_CHUNK_ROWS`.
+    static uint32_t resolve_max_chunk_rows(const EngineConfig& cfg) noexcept;
+
+    // Pre-allocates all activation views in `arena_` and small pinned staging rings in `device_`.
+    Status init();
+
+    // Attach an initialized QAT `DFlash2Drafter` (precomputes `mask_embed` with `embed_norm`).
+    Status attach_dflash(DFlash2Drafter* dflash);
+    DFlash2Drafter* dflash() const noexcept { return dflash_; }
+
+    // Ingest captured target taps `{5, 23, 41, 48}` into attached `DFlash2Drafter`.
+    Status ingest_dflash_taps(SequenceKVState& slot,
+                              uint32_t pos0,
+                              uint32_t num_commit,
+                              uint32_t tap_row_offset = 0u,
+                              ForwardTraceStats* out_trace = nullptr);
+
+    // Launch exact 48-visit forward pass for `tokens[0..num_tokens-1]` starting at `pos0`.
+    // When `step_params_override` is valid (HIP Graph capture / fixed-address decode), skips
+    // uploading `tokens` and passes `step_params_override` to graph-invariant kernels.
+    // When `tree_plan != nullptr && tree_plan->is_tree`, wires tree `ancestor_mask`, `pos_lane`,
+    // and MoE tree conv parent topology cleanly.
+    Status launch_forward_48_visits(SequenceKVState& slot,
+                                    const int32_t* tokens,
+                                    uint32_t num_tokens,
+                                    uint32_t pos0,
+                                    bool open_verify,
+                                    bool export_taps,
+                                    ForwardTraceStats* out_trace = nullptr,
+                                    bool force_exact_rows = false,
+                                    const DeviceView& step_params_override = DeviceView{},
+                                    const DFlashTreePlan* tree_plan = nullptr);
+
+    // (a) Single chunked prefill step `[pos .. pos + chunk_len)`. Sub-chunks internally if
+    //     `chunk_len > max_chunk_rows_` while preserving `kMinPrefillPassRows = 17` alignment.
+    //     Automatically exports & ingests DFlash2 taps within `[max(0, total_len - 2048) .. total_len)`
+    //     when DFlash2 is attached and active. Samples first token when `pos + chunk_len == total_len`.
+    //     When `defer_dflash_ingest == true` on the final sub-chunk, leaves `tap_bufs_[0..3]` intact and
+    //     populates `*out_deferred_dflash` so the caller can emit token 0 BEFORE running `ingest_dflash_taps`.
+    Status run_prefill_step(SequenceKVState& slot,
+                            const int32_t* all_tokens,
+                            uint32_t total_len,
+                            uint32_t pos,
+                            uint32_t chunk_len,
+                            const SamplingParams& sampling,
+                            const uint32_t* grammar_mask_host,
+                            size_t grammar_mask_words,
+                            uint32_t generated_so_far,
+                            bool export_taps,
+                            int32_t* out_first_token,
+                            bool* out_eos,
+                            ForwardTraceStats* out_trace = nullptr,
+                            bool defer_dflash_ingest = false,
+                            PendingDFlashIngest* out_deferred_dflash = nullptr);
+
+    // (a2) Packed multi-request prefill (`N = 1..16`, `sum(chunk_len) <= max_chunk_rows_`):
+    //      Shares ALL 48 visits of `embed_norm`, `AttnRes`, `LoopBlend`, `in_proj`, `wo_proj`,
+    //      `router`, `MoE`, and final-chunk `lm_head` across all `N` prompts in ONE weight read,
+    //      while executing per-request causal `sconv` & `launch_attn_prefill_packed` cleanly.
+    Status run_prefill_packed(const std::vector<PackedPrefillItem>& items,
+                              PackedPrefillOutcome* out_outcome,
+                              ForwardTraceStats* out_trace = nullptr,
+                              bool defer_dflash_ingest = false);
+
+    // Convenience full chunked prefill loop from `start_pos` to `total_len`.
+    Status run_chunked_prefill(SequenceKVState& slot,
+                               const int32_t* all_tokens,
+                               uint32_t total_len,
+                               uint32_t start_pos,
+                               const SamplingParams& sampling,
+                               const uint32_t* grammar_mask_host,
+                               size_t grammar_mask_words,
+                               uint32_t generated_so_far,
+                               int32_t* out_first_token,
+                               bool* out_eos,
+                               ForwardTraceStats* out_trace = nullptr);
+
+    // (b) 1-row decode step with fixed-address `StepParams` H2D update, optional `HipGraphCache`
+    //     capture/replay, exact FP8 `HeadScreen` (when greedy + eligible, with automatic EOS-suppressed
+    //     fallback), and mandatory softcap-30.
+    Status run_decode_step(SequenceKVState& slot,
+                           int32_t input_token,
+                           uint32_t pos,
+                           const SamplingParams& sampling,
+                           const uint32_t* grammar_mask_host,
+                           size_t grammar_mask_words,
+                           uint32_t generated_so_far,
+                           int32_t* out_next_token,
+                           bool* out_eos,
+                           ForwardTraceStats* out_trace = nullptr,
+                           bool capture_taps = false);
+
+    // (b2) Continuous batched multi-slot decode (`B = 1..16`) sharing dense `in_proj`, `wo_proj`,
+    //      Option-A `UnionTable` MoE, and `lm_head` across all `B` active slots in ONE 48-visit pass,
+    //      while running per-slot heterogeneous-length attention, short-conv, and sampling cleanly
+    //      (`exact_rows = true`, bitwise identical to sequential `c = 1` decode!).
+    Status run_decode_batch(const std::vector<DecodeBatchItem>& items,
+                            DecodeBatchOutcome* out_outcome,
+                            ForwardTraceStats* out_trace = nullptr);
+
+    // (c) `R = draft_k + 1` (`<= 16`) speculative verify step with `open_verify`/`commit_open`
+    //     zero-rollback cursor, `rows_exact`, and mandatory softcap-30 sampler / verifier.
+    Status run_spec_verify_step(SequenceKVState& slot,
+                                int32_t anchor_token,
+                                uint32_t pos0,
+                                const int32_t* draft_ids,
+                                const float* draft_probs,
+                                uint32_t draft_k,
+                                const SamplingParams& sampling,
+                                const uint32_t* grammar_mask_host,
+                                size_t grammar_mask_words,
+                                uint32_t generated_so_far,
+                                SpecStepOutcome* out_outcome,
+                                ForwardTraceStats* out_trace = nullptr,
+                                bool capture_taps = false);
+
+    // (c2) End-to-end QAT `DFlash2` draft + target verify + commit_open + tap ingest step
+    //      supporting both `--spec dflash` (linear chain, greedy + zero-bias Mode B T>0)
+    //      and `--spec dflash-tree` (adaptive multi-branch tree + `kv_tree_compact` + `compact_taps`).
+    Status run_dflash_step(SequenceKVState& slot,
+                           int32_t anchor_token,
+                           uint32_t pos0,
+                           uint32_t max_k,
+                           bool tree_mode,
+                           float step_tau,
+                           float cum_cut,
+                           const SamplingParams& sampling,
+                           const uint32_t* grammar_mask_host,
+                           size_t grammar_mask_words,
+                           uint32_t generated_so_far,
+                           SpecStepOutcome* out_outcome,
+                           ForwardTraceStats* out_trace = nullptr);
+
+    // (d) Teacher-forced `prompt_logprobs` extraction (top-K + actual token after softcap-30).
+    Status eval_prompt_logprobs(SequenceKVState& slot,
+                                const std::vector<int32_t>& prompt_tokens,
+                                uint32_t top_k,
+                                PromptLogprobsResult* out);
+
+    // Runtime A/B controls and telemetry accessors
+    void set_head_screen_enabled(bool enabled) noexcept {
+        head_screen_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+    bool head_screen_enabled() const noexcept {
+        return head_screen_enabled_.load(std::memory_order_relaxed);
+    }
+    void set_hip_graphs_enabled(bool enabled) noexcept {
+        hip_graphs_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+    bool hip_graphs_enabled() const noexcept {
+        return hip_graphs_enabled_.load(std::memory_order_relaxed);
+    }
+    void set_dflash_ingest_enabled(bool enabled) noexcept {
+        dflash_ingest_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+    bool dflash_ingest_enabled() const noexcept {
+        return dflash_ingest_enabled_.load(std::memory_order_relaxed);
+    }
+    void invalidate_graph_cache() {
+        if (graph_cache_) graph_cache_->clear();
+    }
+
+    uint32_t max_chunk_rows() const noexcept { return max_chunk_rows_; }
+    uint64_t arena_bytes_used() const noexcept { return arena_.used_bytes(); }
+    uint64_t graph_cache_hits() const noexcept { return graph_cache_ ? graph_cache_->hits() : 0ULL; }
+    uint64_t graph_cache_misses() const noexcept { return graph_cache_ ? graph_cache_->misses() : 0ULL; }
+    size_t   graph_cache_size() const noexcept { return graph_cache_ ? graph_cache_->size() : 0ULL; }
+
+    DeviceView final_hidden_view() const noexcept { return h_final_buf_; }
+    DeviceView tap_view(uint32_t idx) const noexcept { return (idx < 4u) ? tap_bufs_[idx] : DeviceView{}; }
+
+private:
+    bool can_use_head_screen(const SamplingParams& sp,
+                             bool has_grammar) const noexcept;
+
+    Status compute_dflash_token_embed(int32_t tok_id, const DeviceView& out_embed_1xD);
+
+    Status finish_head_screen_or_fallback(const DeviceView& h_row,
+                                          uint32_t pos0,
+                                          const SamplingParams& sp,
+                                          uint32_t generated_so_far,
+                                          int32_t* io_tok,
+                                          ForwardTraceStats* trace);
+
+    Status upload_grammar_and_bias(const SamplingParams& sp,
+                                   const uint32_t* grammar_mask_host,
+                                   size_t grammar_mask_words,
+                                   DeviceView* out_grammar,
+                                   DeviceView* out_bias_ids,
+                                   DeviceView* out_bias_vals,
+                                   uint32_t* out_bias_count);
+
+    void launch_head_and_sample(const DeviceView& h_rows,
+                                uint32_t num_rows,
+                                uint32_t pos0,
+                                const SamplingParams& sp,
+                                const DeviceView& grammar_mask,
+                                const DeviceView& bias_ids,
+                                const DeviceView& bias_vals,
+                                uint32_t bias_count,
+                                uint32_t generated_so_far,
+                                bool is_verify_step,
+                                const DeviceView& draft_ids_view,
+                                const DeviceView& draft_probs_view,
+                                const DeviceView& step_params_view,
+                                bool use_head_screen,
+                                ForwardTraceStats* trace,
+                                const DeviceView& cand_ids_view = DeviceView{},
+                                const DeviceView& cand_probs_view = DeviceView{},
+                                uint32_t cand_stride = 0u,
+                                uint64_t seed_override = 0ULL,
+                                bool has_seed_override = false);
+
+    Status launch_linear_verify_step_gpu(SequenceKVState& slot,
+                                         int32_t anchor_token,
+                                         const int32_t* h_draft_ids,
+                                         uint32_t draft_k,
+                                         uint32_t pos0,
+                                         bool use_open,
+                                         bool export_taps,
+                                         bool force_exact,
+                                         const SamplingParams& sampling,
+                                         const DeviceView& gmask,
+                                         const DeviceView& bias_ids,
+                                         const DeviceView& bias_vals,
+                                         uint32_t bias_cnt,
+                                         uint32_t generated_so_far,
+                                         const DeviceView& draft_ids_view,
+                                         const DeviceView& draft_probs_view,
+                                         const DeviceView& cand_ids_view,
+                                         const DeviceView& cand_probs_view,
+                                         uint32_t cand_stride,
+                                         uint64_t step_seed,
+                                         uint64_t ring_i,
+                                         ForwardTraceStats* out_trace);
+
+    static constexpr uint32_t kTokenIdsRingDepth   = 8u;
+    static constexpr uint32_t kBatchSlotsRingDepth = 4u;
+
+    Status sync_stream();
+    Status upload_token_ids_ring(const int32_t* tokens, uint32_t num_tokens);
+
+    uint64_t resolve_rng_seed(const SamplingParams& sp) noexcept;
+
+    EngineConfig             cfg_;
+    const DynamoWeightsVram& weights_;
+    HipDevice&               device_;
+    HipStream&               stream_;
+    KernelRegistry&          kernels_;
+    MagnetoKernelRegistry*   ext_kernels_ = nullptr;
+    KVCacheManager&          kv_mgr_;
+    DeviceArena&             arena_;
+    DFlash2Drafter*          dflash_      = nullptr;
+
+    std::unique_ptr<HipGraphCache> graph_cache_;
+    std::atomic<bool>              head_screen_enabled_{true};
+    std::atomic<bool>              hip_graphs_enabled_{true};
+    std::atomic<bool>              dflash_ingest_enabled_{false};
+    std::atomic<uint64_t>          rng_counter_{1};
+    bool                           dflash_use_embed_norm_ = true;
+
+    uint32_t max_chunk_rows_         = 2048;
+    uint32_t max_plp_rows_           = 32;
+    uint64_t split_kv_bytes_         = 0;
+    uint64_t scratch_deq_cap_        = 0;
+    uint64_t step_ring_idx_          = 0;
+    uint64_t token_ids_ring_idx_     = 0;
+    uint32_t unsynced_token_uploads_ = 0;
+    uint64_t batch_slots_ring_idx_   = 0;
+    uint32_t batch_slots_visits_     = 48;
+    bool     initialized_            = false;
+
+    // Static discrete-VRAM activation views carved from `arena_` (ZERO host_ptr!)
+    DeviceView blocks_buf_;          // [4, T, D] BF16
+    DeviceView partial_buf_;         // [T, D] BF16
+    DeviceView prelude_partial_buf_; // [T, D] BF16
+    DeviceView pass_msgs_buf_;       // [core_layers, 4, T, D] F32
+    DeviceView h_final_buf_;         // [T, D] BF16
+    DeviceView tap_bufs_[4];         // [T, D] BF16 for taps {5, 23, 41, 48}
+
+    // Per-slot compact state buffers for continuous batched decode (`B <= 16`, ~7.6 MiB total)
+    DeviceView batch_blocks_buf_;    // [16, 4, 1, D] BF16
+    DeviceView batch_prelude_buf_;   // [16, 1, D] BF16
+    DeviceView batch_msgs_buf_;      // [16, core_layers, 4, 1, D] F32
+    DeviceView d_batch_feedback_;    // [16] TokenFeedbackSlot
+    DeviceView d_batch_slots_;       // [num_visits, 16] BatchSlotDescAbi (~72 KiB, fixed-address for HipGraph)
+
+    // QAT DFlash2 device staging buffers (in `arena_`, zero runtime hipMalloc)
+    DeviceView d_dflash_mask_embed_;   // [1, D] BF16 (precomputed at attach_dflash)
+    DeviceView d_dflash_anchor_embed_; // [1, D] BF16
+    DeviceView d_dflash_tok_tmp_;      // [1] I32
+    DeviceView d_draft_k_;             // [1] U32
+    DeviceView d_win_lanes_;           // [16] U32
+
+    DeviceView scratch_x_q_;         // [T, D] BF16
+    DeviceView scratch_x_k_;         // [T, D] BF16
+    DeviceView scratch_x_v_;         // [T, D] BF16
+    DeviceView scratch_q_;           // [T, 3072] BF16
+    DeviceView scratch_r_;           // [T, 384] BF16
+    DeviceView scratch_gate_;        // [T, 3072] BF16
+    DeviceView scratch_sink_;        // [T, 24] BF16
+    DeviceView scratch_k_;           // [T, 1024] BF16
+    DeviceView scratch_v_;           // [T, 1024] BF16
+    DeviceView scratch_k_taps_;      // [T, 32] BF16
+    DeviceView scratch_v_taps_;      // [T, 32] BF16
+    DeviceView scratch_attn_gated_;  // [T, 3072] BF16
+    DeviceView scratch_attn_proj_;   // [T, D] BF16
+    DeviceView scratch_attn_conv_;   // [T, D] BF16
+    DeviceView scratch_split_kv_;    // Split-K partial attention reductions
+    DeviceView scratch_prefill_ws_;  // Prefill Q/K/V/R + FlashAttn tile scratch
+    DeviceView scratch_deq_;         // Prefill BF16 dequant scratch for hipBLASLt (48 MiB)
+
+    DeviceView scratch_mlp_in_;      // [T, D] BF16
+    DeviceView scratch_expert_ids_;  // [T, 8] I32
+    DeviceView scratch_expert_wts_;  // [T, 8] F32
+    DeviceView scratch_union_table_; // Option-A UnionTable: 16B header + UnionEntry[128] (<= 3088 B, alloc 8 KiB)
+    DeviceView d_u_count_;           // [1] U32 unique active expert count (graph-safe early exit)
+    DeviceView scratch_wg_counter_;  // [64 B] atomic last-WG barrier counter for WoPostNormRoute
+    DeviceView scratch_moe_mid_;     // [2 * T, 8, I] BF16 SiTU intermediate + prefill gather buffer
+    DeviceView scratch_moe_out_;     // [T, D] BF16
+
+    DeviceView d_step_params_;       // Fixed-address 576 B StepParams for HIP Graph replay
+    DeviceView d_token_ids_;         // [T] I32
+    DeviceView d_logits_;            // [max_plp_rows, V] F32 pre-softcap
+    DeviceView d_head_screen_cands_; // [65] I32 (cand[64] + cnt[1])
+    DeviceView d_head_screen_id_;    // [16] I32
+    DeviceView d_head_screen_max_;   // [16] F32
+    DeviceView d_bias_ids_;          // [256] I32
+    DeviceView d_bias_vals_;         // [256] F32
+    DeviceView d_grammar_mask_;      // [ceil(V/32)] U32
+    DeviceView d_draft_ids_;         // [16] I32
+    DeviceView d_draft_probs_;       // [16] F32
+    DeviceView d_feedback_slot_;     // 64 B TokenFeedbackSlot (D2H -> pinned_feedback_ring_)
+    DeviceView d_plp_prompt_ids_;    // [max_plp_rows] I32
+    DeviceView d_plp_out_ids_;       // [max_plp_rows, 65] I32
+    DeviceView d_plp_out_logprobs_;  // [max_plp_rows, 65] F32
+    DeviceView d_plp_out_ranks_;     // [max_plp_rows, 65] I32
+
+    // Pre-allocated bounded pinned staging buffers (total < 650 KiB from 512 MiB PinnedPool!)
+    PinnedBuffer pinned_step_params_;   // kStepParamsRingDepth * sizeof(StepParams)
+    PinnedBuffer pinned_feedback_ring_; // kTokenFeedbackRingDepth * sizeof(TokenFeedbackSlot)
+    PinnedBuffer pinned_batch_fb_;      // kMaxBatchDecode * sizeof(TokenFeedbackSlot)
+    PinnedBuffer pinned_batch_slots_;   // kBatchSlotsRingDepth * num_visits * kMaxBatchDecode * sizeof(BatchSlotDescAbi)
+    PinnedBuffer pinned_token_ids_;     // kTokenIdsRingDepth * max_chunk_rows * sizeof(int32_t)
+    PinnedBuffer pinned_head_id_;       // 16 * sizeof(int32_t)
+    PinnedBuffer pinned_bias_ids_;      // 256 * sizeof(int32_t)
+    PinnedBuffer pinned_bias_vals_;     // 256 * sizeof(float)
+    PinnedBuffer pinned_grammar_mask_;  // ceil(V/32) * sizeof(uint32_t)
+    PinnedBuffer pinned_draft_ids_;     // 16 * sizeof(int32_t)
+    PinnedBuffer pinned_draft_probs_;   // 16 * sizeof(float)
+    PinnedBuffer pinned_draft_k_;       // 16 * sizeof(uint32_t)
+    PinnedBuffer pinned_win_lanes_;     // 16 * sizeof(uint32_t)
+    PinnedBuffer pinned_dflash_tok_;    // 16 * sizeof(int32_t)
+    PinnedBuffer pinned_plp_prompt_;    // max_plp_rows * sizeof(int32_t)
+    PinnedBuffer pinned_plp_ids_;       // max_plp_rows * 65 * sizeof(int32_t)
+    PinnedBuffer pinned_plp_logprobs_;  // max_plp_rows * 65 * sizeof(float)
+    PinnedBuffer pinned_plp_ranks_;     // max_plp_rows * 65 * sizeof(int32_t)
+};
+
+} // namespace magneto
