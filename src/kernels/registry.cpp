@@ -503,21 +503,10 @@ public:
                     run_blaslt_gemm_bf16(s, pair_ws, p.ctrl_down, kGateRank, 2u * D, h_ws, T, deq_ws)) {
                     // `pair_ws` (`T * 2*D * 2` == `T * D * 4`) is now dead -> reuse as `fg_ws`!
                     const DeviceView fg_ws = pair_ws;
-                    const bool ok_gn = run_blaslt_gemm_f32(s, h_ws, p.ctrl_gain, D, kGateRank, gn_ws, T, deq_ws);
-                    const bool ok_fg = ok_gn &&
-                                       run_blaslt_gemm_f32(s, h_ws, p.ctrl_forget, D, kGateRank, fg_ws, T, deq_ws);
-                    if (ok_fg) {
-                        k_attn::hip_launch_loop_blend_apply_f32_gf_norm(
-                            st, dest_ws.dev_ptr, p.msg_mlp.dev_ptr, gn_ws.dev_ptr, fg_ws.dev_ptr,
-                            p.mlp_norm_w.dev_ptr, p.out_mlp_in.dev_ptr,
-                            T, D, 0u, 1u, kRmsNormEps);
-                    } else {
-                        k_attn::hip_launch_loop_blend_gf_norm(
-                            st, dest_ws.dev_ptr, p.msg_mlp.dev_ptr, h_ws.dev_ptr,
-                            k_attn::to_qw_args(p.ctrl_gain), k_attn::to_qw_args(p.ctrl_forget),
-                            p.mlp_norm_w.dev_ptr, p.out_mlp_in.dev_ptr,
-                            T, D, kGateRank, 0u, 1u, kRmsNormEps);
-                    }
+                    run_loop_blend_gf_norm_fast(
+                        s, dest_ws, p.msg_mlp, h_ws,
+                        p.ctrl_gain, p.ctrl_forget, p.mlp_norm_w, p.out_mlp_in,
+                        T, D, gn_ws, fg_ws, deq_ws);
                     blended_via_blaslt = true;
                 }
             }
@@ -691,21 +680,10 @@ public:
                             const DeviceView msg_s  = p.next_msgs_qkv.slice(static_cast<uint64_t>(si) * f32_sb, f32_sb);
                             const DeviceView h_s    = h_ws.slice(si * h_sb, h_sb);
                             const DeviceView nw_s   = p.next_norm_w[si].valid() ? p.next_norm_w[si] : p.next_norm_w[0];
-                            const bool ok_gn = run_blaslt_gemm_f32(s, h_s, p.ctrl_gain[si], D, kGateRank, gn_ws, T, deq_ws);
-                            const bool ok_fg = ok_gn &&
-                                               run_blaslt_gemm_f32(s, h_s, p.ctrl_forget[si], D, kGateRank, fg_ws, T, deq_ws);
-                            if (ok_fg) {
-                                k_attn::hip_launch_loop_blend_apply_f32_gf_norm(
-                                    st, dest_s.dev_ptr, msg_s.dev_ptr, gn_ws.dev_ptr, fg_ws.dev_ptr,
-                                    nw_s.dev_ptr, outs[si].dev_ptr,
-                                    T, D, 0u, 1u, kRmsNormEps);
-                            } else {
-                                k_attn::hip_launch_loop_blend_gf_norm(
-                                    st, dest_s.dev_ptr, msg_s.dev_ptr, h_s.dev_ptr,
-                                    k_attn::to_qw_args(p.ctrl_gain[si]), k_attn::to_qw_args(p.ctrl_forget[si]),
-                                    nw_s.dev_ptr, outs[si].dev_ptr,
-                                    T, D, kGateRank, 0u, 1u, kRmsNormEps);
-                            }
+                            run_loop_blend_gf_norm_fast(
+                                s, dest_s, msg_s, h_s,
+                                p.ctrl_gain[si], p.ctrl_forget[si], nw_s, outs[si],
+                                T, D, gn_ws, fg_ws, deq_ws);
                         }
                         return;
                     }
@@ -794,21 +772,10 @@ public:
                 run_blaslt_gemm_bf16(s, pair_ws, p.ctrl_down[si], kGateRank, 2u * D, h_ws, T, deq_ws)) {
                 const DeviceView fg_ws = pair_ws; // `pair_ws` (`T * 2*D * 2 == T * D * 4`) is dead!
                 const DeviceView nw_si = p.next_norm_w[si].valid() ? p.next_norm_w[si] : p.next_norm_w[0];
-                const bool ok_gn = run_blaslt_gemm_f32(s, h_ws, p.ctrl_gain[si], D, kGateRank, gn_ws, T, deq_ws);
-                const bool ok_fg = ok_gn &&
-                                   run_blaslt_gemm_f32(s, h_ws, p.ctrl_forget[si], D, kGateRank, fg_ws, T, deq_ws);
-                if (ok_fg) {
-                    k_attn::hip_launch_loop_blend_apply_f32_gf_norm(
-                        st, dest_si.dev_ptr, msg_si.dev_ptr, gn_ws.dev_ptr, fg_ws.dev_ptr,
-                        nw_si.dev_ptr, outs[si].dev_ptr,
-                        T, D, 0u, 1u, kRmsNormEps);
-                } else {
-                    k_attn::hip_launch_loop_blend_gf_norm(
-                        st, dest_si.dev_ptr, msg_si.dev_ptr, h_ws.dev_ptr,
-                        k_attn::to_qw_args(p.ctrl_gain[si]), k_attn::to_qw_args(p.ctrl_forget[si]),
-                        nw_si.dev_ptr, outs[si].dev_ptr,
-                        T, D, kGateRank, 0u, 1u, kRmsNormEps);
-                }
+                run_loop_blend_gf_norm_fast(
+                    s, dest_si, msg_si, h_ws,
+                    p.ctrl_gain[si], p.ctrl_forget[si], nw_si, outs[si],
+                    T, D, gn_ws, fg_ws, deq_ws);
                 continue;
             }
 
@@ -865,10 +832,103 @@ public:
         moe_.launch_lm_head_full(s, p);
     }
 
+    // Phase 7: Startup GPU-built exact NVFP4 multi-row HeadScreen (`R = 1..16`)
+    Status build_nvfp4_head_screen(HipStream& s, const QuantWeightView& unembed) override {
+        return moe_.build_nvfp4_head_screen(s, unembed);
+    }
+
+    bool has_nvfp4_head_screen() const noexcept override {
+        return moe_.has_nvfp4_head_screen();
+    }
+
+    void launch_head_screen_nvfp4_multi(HipStream& s,
+                                        const DeviceView& hidden,
+                                        const QuantWeightView& unembed_exact,
+                                        const DeviceView& out_argmax_ids,
+                                        const DeviceView& out_max_logits,
+                                        uint32_t num_rows,
+                                        bool ignore_eos,
+                                        int32_t eos_token_id) override {
+        moe_.launch_head_screen_nvfp4_multi(
+            s, hidden, unembed_exact, out_argmax_ids, out_max_logits, num_rows, ignore_eos, eos_token_id);
+    }
+
+    void launch_sample_batch_greedy(HipStream& s,
+                                    const DeviceView& logits,
+                                    const DeviceView& out_feedback_slots,
+                                    uint32_t batch_size,
+                                    uint32_t vocab_size,
+                                    uint32_t ignore_eos_bits) override {
+        attn_.launch_sample_batch_greedy(s, logits, out_feedback_slots, batch_size, vocab_size, ignore_eos_bits);
+    }
+
+    void launch_verify_from_argmax_ids(HipStream& s,
+                                       const DeviceView& argmax_ids,
+                                       const DeviceView& draft_ids,
+                                       const DeviceView& step_params,
+                                       const DeviceView& out_feedback_dev,
+                                       uint32_t num_rows,
+                                       bool ignore_eos,
+                                       int32_t eos_token_id) override {
+        attn_.launch_verify_from_argmax_ids(
+            s, argmax_ids, draft_ids, step_params, out_feedback_dev, num_rows, ignore_eos, eos_token_id);
+    }
+
+    void launch_copy_bf16(HipStream& s,
+                          const DeviceView& src_bf16,
+                          const DeviceView& dst_bf16,
+                          uint64_t num_elems) override {
+#ifdef MAGNETO_ENABLE_HIP
+        if (num_elems == 0u) return;
+        k_attn::hip_launch_copy_bf16(s.native_handle(), src_bf16.dev_ptr, dst_bf16.dev_ptr, num_elems);
+#else
+        if (num_elems > 0u) {
+            const uint64_t bytes = num_elems * sizeof(uint16_t);
+            (void)s.copy_d2d_async(src_bf16.slice(0, bytes), dst_bf16.slice(0, bytes), bytes);
+        }
+#endif
+    }
+
     // ------------------------------------------------------------------------
     // Module 2b (`AttnDispatcher`): AttnRes, LoopBlend, Attention, KV, Sampler
     // ------------------------------------------------------------------------
     void launch_visit_prep_inproj(HipStream& s, const VisitPrepInProjDispatch& p) override {
+#ifdef MAGNETO_ENABLE_HIP
+        // Phase 7: For batched decode `B = 8..16` (`!exact_rows`), run AttnRes+LoopBlend
+        // and dispatch `in_proj` via `MoeDispatcher` so `v18` & `v30` unlock `BM=16` WMMA
+        // instead of falling back to slow SIMT `AttnDispatcher::launch_in_proj`!
+        if (!p.is_layer0 && !p.in_proj.exact_rows &&
+            p.in_proj.num_rows >= 8u && p.in_proj.num_rows <= AttnDispatcher::kMaxDecodeRows &&
+            p.in_proj.x_q.valid() && p.in_proj.scratch_deq.valid()) {
+            NextVisitMixBatchedDispatch nm{};
+            nm.blocks         = p.blocks;
+            nm.partial        = p.partial;
+            nm.next_attn_q    = p.attn_q;
+            nm.next_msgs_qkv  = p.msgs_qkv;
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                nm.ctrl_down[c]   = p.ctrl_down[c];
+                nm.ctrl_gain[c]   = p.ctrl_gain[c];
+                nm.ctrl_forget[c] = p.ctrl_forget[c];
+                nm.next_norm_w[c] = p.norm_w[c];
+            }
+            nm.out_x_q        = p.in_proj.x_q;
+            nm.out_x_k        = p.in_proj.x_k.valid() ? p.in_proj.x_k : p.in_proj.x_q;
+            nm.out_x_v        = p.in_proj.x_v.valid() ? p.in_proj.x_v : p.in_proj.x_q;
+            nm.out_tap        = p.out_tap;
+            nm.scratch_ws     = p.in_proj.scratch_deq;
+            nm.next_blocks    = p.num_blocks;
+            nm.num_rows       = p.in_proj.num_rows;
+            nm.hidden_size    = kHiddenSize;
+            nm.next_is_full   = p.in_proj.is_full_layer;
+            nm.next_is_looped = p.looped_pass;
+            nm.is_final_visit = false;
+            nm.export_tap     = p.export_tap;
+            nm.exact_rows     = false;
+            launch_next_visit_mix_batched(s, nm);
+            moe_.launch_in_proj(s, p.in_proj);
+            return;
+        }
+#endif
         attn_.launch_visit_prep_inproj(s, p);
     }
 
@@ -982,6 +1042,73 @@ private:
             num_rows, out_rows, in_cols,
             /*trans_a=*/false, /*trans_b=*/true,
             1.0f, 0.0f).ok();
+    }
+
+    void run_loop_blend_gf_norm_fast(HipStream& s,
+                                     const DeviceView& dest_f32,
+                                     const DeviceView& msg_f32,
+                                     const DeviceView& h_bf16,
+                                     const QuantWeightView& ctrl_gain,
+                                     const QuantWeightView& ctrl_forget,
+                                     const DeviceView& norm_w,
+                                     const DeviceView& out_x,
+                                     uint32_t T,
+                                     uint32_t D,
+                                     const DeviceView& gn_ws,
+                                     const DeviceView& fg_ws,
+                                     const DeviceView& deq_ws) {
+        void* st = s.native_handle();
+        // Phase 7: Use fused 1-launch `hip_launch_loop_blend_gf_wmma_norm` (matches
+        // `AttnDispatcher::run_loop_blend`, eliminating 2 hipBLASLt F32 GEMMs + 75 MB DRAM traffic
+        // per looped stream in packed prefill and v18/v30 loop-restart prefill!).
+        constexpr uint64_t kWgBytes   = static_cast<uint64_t>(kHiddenSize) * kGateRank * sizeof(uint16_t);
+        constexpr uint64_t kWgAligned = (kWgBytes + kDeviceArenaAlign - 1ULL) & ~(kDeviceArenaAlign - 1ULL);
+        const bool need_deq_g = (ctrl_gain.quant_kind != QuantKind::None);
+        const bool need_deq_f = (ctrl_forget.quant_kind != QuantKind::None);
+        const uint64_t deq_need = (need_deq_g ? kWgAligned : 0ULL) + (need_deq_f ? kWgBytes : 0ULL);
+        const bool wmma_ok = (D == kHiddenSize) && (T >= 16u) &&
+                             ctrl_gain.data.valid() && ctrl_forget.data.valid() &&
+                             (ctrl_gain.rows == kHiddenSize) && (ctrl_gain.cols == kGateRank) &&
+                             (ctrl_forget.rows == kHiddenSize) && (ctrl_forget.cols == kGateRank) &&
+                             gn_ws.valid() &&
+                             (deq_need == 0ULL || (deq_ws.valid() && deq_ws.size >= deq_need));
+        if (wmma_ok) {
+            const void* wg_ptr = ctrl_gain.data.dev_ptr;
+            const void* wf_ptr = ctrl_forget.data.dev_ptr;
+            if (need_deq_g) {
+                const DeviceView g_buf = deq_ws.slice(0ULL, kWgBytes);
+                k_attn::hip_launch_dequant_weight_bf16(
+                    st, k_attn::to_qw_args(ctrl_gain), g_buf.dev_ptr, 0u, kHiddenSize);
+                wg_ptr = g_buf.dev_ptr;
+            }
+            if (need_deq_f) {
+                const DeviceView f_buf = deq_ws.slice(need_deq_g ? kWgAligned : 0ULL, kWgBytes);
+                k_attn::hip_launch_dequant_weight_bf16(
+                    st, k_attn::to_qw_args(ctrl_forget), f_buf.dev_ptr, 0u, kHiddenSize);
+                wf_ptr = f_buf.dev_ptr;
+            }
+            k_attn::hip_launch_loop_blend_gf_wmma_norm(
+                st, dest_f32.dev_ptr, msg_f32.dev_ptr, h_bf16.dev_ptr,
+                wg_ptr, wf_ptr, norm_w.dev_ptr, gn_ws.dev_ptr, out_x.dev_ptr,
+                T, kHiddenSize, 0u, 1u, kRmsNormEps);
+            return;
+        }
+
+        const bool ok_gn = run_blaslt_gemm_f32(s, h_bf16, ctrl_gain, D, kGateRank, gn_ws, T, deq_ws);
+        const bool ok_fg = ok_gn &&
+                           run_blaslt_gemm_f32(s, h_bf16, ctrl_forget, D, kGateRank, fg_ws, T, deq_ws);
+        if (ok_fg) {
+            k_attn::hip_launch_loop_blend_apply_f32_gf_norm(
+                st, dest_f32.dev_ptr, msg_f32.dev_ptr, gn_ws.dev_ptr, fg_ws.dev_ptr,
+                norm_w.dev_ptr, out_x.dev_ptr,
+                T, D, 0u, 1u, kRmsNormEps);
+        } else {
+            k_attn::hip_launch_loop_blend_gf_norm(
+                st, dest_f32.dev_ptr, msg_f32.dev_ptr, h_bf16.dev_ptr,
+                k_attn::to_qw_args(ctrl_gain), k_attn::to_qw_args(ctrl_forget),
+                norm_w.dev_ptr, out_x.dev_ptr,
+                T, D, kGateRank, 0u, 1u, kRmsNormEps);
+        }
     }
 
     HipDevice*     device_ = nullptr;

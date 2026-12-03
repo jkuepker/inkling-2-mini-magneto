@@ -1065,6 +1065,243 @@ void hip_launch_sample_or_verify(void* hip_stream, const SamplerLaunchArgs& a) {
                        dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0, st, a);
 }
 
+// ============================================================================
+// 7. Phase 7 Batched Greedy Sampler (`B = 1..16` in 2 launches, `g_inv=0`, `PRIV=0`)
+//    & 1-Wave HipGraph-Safe `k_verify_from_argmax_ids` (~2 us for HeadScreen!)
+// ============================================================================
+namespace {
+
+__global__ __launch_bounds__(256, 2) void k_sample_batch_greedy_s1(SampleBatchGreedyLaunchArgs a) {
+    const uint32_t chunk = blockIdx.x;
+    const uint32_t b     = blockIdx.y;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t wave  = tid >> 5u;
+    const uint32_t lane  = tid & 31u;
+    if (chunk >= a.num_chunks || b >= a.batch_size) return;
+
+    const uint32_t chunk_sz   = (a.vocab_size + a.num_chunks - 1u) / a.num_chunks;
+    const uint32_t lo         = chunk * chunk_sz;
+    const uint32_t hi         = min(lo + chunk_sz, a.vocab_size);
+    const float*   row        = static_cast<const float*>(a.logits) + static_cast<uint64_t>(b) * a.vocab_size;
+    const bool     ignore_eos = ((a.ignore_eos_bits >> b) & 1u) != 0u;
+
+    float   best_v = -INFINITY;
+    int32_t best_i = 0x7FFFFFFF;
+
+    auto consider = [&](float v, uint32_t idx) {
+        if (ignore_eos && static_cast<int32_t>(idx) == kTokEos) return;
+        if (!is_finite_f32(v)) return;
+        if (samp_better(v, static_cast<int32_t>(idx), best_v, best_i)) {
+            best_v = v;
+            best_i = static_cast<int32_t>(idx);
+        }
+    };
+
+    if (lo < hi) {
+        const uintptr_t addr_lo = reinterpret_cast<uintptr_t>(row + lo);
+        const uint32_t  mis_b   = static_cast<uint32_t>(addr_lo & 15ULL);
+        if ((mis_b & 3u) == 0u) {
+            const uint32_t mis_f  = mis_b >> 2u;
+            const uint32_t vec_lo = (mis_f == 0u) ? lo : (lo + (4u - mis_f));
+            const uint32_t vec_hi = (hi > vec_lo) ? (vec_lo + ((hi - vec_lo) & ~3u)) : vec_lo;
+            if (lo + tid < min(vec_lo, hi)) {
+                consider(row[lo + tid], lo + tid);
+            }
+            for (uint32_t i = vec_lo + tid * 4u; i < vec_hi; i += 256u * 4u) {
+                const float4 v4 = *reinterpret_cast<const float4*>(row + i);
+                consider(v4.x, i + 0u);
+                consider(v4.y, i + 1u);
+                consider(v4.z, i + 2u);
+                consider(v4.w, i + 3u);
+            }
+            if (vec_hi + tid < hi) {
+                consider(row[vec_hi + tid], vec_hi + tid);
+            }
+        } else {
+            for (uint32_t i = lo + tid; i < hi; i += 256u) {
+                consider(row[i], i);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   pv = __shfl_xor(best_v, off, 32);
+        const int32_t pi = __shfl_xor(best_i, off, 32);
+        if (samp_better(pv, pi, best_v, best_i)) {
+            best_v = pv;
+            best_i = pi;
+        }
+    }
+
+    __shared__ float   s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0u) {
+        s_v[wave] = best_v;
+        s_i[wave] = best_i;
+    }
+    lds_barrier();
+
+    if (tid == 0u) {
+        float   bv  = -INFINITY;
+        int32_t bi  = 0x7FFFFFFF;
+        bool    any = false;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (s_i[w] != 0x7FFFFFFF && (!any || samp_better(s_v[w], s_i[w], bv, bi))) {
+                bv  = s_v[w];
+                bi  = s_i[w];
+                any = true;
+            }
+        }
+        const uint64_t out_off = static_cast<uint64_t>(b) * kSampChunks + chunk;
+        static_cast<float*>(a.part_vals)[out_off]  = any ? bv : -INFINITY;
+        static_cast<int32_t*>(a.part_ids)[out_off] = any ? bi : 0x7FFFFFFF;
+    }
+}
+
+__global__ __launch_bounds__(64, 4) void k_sample_batch_greedy_s2(SampleBatchGreedyLaunchArgs a) {
+    const uint32_t b    = blockIdx.x;
+    const uint32_t tid  = threadIdx.x; // 0..63 (2 waves)
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    if (b >= a.batch_size || a.out_feedback_slots == nullptr) return;
+
+    const uint64_t off = static_cast<uint64_t>(b) * kSampChunks;
+    float   bv = -INFINITY;
+    int32_t bi = 0x7FFFFFFF;
+    if (tid < a.num_chunks) {
+        bv = static_cast<const float*>(a.part_vals)[off + tid];
+        bi = static_cast<const int32_t*>(a.part_ids)[off + tid];
+    }
+
+    #pragma unroll
+    for (int off_s = 16; off_s > 0; off_s >>= 1) {
+        const float   pv = __shfl_xor(bv, off_s, 32);
+        const int32_t pi = __shfl_xor(bi, off_s, 32);
+        if (pi != 0x7FFFFFFF && (bi == 0x7FFFFFFF || samp_better(pv, pi, bv, bi))) {
+            bv = pv;
+            bi = pi;
+        }
+    }
+
+    __shared__ float   s_v[2];
+    __shared__ int32_t s_i[2];
+    if (lane == 0u) {
+        s_v[wave] = bv;
+        s_i[wave] = bi;
+    }
+    lds_barrier();
+
+    if (tid == 0u) {
+        float   fv = s_v[0];
+        int32_t fi = s_i[0];
+        if (s_i[1] != 0x7FFFFFFF && (fi == 0x7FFFFFFF || samp_better(s_v[1], s_i[1], fv, fi))) {
+            fv = s_v[1];
+            fi = s_i[1];
+        }
+        const int32_t winner     = (fi == 0x7FFFFFFF) ? 0 : fi;
+        const bool    ignore_eos = ((a.ignore_eos_bits >> b) & 1u) != 0u;
+        const uint32_t eos_flag  = (!ignore_eos && winner == kTokEos) ? 1u : 0u;
+
+        TokenFeedbackSlot slot{};
+        slot.token_ids[0] = winner;
+        #pragma unroll
+        for (uint32_t i = 1u; i < kDFlashMaxDraft + 1u; ++i) {
+            slot.token_ids[i] = 0;
+        }
+        slot.num_emitted      = 1u;
+        slot.seq_id           = 0u;
+        slot.step_index       = 0u;
+        slot.flags            = eos_flag | 2u; // bit0=EOS hit, bit1=ready
+        slot.gpu_timestamp_ns = 0ULL;
+        static_cast<TokenFeedbackSlot*>(a.out_feedback_slots)[b] = slot;
+    }
+}
+
+__global__ __launch_bounds__(32, 1) void k_verify_from_argmax_ids(VerifyFromArgmaxLaunchArgs a) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    if (a.argmax_ids == nullptr || a.out_feedback_dev == nullptr) return;
+
+    const StepParams* sp = static_cast<const StepParams*>(a.step_params);
+    const int32_t* argmax_ids = static_cast<const int32_t*>(a.argmax_ids);
+    const int32_t* draft_ids  = (a.draft_ids != nullptr)
+                                  ? static_cast<const int32_t*>(a.draft_ids)
+                                  : ((sp != nullptr) ? sp->draft_ids : nullptr);
+
+    const uint32_t R_arg = (a.num_rows > 0u) ? a.num_rows : 1u;
+    const uint32_t R     = min(R_arg, static_cast<uint32_t>(kDFlashMaxDraft + 1u));
+    const bool     eff_ignore_eos = (sp != nullptr) ? (sp->ignore_eos != 0u) : a.ignore_eos;
+    const int32_t  eff_eos        = (a.eos_token_id >= 0) ? a.eos_token_id : kTokEos;
+
+    int32_t  tokens[kDFlashMaxDraft + 1u];
+    #pragma unroll
+    for (uint32_t i = 0u; i < kDFlashMaxDraft + 1u; ++i) tokens[i] = 0;
+
+    uint32_t emitted = 1u;
+    if (R <= 1u || draft_ids == nullptr) {
+        tokens[0] = argmax_ids[0];
+        emitted   = 1u;
+    } else {
+        uint32_t K = R - 1u;
+        if (sp != nullptr && sp->draft_k > 0u) {
+            K = min(K, sp->draft_k);
+        }
+        uint32_t accepted = 0u;
+        while (accepted < K && argmax_ids[accepted] == draft_ids[accepted]) {
+            tokens[accepted] = draft_ids[accepted];
+            ++accepted;
+        }
+        tokens[accepted] = argmax_ids[accepted];
+        emitted          = accepted + 1u;
+    }
+
+    uint32_t flags = 0u;
+    if (!eff_ignore_eos) {
+        for (uint32_t i = 0u; i < emitted; ++i) {
+            if (tokens[i] == eff_eos) {
+                emitted = i + 1u;
+                flags  |= 1u; // EOS hit
+                break;
+            }
+        }
+    }
+
+    TokenFeedbackSlot slot{};
+    #pragma unroll
+    for (uint32_t i = 0u; i < kDFlashMaxDraft + 1u; ++i) {
+        slot.token_ids[i] = (i < emitted) ? tokens[i] : 0;
+    }
+    slot.num_emitted      = emitted;
+    slot.seq_id           = (sp != nullptr) ? sp->seq_id : 0u;
+    slot.step_index       = (sp != nullptr) ? sp->step_index : 0u;
+    slot.flags            = flags | 2u; // ready
+    slot.gpu_timestamp_ns = 0ULL;
+    *static_cast<TokenFeedbackSlot*>(a.out_feedback_dev) = slot;
+}
+
+} // namespace
+
+void hip_launch_sample_batch_greedy(void* hip_stream, const SampleBatchGreedyLaunchArgs& a) {
+    if (a.batch_size == 0u || a.vocab_size == 0u || a.num_chunks == 0u) return;
+    hipStream_t st = static_cast<hipStream_t>(hip_stream);
+
+    SampleBatchGreedyLaunchArgs args = a;
+    if (args.num_chunks > kSampChunks) args.num_chunks = kSampChunks;
+
+    hipLaunchKernelGGL(k_sample_batch_greedy_s1,
+                       dim3(args.num_chunks, args.batch_size, 1u), dim3(256u, 1u, 1u), 0, st, args);
+    hipLaunchKernelGGL(k_sample_batch_greedy_s2,
+                       dim3(args.batch_size, 1u, 1u), dim3(64u, 1u, 1u), 0, st, args);
+}
+
+void hip_launch_verify_from_argmax_ids(void* hip_stream, const VerifyFromArgmaxLaunchArgs& a) {
+    if (a.argmax_ids == nullptr || a.out_feedback_dev == nullptr) return;
+    hipStream_t st = static_cast<hipStream_t>(hip_stream);
+    hipLaunchKernelGGL(k_verify_from_argmax_ids,
+                       dim3(1u, 1u, 1u), dim3(32u, 1u, 1u), 0, st, a);
+}
+
 void hip_launch_prompt_logprobs(void* hip_stream, const PromptLogprobsLaunchArgs& a) {
     if (a.num_tokens == 0u || a.vocab_size == 0u) return;
     hipStream_t st = static_cast<hipStream_t>(hip_stream);

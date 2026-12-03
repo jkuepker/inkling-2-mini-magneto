@@ -238,6 +238,82 @@ public:
     }
 
     virtual void clear_moe_tree_topology() noexcept {}
+
+    // Phase 7: Startup GPU-built exact NVFP4 multi-row HeadScreen (`R = 1..16`, 0-bit-diff greedy argmax),
+    // 1-launch batched greedy sampler, and single-wave verify-from-argmax-ids.
+    virtual Status build_nvfp4_head_screen(HipStream& s, const QuantWeightView& unembed) {
+        (void)s;
+        (void)unembed;
+        return Status::Ok();
+    }
+
+    virtual bool has_nvfp4_head_screen() const noexcept { return false; }
+
+    virtual void launch_head_screen_nvfp4_multi(HipStream& s,
+                                                const DeviceView& hidden,
+                                                const QuantWeightView& unembed_exact,
+                                                const DeviceView& out_argmax_ids,
+                                                const DeviceView& out_max_logits,
+                                                uint32_t num_rows,
+                                                bool ignore_eos = false,
+                                                int32_t eos_token_id = -1) {
+        (void)s;
+        (void)hidden;
+        (void)unembed_exact;
+        (void)out_argmax_ids;
+        (void)out_max_logits;
+        (void)num_rows;
+        (void)ignore_eos;
+        (void)eos_token_id;
+    }
+
+    virtual void launch_sample_batch_greedy(HipStream& s,
+                                            const DeviceView& logits,
+                                            const DeviceView& out_feedback_slots,
+                                            uint32_t batch_size,
+                                            uint32_t vocab_size,
+                                            uint32_t ignore_eos_bits = 0u) {
+        const uint64_t row_bytes = static_cast<uint64_t>(vocab_size) * sizeof(float);
+        for (uint32_t b = 0u; b < batch_size; ++b) {
+            SamplerDispatch sp{};
+            sp.logits           = logits.slice(static_cast<uint64_t>(b) * row_bytes, row_bytes);
+            sp.out_feedback_dev = out_feedback_slots.slice(
+                static_cast<uint64_t>(b) * sizeof(TokenFeedbackSlot), sizeof(TokenFeedbackSlot));
+            sp.num_rows         = 1u;
+            sp.temperature      = 0.0f;
+            sp.ignore_eos       = ((ignore_eos_bits >> b) & 1u) != 0u;
+            launch_sample_or_verify(s, sp);
+        }
+    }
+
+    virtual void launch_verify_from_argmax_ids(HipStream& s,
+                                               const DeviceView& argmax_ids,
+                                               const DeviceView& draft_ids,
+                                               const DeviceView& step_params,
+                                               const DeviceView& out_feedback_dev,
+                                               uint32_t num_rows,
+                                               bool ignore_eos = false,
+                                               int32_t eos_token_id = -1) {
+        (void)s;
+        (void)argmax_ids;
+        (void)draft_ids;
+        (void)step_params;
+        (void)out_feedback_dev;
+        (void)num_rows;
+        (void)ignore_eos;
+        (void)eos_token_id;
+    }
+
+    // Compute-queue BF16 element copy (avoids compute<->SDMA switch on tiny T<=16 copies).
+    virtual void launch_copy_bf16(HipStream& s,
+                                  const DeviceView& src_bf16,
+                                  const DeviceView& dst_bf16,
+                                  uint64_t num_elems) {
+        if (num_elems > 0u) {
+            const uint64_t bytes = num_elems * sizeof(uint16_t);
+            (void)s.copy_d2d_async(src_bf16.slice(0, bytes), dst_bf16.slice(0, bytes), bytes);
+        }
+    }
 };
 
 // Factory implemented in `src/kernels/registry.cpp` composing `MoeDispatcher` + `AttnDispatcher`.
@@ -287,6 +363,8 @@ struct ForwardTraceStats {
     uint32_t prefill_visits            = 0;
     uint32_t ctrl_bf16_uses            = 0;
     uint32_t head_screen_calls         = 0;
+    uint32_t nvfp4_head_screen_calls   = 0;
+    uint32_t batch_greedy_sampler_calls = 0;
     uint32_t head_screen_eos_fallbacks = 0;
     uint32_t full_lm_head_calls        = 0;
     uint32_t taps_exported             = 0;
@@ -603,6 +681,9 @@ public:
     bool head_screen_enabled() const noexcept {
         return head_screen_enabled_.load(std::memory_order_relaxed);
     }
+    bool has_nvfp4_head_screen() const noexcept {
+        return ext_kernels_ != nullptr && ext_kernels_->has_nvfp4_head_screen();
+    }
     void set_hip_graphs_enabled(bool enabled) noexcept {
         hip_graphs_enabled_.store(enabled, std::memory_order_relaxed);
     }
@@ -630,8 +711,25 @@ public:
     DeviceView tap_view(uint32_t idx) const noexcept { return (idx < 4u) ? tap_bufs_[idx] : DeviceView{}; }
 
 private:
+    bool can_use_nvfp4_head_screen(const SamplingParams& sp,
+                                   bool has_grammar,
+                                   uint32_t num_rows) const noexcept;
+
     bool can_use_head_screen(const SamplingParams& sp,
                              bool has_grammar) const noexcept;
+
+    Status copy_bf16_fast(const DeviceView& src,
+                          const DeviceView& dst,
+                          uint32_t num_rows,
+                          uint32_t hidden_size);
+
+    Status emit_batched_decode_graph_body(uint32_t batch_size,
+                                          KVDtype kv_dtype,
+                                          uint32_t bucket_max_pos,
+                                          bool batch_exact_rows,
+                                          bool first_ignore_eos,
+                                          bool use_batch_nvfp4_hs,
+                                          ForwardTraceStats* out_trace);
 
     Status compute_dflash_token_embed(int32_t tok_id, const DeviceView& out_embed_1xD);
 

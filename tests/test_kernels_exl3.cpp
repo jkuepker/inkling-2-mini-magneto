@@ -1067,8 +1067,8 @@ bool test_exl3_phase4_t2048_and_batched(HipDevice& dev, HipStream& s) {
         CHECK_STATUS(download_vec(s, d_out_r1.view(), H, &r1_gold[pi]), "p4 exl3 dl r1");
     }
 
-    // Verify B=8, 24, 64 (BM=16), T=136 (BM=64), AND T=4224 single-pass (BM=64, 260 MiB scratch!)
-    for (uint32_t T : {8u, 24u, 64u, 136u, 4224u}) {
+    // Verify B=8, 24, 64 (BM=16), T=136 (BM=64), T=300 (BM=128 partial tail), AND T=4224 single-pass (BM=128!)
+    for (uint32_t T : {8u, 24u, 64u, 136u, 300u, 4224u}) {
         MoeExpertDispatch mp{};
         mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
         mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_t.view();
@@ -1120,6 +1120,60 @@ bool test_exl3_phase4_t2048_and_batched(HipDevice& dev, HipStream& s) {
         std::vector<uint16_t> replayed;
         CHECK_STATUS(download_vec(s, d_out_t.view(), R_g * H, &replayed), "p5 exl3 dl graph");
         CHECK(replayed == eager, "EXL3 P5 HIP Graph replay mismatch at R=%u!", R_g);
+    }
+
+    // Phase 7: Also verify `BM=128` with reversed K-bits (`k_w13 = 3, k_w2 = 2`) at T=300 & T=1024!
+    {
+        const uint32_t T_rev = 1024u;
+        const uint32_t kw13_r = 3u, kw2_r = 2u;
+        std::vector<uint32_t> hw13_r(static_cast<size_t>(E) * (I >> 7) * 2u * (H >> 4) * 8u * (8u * kw13_r));
+        std::vector<uint32_t> hw2_r(static_cast<size_t>(E) * (H >> 7) * (I >> 4) * 8u * (8u * kw2_r));
+        for (size_t i = 0; i < hw13_r.size(); ++i) hw13_r[i] = static_cast<uint32_t>(i * 1664525u + 1013904223u);
+        for (size_t i = 0; i < hw2_r.size(); ++i)  hw2_r[i]  = static_cast<uint32_t>(i * 214013u + 2531011u);
+        DeviceBuffer dw13_r, dw2_r;
+        CHECK_STATUS(upload_vec(dev, s, hw13_r, &dw13_r), "p7 exl3 w13 k3");
+        CHECK_STATUS(upload_vec(dev, s, hw2_r, &dw2_r), "p7 exl3 w2 k2");
+        QuantWeightView qw13_r = qw13, qw2_r = qw2;
+        qw13_r.data = dw13_r.view(); qw13_r.quant_kind = QuantKind::EXL3_MCG_K3;
+        qw2_r.data  = dw2_r.view();  qw2_r.quant_kind  = QuantKind::EXL3_MCG_K2;
+
+        const std::array<uint32_t, 4> probes = {0u, 127u, 299u, 1023u};
+        std::array<std::vector<uint16_t>, 4> gold_r;
+        for (size_t pi = 0; pi < probes.size(); ++pi) {
+            const uint32_t r = probes[pi];
+            MoeExpertDispatch mp{};
+            mp.mlp_in     = d_x.view(static_cast<uint64_t>(r) * H * 2ULL, H * 2ULL);
+            mp.expert_ids = d_ids.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+            mp.expert_wts = d_wts.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+            mp.w13 = qw13_r; mp.w2 = qw2_r; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_r1.view();
+            mp.num_rows = 1u; mp.exact_rows = true;
+            disp.launch_moe(s, mp);
+            CHECK_STATUS(s.synchronize(), "p7 exl3 r1 rev");
+            CHECK_STATUS(download_vec(s, d_out_r1.view(), H, &gold_r[pi]), "p7 exl3 dl r1 rev");
+        }
+        for (uint32_t T : {300u, T_rev}) {
+            MoeExpertDispatch mp{};
+            mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
+            mp.w13 = qw13_r; mp.w2 = qw2_r; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_t.view();
+            mp.num_rows = T; mp.exact_rows = false; mp.use_wmma_bf16 = true;
+            disp.launch_moe(s, mp);
+            CHECK_STATUS(s.synchronize(), "p7 exl3 bm128 rev");
+            for (size_t pi = 0; pi < probes.size(); ++pi) {
+                const uint32_t r = probes[pi];
+                if (r >= T) continue;
+                std::vector<uint16_t> got;
+                CHECK_STATUS(download_vec(s, d_out_t.view(static_cast<uint64_t>(r) * H * 2ULL, H * 2ULL), H, &got), "p7 exl3 dl rev");
+                double num = 0.0, den = 0.0;
+                for (uint32_t h = 0u; h < H; ++h) {
+                    const double g = double(bf2f_cpu(got[h])), ref = double(bf2f_cpu(gold_r[pi][h]));
+                    CHECK(std::isfinite(g), "EXL3 P7 BM128 K3/K2 T=%u non-finite at r=%u h=%u", T, r, h);
+                    num += (g - ref) * (g - ref);
+                    den += ref * ref;
+                }
+                const double rel_l2 = std::sqrt(num / std::max(den, 1e-12));
+                CHECK(rel_l2 < 1.5e-2, "EXL3 P7 BM128 K3/K2 T=%u r=%u rel_l2 too high: %.4e", T, r, rel_l2);
+            }
+        }
     }
 
     std::printf("  PASS\n");

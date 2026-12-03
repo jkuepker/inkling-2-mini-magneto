@@ -262,6 +262,20 @@ public:
 
     // 4. GPU Sampler / Rejection Verification & Exact Prompt Logprobs Top-K
     void launch_sample_or_verify(HipStream& s, const SamplerDispatch& p);
+    void launch_sample_batch_greedy(HipStream& s,
+                                    const DeviceView& logits,
+                                    const DeviceView& out_feedback_slots,
+                                    uint32_t batch_size,
+                                    uint32_t vocab_size,
+                                    uint32_t ignore_eos_bits = 0u);
+    void launch_verify_from_argmax_ids(HipStream& s,
+                                       const DeviceView& argmax_ids,
+                                       const DeviceView& draft_ids,
+                                       const DeviceView& step_params,
+                                       const DeviceView& out_feedback_dev,
+                                       uint32_t num_rows,
+                                       bool ignore_eos = false,
+                                       int32_t eos_token_id = -1);
     void launch_prompt_logprobs(HipStream& s, const PromptLogprobsTopKDispatch& p);
 
     // Exact buffer-sizing helpers for callers allocating their own workspaces / snapshot buffers.

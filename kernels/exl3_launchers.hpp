@@ -237,7 +237,7 @@ void launch_exl3_prefill_post_had128_scatter(void* stream,
                                              uint32_t num_rows,
                                              uint32_t hidden_size);
 
-// Phase 3/4 Fused Grouped `gfx1201` FP16 WMMA EXL3 (`bm = 16` for B=8..16 decode, `bm = 64` for prefill).
+// Phase 3/4/7 Fused Grouped `gfx1201` FP16 WMMA EXL3 (`bm = 16` for B=8..64, `bm = 64` for T<=256, `bm = 128` for T>256).
 void launch_exl3_moe_wmma_w13_situ(void* stream,
                                    const void* x_rot_f16,
                                    const void* expert_wts_f32,

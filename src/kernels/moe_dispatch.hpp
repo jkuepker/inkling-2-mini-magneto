@@ -38,6 +38,18 @@ public:
     void launch_head_screen_greedy(HipStream& s, const HeadScreenDispatch& p);
     void launch_lm_head_full(HipStream& s, const LmHeadFullDispatch& p);
 
+    // Phase 7: Startup GPU-built exact NVFP4 HeadScreen (0-bit-diff greedy argmax for R=1..16).
+    Status build_nvfp4_head_screen(HipStream& s, const QuantWeightView& unembed);
+    bool   has_nvfp4_head_screen() const noexcept { return has_nvfp4_head_screen_; }
+    void   launch_head_screen_nvfp4_multi(HipStream& s,
+                                          const DeviceView& hidden,
+                                          const QuantWeightView& unembed_exact,
+                                          const DeviceView& out_argmax_ids,
+                                          const DeviceView& out_max_logits,
+                                          uint32_t num_rows,
+                                          bool ignore_eos = false,
+                                          int32_t eos_token_id = -1);
+
     // Load-time / prefill helper: dequantizes BF16, P12_Lossless, FP8_PerRow, NVFP4, or MXFP8 -> BF16.
     void launch_dequant_to_bf16(HipStream& s, const QuantWeightView& w, const DeviceView& out_bf16);
 
@@ -99,8 +111,9 @@ private:
                                    uint32_t hidden_size, uint32_t inter_size);
 
     HipDevice*   device_      = nullptr;
-    bool         initialized_ = false;
-    uint32_t     ring_idx_    = 0u;
+    bool         initialized_           = false;
+    bool         has_nvfp4_head_screen_ = false;
+    uint32_t     ring_idx_              = 0u;
 
     bool         tree_active_       = false;
     uint32_t     tree_rows_         = 0u;
@@ -111,6 +124,17 @@ private:
     DeviceBuffer aux_buf_;           // 6 MiB: union ring + HeadScreen ws + SIMT y_pair/x_rot + prefill meta + EXL3 Split-K
     DeviceBuffer deq_scratch_buf_;   // 264 MiB: single-pass T<=4224 grouped WMMA prefill (NVFP4/MXFP8/EXL3) / dequant scratch
     DeviceBuffer dummy_buf_;         // 256 B zeroed device buffer for optional bindings
+
+    // Phase 7: Startup GPU-built exact NVFP4 HeadScreen (~261 MiB for V=200058, D=2304; optional on tight VRAM).
+    DeviceBuffer nvhs_weights_buf_;      // Packed: data[V,D/2] | scales[V,D/16] | row_gs[V] | beta[V]
+    DeviceBuffer nvhs_scratch_buf_;      // Packed: a_bits[16,V] | NvhsWorkspace (~16.25 KiB)
+    uint64_t     nvhs_scales_off_  = 0u;
+    uint64_t     nvhs_row_gs_off_  = 0u;
+    uint64_t     nvhs_beta_off_    = 0u;
+    uint64_t     nvhs_ws_off_      = 0u;
+    const void*  nvhs_unembed_ptr_ = nullptr;
+    uint32_t     nvhs_vocab_       = 0u;
+    uint32_t     nvhs_hidden_      = 0u;
 };
 
 } // namespace magneto

@@ -1050,16 +1050,16 @@ __global__ __launch_bounds__(128, 4) void k_attn_decode_exact_s1(AttnDecodeLaunc
 }
 
 // ============================================================================
-// 2a-bis. Option B LDS-Tiled Shared-KV Exact Split-K Core (`RB = 4` rows x `G = 3` GQA heads)
-//         - 4 waves = 1 wave per draft row (`ri = wave = 0..3`), each owning 3 GQA heads in registers!
-//         - All 4 waves cooperatively load & dequant an 8-key contiguous KV tile (2 adjacent keys/wave)
-//           into LDS ONCE -> 12x fewer KV loads & WHT-Q4 dequants, ZERO cross-wave merge barriers,
-//           ZERO `global_inv` (`lds_barrier()` only), `PRIV=0`, <=112 VGPRs!
-//         - Exact LDS footprint: 16,384 B (BF16 -> 4 WGs/CU!) / 20,480 B (Quant -> 3 WGs/CU!).
+// 2a-bis. Phase 7 Lean 1-Head-Per-Wave GQA-Shared Exact Split-K Core (`RB = 1, 2, 4`)
+//         - `NW = 3 * RB` waves (`96 / 192 / 384` threads): each wave owns ONLY ONE `(ri, g)` head!
+//           * `RB = 1` ( 3 waves, `BK =  6`, 3 KB BF16 /  6 KB Quant LDS): 3x KV sharing (R=1 long ctx & B=4..16 batch!)
+//           * `RB = 2` ( 6 waves, `BK = 12`, 6 KB BF16 / 12 KB Quant LDS): 6x KV sharing (R=2 & Local WHT-Q4 verify!)
+//           * `RB = 4` (12 waves, `BK = 12`, 6 KB BF16 / 12 KB Quant LDS): 12x KV sharing (32K/4K Full verify & batch verify!)
+//         - ALL accumulators (`o_sg, a_ch, a_grp, a_all`) fit in 20 VGPRs/wave -> ZERO `s_ch_a`/`s_all_a` LDS,
+//           ~72-96 VGPRs total (vs 206v in Phase 6b!), `PRIV=0`, `g_inv=0`, ZERO `% ring_cap` in inner loop!
 //         - 100.000% 0-bit-diff `rows_exact` vs sequential `R = 1` `k_attn_decode_exact_s1` across:
 //           * BF16, WHT_KQ8B16_VQ4B32, WHT_KQ8B16_VQ8B32, Q8_B32
-//           * SWA-1024 (shifted `lo_r = lo_0 + ri`), Full Paged-256, Hot/Cold boundary, Candidates
-//           * Both multi-split AND `num_splits == 1` fused sink + sigmoid(gate)!
+//           * SWA-1024 (shifted `lo_r`), Full Paged-256, Hot/Cold boundary, Candidates, single-split & multi-split!
 // ============================================================================
 struct SharedSlotView {
     const void*     kv_cache_k;
@@ -1105,28 +1105,34 @@ __device__ __forceinline__ void merge_online_f4(float& m_dst, float& l_dst, floa
     }
 }
 
-template <bool IS_FULL, uint32_t KV_MODE>
-__device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotView& sv,
+template <bool IS_FULL, uint32_t KV_MODE, uint32_t RB>
+__device__ __forceinline__ void decode_exact_shared_gqa_core(const SharedSlotView& sv,
                                                              uint32_t              kvh,
                                                              uint32_t              sp,
                                                              uint32_t              pos0,
                                                              uint32_t              slot_row_base,
                                                              uint32_t              r_local_base,
                                                              uint32_t              r_cnt) {
+    constexpr uint32_t kNW    = kGqaRatio * RB;         // 3, 6, or 12 waves
+    constexpr uint32_t kBK    = (RB == 1u) ? 6u : 12u;  // 6 (RB=1) or 12 (RB=2,4) keys/tile
+    constexpr uint32_t kKpw   = kBK / kNW;              // 2 (RB=1,2) or 1 (RB=4) keys/wave
+    // BF16: uint2[kBK][32] x 2 = kBK * 512 B (3 KB or 6 KB)
+    // Quant: float4[kBK][32] x 2 = kBK * 1024 B (6 KB or 12 KB)
+    constexpr uint32_t kKvU32 = (KV_MODE == 0u) ? (kBK * 128u) : (kBK * 256u);
+
     const uint32_t tid  = threadIdx.x;
-    const uint32_t wave = tid >> 5u; // 0..3 -> owns draft row `ri = wave`
+    const uint32_t wave = tid >> 5u; // 0 .. kNW-1
     const uint32_t lane = tid & 31u;
     const uint32_t d4   = lane * 4u;
+    const uint32_t ri   = (RB == 1u) ? 0u : (wave / kGqaRatio);
+    const uint32_t g    = (RB == 1u) ? wave : (wave - ri * kGqaRatio);
+    const uint32_t h    = kvh * kGqaRatio + g;
 
-    // Exact 16,384 B (BF16, 4 WGs/CU) / 20,480 B (Quant, 3 WGs/CU) LDS budget.
-    // Startup bounds [0..15] reuse `s_kv_buf` before the tile loop (zero extra LDS bytes!).
-    __shared__ alignas(16) uint32_t s_kv_buf[(KV_MODE == 0u) ? 1024u : 2048u];
-    __shared__ alignas(16) float    s_ch_a[4][kGqaRatio][kHeadDim];
-    __shared__ alignas(16) float    s_all_a[4][kGqaRatio][kHeadDim];
+    __shared__ alignas(16) uint32_t s_kv_buf[kKvU32];
 
-    const bool     active_r    = (wave < r_cnt);
-    const uint32_t ridx        = slot_row_base + r_local_base + (active_r ? wave : 0u);
-    const uint32_t pos_r       = pos0 + r_local_base + (active_r ? wave : 0u);
+    const bool     active_r    = (RB == 1u) ? true : (ri < r_cnt);
+    const uint32_t ridx        = slot_row_base + r_local_base + (active_r ? ri : 0u);
+    const uint32_t pos_r       = pos0 + r_local_base + (active_r ? ri : 0u);
     const uint32_t lo_r        = (IS_FULL || pos_r + 1u <= kSlidingWindow) ? 0u : (pos_r + 1u - kSlidingWindow);
     const uint32_t hi_r        = pos_r + 1u;
     const uint32_t n_vis_r     = hi_r - lo_r;
@@ -1135,138 +1141,116 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
     const uint32_t sp_end_r    = (sp + 1u == sv.num_splits) ? hi_r : min(hi_r, sp_lo_r + sp_stride_r);
     const bool     work_r      = active_r && (sp_lo_r < sp_end_r);
 
-    if (lane == 0u) {
-        s_kv_buf[0u + wave]  = work_r ? sp_lo_r : 0xFFFFFFFFu;
-        s_kv_buf[4u + wave]  = work_r ? sp_end_r : 0u;
-        s_kv_buf[8u + wave]  = sp_stride_r;
-        s_kv_buf[12u + wave] = work_r ? 1u : 0u;
-    }
-    lds_barrier();
-
-    uint32_t u_lo        = 0xFFFFFFFFu;
-    uint32_t u_hi        = 0u;
-    uint32_t ref_stride  = 0u;
+    uint32_t u_lo        = sp_lo_r;
+    uint32_t u_hi        = sp_end_r;
     bool     same_stride = true;
-    #pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        if (s_kv_buf[12u + i] != 0u) {
-            const uint32_t lo_i = s_kv_buf[0u + i];
-            const uint32_t hi_i = s_kv_buf[4u + i];
-            const uint32_t st_i = s_kv_buf[8u + i];
-            if (lo_i < u_lo) u_lo = lo_i;
-            if (hi_i > u_hi) u_hi = hi_i;
-            if (ref_stride == 0u) ref_stride = st_i;
-            else if (st_i != ref_stride) same_stride = false;
+
+    if constexpr (RB > 1u) {
+        if (g == 0u && lane == 0u) {
+            s_kv_buf[0u + ri]  = work_r ? sp_lo_r : 0xFFFFFFFFu;
+            s_kv_buf[4u + ri]  = work_r ? sp_end_r : 0u;
+            s_kv_buf[8u + ri]  = sp_stride_r;
+            s_kv_buf[12u + ri] = work_r ? 1u : 0u;
+        }
+        lds_barrier();
+
+        u_lo = 0xFFFFFFFFu;
+        u_hi = 0u;
+        uint32_t ref_stride = 0u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < RB; ++i) {
+            if (s_kv_buf[12u + i] != 0u) {
+                const uint32_t lo_i = s_kv_buf[0u + i];
+                const uint32_t hi_i = s_kv_buf[4u + i];
+                const uint32_t st_i = s_kv_buf[8u + i];
+                if (lo_i < u_lo) u_lo = lo_i;
+                if (hi_i > u_hi) u_hi = hi_i;
+                if (ref_stride == 0u) ref_stride = st_i;
+                else if (st_i != ref_stride) same_stride = false;
+            }
+        }
+        lds_barrier();
+    } else {
+        if (!work_r) {
+            u_lo = 1u;
+            u_hi = 0u;
         }
     }
-    lds_barrier();
 
     if (u_lo >= u_hi) {
         if (active_r) {
-            #pragma unroll
-            for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                const uint32_t h = kvh * kGqaRatio + g;
-                if (sv.num_splits == 1u) {
-                    const uint64_t out_off = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kHeadDim + d4;
-                    st_bf4_u2(sv.out_gated + out_off, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
-                } else if (lane == 0u) {
-                    const uint64_t out_ml_idx = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * sv.num_splits + sp;
-                    sv.scratch_ml[out_ml_idx] = make_float2(-INFINITY, 0.0f);
-                }
+            if (sv.num_splits == 1u) {
+                const uint64_t out_off = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kHeadDim + d4;
+                st_bf4_u2(sv.out_gated + out_off, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+            } else if (lane == 0u) {
+                const uint64_t out_ml_idx = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * sv.num_splits + sp;
+                sv.scratch_ml[out_ml_idx] = make_float2(-INFINITY, 0.0f);
             }
         }
         return;
     }
 
-    const float q_sc         = kInvSqrt128 * kLog2E;
-    const bool  use_wht_cold = (KV_MODE != 0u) && ((KV_MODE == 1u) || kv_uses_wht(sv.kv_dtype));
+    const float     q_sc         = kInvSqrt128 * kLog2E;
+    const bool      use_wht_cold = (KV_MODE != 0u) && ((KV_MODE == 1u) || kv_uses_wht(sv.kv_dtype));
+    const uint16_t* rel_row      = sv.scratch_rel + (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kRelExtent;
 
-    // Per-wave primary Q in registers (BF16 -> q_raw_s; Quant -> q_cold = q_wht_s or q_raw_s).
-    float4 q_reg[kGqaRatio];
-    const uint16_t* rel_row_g[kGqaRatio];
-    #pragma unroll
-    for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-        const uint32_t h = kvh * kGqaRatio + g;
-        rel_row_g[g] = sv.scratch_rel + (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kRelExtent;
-        if (work_r) {
-            const uint64_t q_off = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kHeadDim + d4;
-            if constexpr (KV_MODE != 0u) {
-                if (use_wht_cold && sv.scratch_qwht != nullptr) {
-                    const float4 qw0 = *reinterpret_cast<const float4*>(sv.scratch_qwht + q_off);
-                    q_reg[g] = make_float4(qw0.x * q_sc, qw0.y * q_sc, qw0.z * q_sc, qw0.w * q_sc);
-                } else {
-                    const float4 qr0 = ld_bf4_u2(sv.scratch_q + q_off);
-                    q_reg[g] = make_float4(qr0.x * q_sc, qr0.y * q_sc, qr0.z * q_sc, qr0.w * q_sc);
-                }
+    // Single GQA head Q in 4 VGPRs!
+    float4 q_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (work_r) {
+        const uint64_t q_off = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kHeadDim + d4;
+        if constexpr (KV_MODE != 0u) {
+            if (use_wht_cold && sv.scratch_qwht != nullptr) {
+                const float4 qw0 = *reinterpret_cast<const float4*>(sv.scratch_qwht + q_off);
+                q_reg = make_float4(qw0.x * q_sc, qw0.y * q_sc, qw0.z * q_sc, qw0.w * q_sc);
             } else {
                 const float4 qr0 = ld_bf4_u2(sv.scratch_q + q_off);
-                q_reg[g] = make_float4(qr0.x * q_sc, qr0.y * q_sc, qr0.z * q_sc, qr0.w * q_sc);
+                q_reg = make_float4(qr0.x * q_sc, qr0.y * q_sc, qr0.z * q_sc, qr0.w * q_sc);
             }
         } else {
-            q_reg[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 qr0 = ld_bf4_u2(sv.scratch_q + q_off);
+            q_reg = make_float4(qr0.x * q_sc, qr0.y * q_sc, qr0.z * q_sc, qr0.w * q_sc);
         }
     }
 
-    // Exact 4-level deterministic accumulator state (16-key sub-block -> 64-key chunk -> sp_stride group -> multi-group).
-    float  m_sg[kGqaRatio],  l_sg[kGqaRatio];
-    float4 o_sg[kGqaRatio];
-    float  m_ch[kGqaRatio],  l_ch[kGqaRatio];
-    float  m_grp[kGqaRatio], l_grp[kGqaRatio];
-    float4 a_grp[kGqaRatio];
-    float  m_all[kGqaRatio], l_all[kGqaRatio];
+    // Exact 4-level deterministic accumulator state ALL in registers (20 VGPRs total, 0 LDS!)
+    float  m_sg  = -INFINITY, l_sg  = 0.0f;
+    float4 o_sg  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  m_ch  = -INFINITY, l_ch  = 0.0f;
+    float4 a_ch  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  m_grp = -INFINITY, l_grp = 0.0f;
+    float4 a_grp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  m_all = -INFINITY, l_all = 0.0f;
+    float4 a_all = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    #pragma unroll
-    for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-        m_sg[g]  = -INFINITY; l_sg[g]  = 0.0f; o_sg[g]  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        m_ch[g]  = -INFINITY; l_ch[g]  = 0.0f;
-        m_grp[g] = -INFINITY; l_grp[g] = 0.0f; a_grp[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        m_all[g] = -INFINITY; l_all[g] = 0.0f;
-    }
-
-    const bool multi_grp     = work_r && ((sp_end_r - sp_lo_r) > sp_stride_r);
-    uint32_t   next_grp_end  = work_r ? min(sp_end_r, sp_lo_r + sp_stride_r) : 0u;
+    const bool multi_grp    = work_r && ((sp_end_r - sp_lo_r) > sp_stride_r);
+    uint32_t   next_grp_end = work_r ? min(sp_end_r, sp_lo_r + sp_stride_r) : 0u;
 
     auto flush_if_boundary = [&](uint32_t j_key) {
         const uint32_t rel_j   = j_key - sp_lo_r;
         const bool     end_grp = (j_key + 1u == next_grp_end);
         if (((rel_j & 15u) == 15u) || end_grp) {
             const bool end_ch = ((rel_j & 63u) == 63u) || end_grp;
-            #pragma unroll
-            for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                float4 a_ch = (l_ch[g] > 0.0f)
-                                ? *reinterpret_cast<const float4*>(&s_ch_a[wave][g][d4])
-                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                merge_online_f4(m_ch[g], l_ch[g], a_ch, m_sg[g], l_sg[g], o_sg[g]);
-                m_sg[g] = -INFINITY;
-                l_sg[g] = 0.0f;
-                o_sg[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-
-                if (end_ch) {
-                    merge_online_f4(m_grp[g], l_grp[g], a_grp[g], m_ch[g], l_ch[g], a_ch);
-                    m_ch[g] = -INFINITY;
-                    l_ch[g] = 0.0f;
-                    if (end_grp && multi_grp) {
-                        float4 a_al = (l_all[g] > 0.0f)
-                                        ? *reinterpret_cast<const float4*>(&s_all_a[wave][g][d4])
-                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        merge_online_f4(m_all[g], l_all[g], a_al, m_grp[g], l_grp[g], a_grp[g]);
-                        *reinterpret_cast<float4*>(&s_all_a[wave][g][d4]) = a_al;
-                        m_grp[g] = -INFINITY;
-                        l_grp[g] = 0.0f;
-                        a_grp[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    }
-                } else {
-                    *reinterpret_cast<float4*>(&s_ch_a[wave][g][d4]) = a_ch;
+            merge_online_f4(m_ch, l_ch, a_ch, m_sg, l_sg, o_sg);
+            m_sg = -INFINITY;
+            l_sg = 0.0f;
+            o_sg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (end_ch) {
+                merge_online_f4(m_grp, l_grp, a_grp, m_ch, l_ch, a_ch);
+                m_ch = -INFINITY;
+                l_ch = 0.0f;
+                a_ch = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (end_grp && multi_grp) {
+                    merge_online_f4(m_all, l_all, a_all, m_grp, l_grp, a_grp);
+                    m_grp = -INFINITY;
+                    l_grp = 0.0f;
+                    a_grp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    next_grp_end = min(sp_end_r, next_grp_end + sp_stride_r);
                 }
-            }
-            if (end_grp && multi_grp) {
-                next_grp_end = min(sp_end_r, next_grp_end + sp_stride_r);
             }
         }
     };
 
-    auto load_q_raw_g = [&](uint32_t g) -> float4 {
-        const uint32_t h     = kvh * kGqaRatio + g;
+    auto load_q_raw = [&]() -> float4 {
         const uint64_t q_off = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kHeadDim + d4;
         const float4   qr0   = ld_bf4_u2(sv.scratch_q + q_off);
         return make_float4(qr0.x * q_sc, qr0.y * q_sc, qr0.z * q_sc, qr0.w * q_sc);
@@ -1275,12 +1259,9 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
     auto step_wave_key_raw = [&](uint32_t j_key, float4 k4, float4 v4, bool use_wht) {
         const uint32_t dist = pos_r - j_key;
         const bool     hr   = (dist < kRelExtent);
-        #pragma unroll
-        for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-            const float  rb = hr ? (bf16_to_f32(rel_row_g[g][dist]) * kLog2E) : 0.0f;
-            const float4 q4 = (KV_MODE == 0u || use_wht == use_wht_cold) ? q_reg[g] : load_q_raw_g(g);
-            decode_step_f4(q4, k4, v4, rb, hr, m_sg[g], l_sg[g], o_sg[g]);
-        }
+        const float    rb   = hr ? (bf16_to_f32(rel_row[dist]) * kLog2E) : 0.0f;
+        const float4   q4   = (KV_MODE == 0u || use_wht == use_wht_cold) ? q_reg : load_q_raw();
+        decode_step_f4(q4, k4, v4, rb, hr, m_sg, l_sg, o_sg);
         flush_if_boundary(j_key);
     };
 
@@ -1290,8 +1271,10 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
     const uint32_t pos_first = pos0 + r_local_base;
     const uint32_t pos_last  = pos0 + r_local_base + (r_cnt - 1u);
 
+    // Precompute ring slot ONCE before loop (zero `% ring_cap` integer divisions in inner loop!).
+    uint32_t ring_slot = (!IS_FULL) ? (u_lo % sv.ring_cap) : 0u;
+
     if (!same_stride) {
-        // Rare stride-transition token (4 positions out of 131K): independent per-wave exact path!
         if (work_r) {
             for (uint32_t j = sp_lo_r; j < sp_end_r; ++j) {
                 float4 k4, v4;
@@ -1314,46 +1297,54 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
             }
         }
     } else if constexpr (KV_MODE == 0u) {
-        // BF16 Cooperative 8-key LDS Tile Loop (4 KB KV LDS, 16 KB total -> 4 WGs/CU!)
+        // BF16 Cooperative kBK-key LDS Tile Loop (3 KB or 6 KB LDS -> 8+ WGs/CU!)
         uint2* s_kv_k = reinterpret_cast<uint2*>(s_kv_buf);
-        uint2* s_kv_v = reinterpret_cast<uint2*>(s_kv_buf + 512u);
+        uint2* s_kv_v = reinterpret_cast<uint2*>(s_kv_buf + kBK * 64u);
 
         uint32_t j_tile = u_lo;
         while (j_tile < u_hi) {
-            uint32_t t_hi = min(u_hi, j_tile + 8u);
+            uint32_t t_hi = min(u_hi, j_tile + kBK);
             if (j_tile < pos0) {
                 t_hi = min(t_hi, pos0);
                 if constexpr (IS_FULL) {
                     if (sv.page_tokens == 256u) {
-                        const uint32_t pg_i = j_tile >> 8u;
-                        t_hi = min(t_hi, (pg_i + 1u) << 8u);
-                        const uint32_t  n_tk        = t_hi - j_tile;
-                        const uint32_t  pg          = static_cast<uint32_t>(sv.page_table[pg_i]);
+                        const uint32_t pg_i        = j_tile >> 8u;
+                        t_hi                       = min(t_hi, (pg_i + 1u) << 8u);
+                        const uint32_t  n_tk       = t_hi - j_tile;
+                        const uint32_t  pg         = static_cast<uint32_t>(sv.page_table[pg_i]);
                         const uint64_t  pg_row_base = (static_cast<uint64_t>(pg) * kNumKVHeads + kvh) * 256ULL;
-                        const uint16_t* pk          = static_cast<const uint16_t*>(sv.kv_cache_k) + pg_row_base * kHeadDim + d4;
-                        const uint16_t* pv          = static_cast<const uint16_t*>(sv.kv_cache_v) + pg_row_base * kHeadDim + d4;
-                        const uint32_t  base_tok    = j_tile & 255u;
-                        const uint32_t  tk0         = wave * 2u;
-                        if (tk0 + 1u < n_tk) {
-                            const uint64_t off0 = static_cast<uint64_t>(base_tok + tk0) * kHeadDim;
-                            const uint2 k0 = *reinterpret_cast<const uint2*>(pk + off0);
-                            const uint2 v0 = *reinterpret_cast<const uint2*>(pv + off0);
-                            const uint2 k1 = *reinterpret_cast<const uint2*>(pk + off0 + kHeadDim);
-                            const uint2 v1 = *reinterpret_cast<const uint2*>(pv + off0 + kHeadDim);
-                            s_kv_k[tk0 * 32u + lane]        = k0;
-                            s_kv_v[tk0 * 32u + lane]        = v0;
-                            s_kv_k[(tk0 + 1u) * 32u + lane] = k1;
-                            s_kv_v[(tk0 + 1u) * 32u + lane] = v1;
-                        } else if (tk0 < n_tk) {
-                            const uint64_t off0 = static_cast<uint64_t>(base_tok + tk0) * kHeadDim;
-                            s_kv_k[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pk + off0);
-                            s_kv_v[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pv + off0);
+                        const uint16_t* pk         = static_cast<const uint16_t*>(sv.kv_cache_k) + pg_row_base * kHeadDim + d4;
+                        const uint16_t* pv         = static_cast<const uint16_t*>(sv.kv_cache_v) + pg_row_base * kHeadDim + d4;
+                        const uint32_t  base_tok   = j_tile & 255u;
+                        if constexpr (kKpw == 1u) {
+                            if (wave < n_tk) {
+                                const uint64_t off0 = static_cast<uint64_t>(base_tok + wave) * kHeadDim;
+                                s_kv_k[wave * 32u + lane] = *reinterpret_cast<const uint2*>(pk + off0);
+                                s_kv_v[wave * 32u + lane] = *reinterpret_cast<const uint2*>(pv + off0);
+                            }
+                        } else {
+                            const uint32_t tk0 = wave * 2u;
+                            if (tk0 + 1u < n_tk) {
+                                const uint64_t off0 = static_cast<uint64_t>(base_tok + tk0) * kHeadDim;
+                                const uint2 k0 = *reinterpret_cast<const uint2*>(pk + off0);
+                                const uint2 v0 = *reinterpret_cast<const uint2*>(pv + off0);
+                                const uint2 k1 = *reinterpret_cast<const uint2*>(pk + off0 + kHeadDim);
+                                const uint2 v1 = *reinterpret_cast<const uint2*>(pv + off0 + kHeadDim);
+                                s_kv_k[tk0 * 32u + lane]        = k0;
+                                s_kv_v[tk0 * 32u + lane]        = v0;
+                                s_kv_k[(tk0 + 1u) * 32u + lane] = k1;
+                                s_kv_v[(tk0 + 1u) * 32u + lane] = v1;
+                            } else if (tk0 < n_tk) {
+                                const uint64_t off0 = static_cast<uint64_t>(base_tok + tk0) * kHeadDim;
+                                s_kv_k[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pk + off0);
+                                s_kv_v[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pv + off0);
+                            }
                         }
                     } else {
                         const uint32_t n_tk = t_hi - j_tile;
                         #pragma unroll
-                        for (uint32_t kk = 0u; kk < 2u; ++kk) {
-                            const uint32_t tk = wave * 2u + kk;
+                        for (uint32_t kk = 0u; kk < kKpw; ++kk) {
+                            const uint32_t tk = wave * kKpw + kk;
                             if (tk < n_tk) {
                                 const uint64_t row = kv_row_index(j_tile + tk, kvh, true, kNumKVHeads,
                                                                   sv.ring_cap, sv.page_tokens, sv.page_table);
@@ -1366,35 +1357,43 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                     }
                 } else {
                     const uint32_t  ring_cap = sv.ring_cap;
-                    const uint32_t  slot0    = j_tile % ring_cap;
-                    t_hi = min(t_hi, j_tile + (ring_cap - slot0));
+                    const uint32_t  slot0    = ring_slot;
+                    t_hi                     = min(t_hi, j_tile + (ring_cap - slot0));
                     const uint32_t  n_tk     = t_hi - j_tile;
                     const uint16_t* pk       = static_cast<const uint16_t*>(sv.kv_cache_k) +
                                                static_cast<uint64_t>(kvh) * ring_cap * kHeadDim + d4;
                     const uint16_t* pv       = static_cast<const uint16_t*>(sv.kv_cache_v) +
                                                static_cast<uint64_t>(kvh) * ring_cap * kHeadDim + d4;
-                    const uint32_t  tk0      = wave * 2u;
-                    if (tk0 + 1u < n_tk) {
-                        const uint64_t off0 = static_cast<uint64_t>(slot0 + tk0) * kHeadDim;
-                        const uint2 k0 = *reinterpret_cast<const uint2*>(pk + off0);
-                        const uint2 v0 = *reinterpret_cast<const uint2*>(pv + off0);
-                        const uint2 k1 = *reinterpret_cast<const uint2*>(pk + off0 + kHeadDim);
-                        const uint2 v1 = *reinterpret_cast<const uint2*>(pv + off0 + kHeadDim);
-                        s_kv_k[tk0 * 32u + lane]        = k0;
-                        s_kv_v[tk0 * 32u + lane]        = v0;
-                        s_kv_k[(tk0 + 1u) * 32u + lane] = k1;
-                        s_kv_v[(tk0 + 1u) * 32u + lane] = v1;
-                    } else if (tk0 < n_tk) {
-                        const uint64_t off0 = static_cast<uint64_t>(slot0 + tk0) * kHeadDim;
-                        s_kv_k[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pk + off0);
-                        s_kv_v[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pv + off0);
+                    if constexpr (kKpw == 1u) {
+                        if (wave < n_tk) {
+                            const uint64_t off0 = static_cast<uint64_t>(slot0 + wave) * kHeadDim;
+                            s_kv_k[wave * 32u + lane] = *reinterpret_cast<const uint2*>(pk + off0);
+                            s_kv_v[wave * 32u + lane] = *reinterpret_cast<const uint2*>(pv + off0);
+                        }
+                    } else {
+                        const uint32_t tk0 = wave * 2u;
+                        if (tk0 + 1u < n_tk) {
+                            const uint64_t off0 = static_cast<uint64_t>(slot0 + tk0) * kHeadDim;
+                            const uint2 k0 = *reinterpret_cast<const uint2*>(pk + off0);
+                            const uint2 v0 = *reinterpret_cast<const uint2*>(pv + off0);
+                            const uint2 k1 = *reinterpret_cast<const uint2*>(pk + off0 + kHeadDim);
+                            const uint2 v1 = *reinterpret_cast<const uint2*>(pv + off0 + kHeadDim);
+                            s_kv_k[tk0 * 32u + lane]        = k0;
+                            s_kv_v[tk0 * 32u + lane]        = v0;
+                            s_kv_k[(tk0 + 1u) * 32u + lane] = k1;
+                            s_kv_v[(tk0 + 1u) * 32u + lane] = v1;
+                        } else if (tk0 < n_tk) {
+                            const uint64_t off0 = static_cast<uint64_t>(slot0 + tk0) * kHeadDim;
+                            s_kv_k[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pk + off0);
+                            s_kv_v[tk0 * 32u + lane] = *reinterpret_cast<const uint2*>(pv + off0);
+                        }
                     }
                 }
             } else {
                 const uint32_t n_tk = t_hi - j_tile;
                 #pragma unroll
-                for (uint32_t kk = 0u; kk < 2u; ++kk) {
-                    const uint32_t tk = wave * 2u + kk;
+                for (uint32_t kk = 0u; kk < kKpw; ++kk) {
+                    const uint32_t tk = wave * kKpw + kk;
                     if (tk < n_tk) {
                         const uint32_t cand_row = slot_row_base + ((j_tile + tk) - pos0);
                         const uint64_t off      = (static_cast<uint64_t>(cand_row) * kNumKVHeads + kvh) * kHeadDim + d4;
@@ -1413,10 +1412,7 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                     for (uint32_t tk = tk_lo; tk < tk_hi; ++tk) {
                         const float4 k4 = u2_to_bf4(s_kv_k[tk * 32u + lane]);
                         const float4 v4 = u2_to_bf4(s_kv_v[tk * 32u + lane]);
-                        #pragma unroll
-                        for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                            decode_step_f4(q_reg[g], k4, v4, 0.0f, false, m_sg[g], l_sg[g], o_sg[g]);
-                        }
+                        decode_step_f4(q_reg, k4, v4, 0.0f, false, m_sg, l_sg, o_sg);
                         flush_if_boundary(j_tile + tk);
                     }
                 } else {
@@ -1426,22 +1422,23 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                         const float4   v4    = u2_to_bf4(s_kv_v[tk * 32u + lane]);
                         const uint32_t dist  = pos_r - j_key;
                         const bool     hr    = (dist < kRelExtent);
-                        #pragma unroll
-                        for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                            const float rb = hr ? (bf16_to_f32(rel_row_g[g][dist]) * kLog2E) : 0.0f;
-                            decode_step_f4(q_reg[g], k4, v4, rb, hr, m_sg[g], l_sg[g], o_sg[g]);
-                        }
+                        const float    rb    = hr ? (bf16_to_f32(rel_row[dist]) * kLog2E) : 0.0f;
+                        decode_step_f4(q_reg, k4, v4, rb, hr, m_sg, l_sg, o_sg);
                         flush_if_boundary(j_key);
                     }
                 }
             }
             lds_barrier();
+            if constexpr (!IS_FULL) {
+                ring_slot += (t_hi - j_tile);
+                if (ring_slot >= sv.ring_cap) ring_slot -= sv.ring_cap;
+            }
             j_tile = t_hi;
         }
     } else {
-        // Quantized KV (WHT-Q4 / Q8 + Hot BF16) Cooperative 8-key LDS Tile Loop (8 KB KV LDS, 20 KB total -> 3 WGs/CU!)
+        // Quantized KV (WHT-Q4 / Q8 + Hot BF16) Cooperative kBK-key LDS Tile Loop (6 KB or 12 KB LDS!)
         float4* s_kv_k = reinterpret_cast<float4*>(s_kv_buf);
-        float4* s_kv_v = reinterpret_cast<float4*>(s_kv_buf + 1024u);
+        float4* s_kv_v = reinterpret_cast<float4*>(s_kv_buf + kBK * 128u);
 
         const uint32_t cold_lo    = sv.has_hot ? 4u : 0u;
         const uint32_t cold_hi    = sv.has_hot ? ((pos_first > 48u) ? min(pos0, pos_first - 48u) : 0u) : pos0;
@@ -1450,12 +1447,12 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
         uint32_t j_tile = u_lo;
         while (j_tile < u_hi) {
             if (j_tile >= cold_lo && j_tile < cold_hi && (!IS_FULL || sv.page_tokens == 256u)) {
-                // Case 1 (99.8% of 32K tiles): Pure Cold WHT-Q4/Q8 contiguous cooperative load + dequant!
-                uint32_t t_hi = min(min(u_hi, cold_hi), j_tile + 8u);
-                const int8_t*  pk_base = nullptr;
-                const uint8_t* pv_base = nullptr;
-                const __half*  sk_base = nullptr;
-                const __half*  sv_base = nullptr;
+                // Case 1 (99.8% of 32K tiles): Pure Cold WHT-Q4/Q8 cooperative load + dequant ONCE across kNW queries!
+                uint32_t t_hi = min(min(u_hi, cold_hi), j_tile + kBK);
+                const int8_t*  pk_base  = nullptr;
+                const uint8_t* pv_base  = nullptr;
+                const __half*  sk_base  = nullptr;
+                const __half*  sv_base  = nullptr;
                 uint32_t       base_tok = 0u;
                 if constexpr (IS_FULL) {
                     const uint32_t pg_i        = j_tile >> 8u;
@@ -1468,7 +1465,7 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                     sv_base  = sv.kv_scales_v + pg_row_base * 4ULL;
                     base_tok = j_tile & 255u;
                 } else {
-                    const uint32_t slot0         = j_tile % sv.ring_cap;
+                    const uint32_t slot0         = ring_slot;
                     t_hi                         = min(t_hi, j_tile + (sv.ring_cap - slot0));
                     const uint64_t head_row_base = static_cast<uint64_t>(kvh) * sv.ring_cap;
                     pk_base  = static_cast<const int8_t*>(sv.kv_cache_k) + head_row_base * kHeadDim;
@@ -1479,68 +1476,95 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                 }
 
                 const uint32_t n_tk = t_hi - j_tile;
-                const uint32_t tk0  = wave * 2u;
-                if (tk0 + 1u < n_tk) {
-                    const uint32_t tok0    = base_tok + tk0;
-                    const float    sk_lane = (lane < 2u * knb) ? __half2float(sk_base[tok0 * knb + lane]) : 0.0f;
-                    const float    sv_lane = (lane < 8u)       ? __half2float(sv_base[tok0 * 4u  + lane]) : 0.0f;
-                    const char4    kq0     = *reinterpret_cast<const char4*>(pk_base + tok0 * kHeadDim + d4);
-                    const char4    kq1     = *reinterpret_cast<const char4*>(pk_base + (tok0 + 1u) * kHeadDim + d4);
-                    const float    sk0     = __shfl(sk_lane, static_cast<int>(k_blk_idx), 32);
-                    const float    sk1     = __shfl(sk_lane, static_cast<int>(knb + k_blk_idx), 32);
-                    const float    svf0    = __shfl(sv_lane, static_cast<int>(v_blk_idx), 32);
-                    const float    svf1    = __shfl(sv_lane, static_cast<int>(4u + v_blk_idx), 32);
+                if constexpr (kKpw == 1u) {
+                    if (wave < n_tk) {
+                        const uint32_t tok0    = base_tok + wave;
+                        const float    sk_lane = (lane < knb) ? __half2float(sk_base[tok0 * knb + lane]) : 0.0f;
+                        const float    sv_lane = (lane < 4u)  ? __half2float(sv_base[tok0 * 4u  + lane]) : 0.0f;
+                        const char4    kq0     = *reinterpret_cast<const char4*>(pk_base + tok0 * kHeadDim + d4);
+                        const float    sk0     = __shfl(sk_lane, static_cast<int>(k_blk_idx), 32);
+                        const float    svf0    = __shfl(sv_lane, static_cast<int>(v_blk_idx), 32);
+                        float4 v40;
+                        if constexpr (KV_MODE == 1u) {
+                            const uchar2 vp0 = *reinterpret_cast<const uchar2*>(pv_base + tok0 * 64u + lane * 2u);
+                            v40 = make_float4(static_cast<float>(static_cast<int>(vp0.x & 15u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.x >> 4u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.y & 15u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.y >> 4u) - 8) * svf0);
+                        } else {
+                            const char4 vq0 = *reinterpret_cast<const char4*>(
+                                reinterpret_cast<const int8_t*>(pv_base) + tok0 * kHeadDim + d4);
+                            v40 = make_float4(static_cast<float>(vq0.x) * svf0, static_cast<float>(vq0.y) * svf0,
+                                              static_cast<float>(vq0.z) * svf0, static_cast<float>(vq0.w) * svf0);
+                        }
+                        s_kv_k[wave * 32u + lane] = make_float4(static_cast<float>(kq0.x) * sk0, static_cast<float>(kq0.y) * sk0,
+                                                                static_cast<float>(kq0.z) * sk0, static_cast<float>(kq0.w) * sk0);
+                        s_kv_v[wave * 32u + lane] = v40;
+                    }
+                } else {
+                    const uint32_t tk0 = wave * 2u;
+                    if (tk0 + 1u < n_tk) {
+                        const uint32_t tok0    = base_tok + tk0;
+                        const float    sk_lane = (lane < 2u * knb) ? __half2float(sk_base[tok0 * knb + lane]) : 0.0f;
+                        const float    sv_lane = (lane < 8u)       ? __half2float(sv_base[tok0 * 4u  + lane]) : 0.0f;
+                        const char4    kq0     = *reinterpret_cast<const char4*>(pk_base + tok0 * kHeadDim + d4);
+                        const char4    kq1     = *reinterpret_cast<const char4*>(pk_base + (tok0 + 1u) * kHeadDim + d4);
+                        const float    sk0     = __shfl(sk_lane, static_cast<int>(k_blk_idx), 32);
+                        const float    sk1     = __shfl(sk_lane, static_cast<int>(knb + k_blk_idx), 32);
+                        const float    svf0    = __shfl(sv_lane, static_cast<int>(v_blk_idx), 32);
+                        const float    svf1    = __shfl(sv_lane, static_cast<int>(4u + v_blk_idx), 32);
 
-                    float4 v40, v41;
-                    if constexpr (KV_MODE == 1u) {
-                        const uchar2 vp0 = *reinterpret_cast<const uchar2*>(pv_base + tok0 * 64u + lane * 2u);
-                        const uchar2 vp1 = *reinterpret_cast<const uchar2*>(pv_base + (tok0 + 1u) * 64u + lane * 2u);
-                        v40 = make_float4(static_cast<float>(static_cast<int>(vp0.x & 15u) - 8) * svf0,
-                                          static_cast<float>(static_cast<int>(vp0.x >> 4u) - 8) * svf0,
-                                          static_cast<float>(static_cast<int>(vp0.y & 15u) - 8) * svf0,
-                                          static_cast<float>(static_cast<int>(vp0.y >> 4u) - 8) * svf0);
-                        v41 = make_float4(static_cast<float>(static_cast<int>(vp1.x & 15u) - 8) * svf1,
-                                          static_cast<float>(static_cast<int>(vp1.x >> 4u) - 8) * svf1,
-                                          static_cast<float>(static_cast<int>(vp1.y & 15u) - 8) * svf1,
-                                          static_cast<float>(static_cast<int>(vp1.y >> 4u) - 8) * svf1);
-                    } else {
-                        const int8_t* pv8 = reinterpret_cast<const int8_t*>(pv_base);
-                        const char4   vq0 = *reinterpret_cast<const char4*>(pv8 + tok0 * kHeadDim + d4);
-                        const char4   vq1 = *reinterpret_cast<const char4*>(pv8 + (tok0 + 1u) * kHeadDim + d4);
-                        v40 = make_float4(static_cast<float>(vq0.x) * svf0, static_cast<float>(vq0.y) * svf0,
-                                          static_cast<float>(vq0.z) * svf0, static_cast<float>(vq0.w) * svf0);
-                        v41 = make_float4(static_cast<float>(vq1.x) * svf1, static_cast<float>(vq1.y) * svf1,
-                                          static_cast<float>(vq1.z) * svf1, static_cast<float>(vq1.w) * svf1);
+                        float4 v40, v41;
+                        if constexpr (KV_MODE == 1u) {
+                            const uchar2 vp0 = *reinterpret_cast<const uchar2*>(pv_base + tok0 * 64u + lane * 2u);
+                            const uchar2 vp1 = *reinterpret_cast<const uchar2*>(pv_base + (tok0 + 1u) * 64u + lane * 2u);
+                            v40 = make_float4(static_cast<float>(static_cast<int>(vp0.x & 15u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.x >> 4u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.y & 15u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.y >> 4u) - 8) * svf0);
+                            v41 = make_float4(static_cast<float>(static_cast<int>(vp1.x & 15u) - 8) * svf1,
+                                              static_cast<float>(static_cast<int>(vp1.x >> 4u) - 8) * svf1,
+                                              static_cast<float>(static_cast<int>(vp1.y & 15u) - 8) * svf1,
+                                              static_cast<float>(static_cast<int>(vp1.y >> 4u) - 8) * svf1);
+                        } else {
+                            const int8_t* pv8 = reinterpret_cast<const int8_t*>(pv_base);
+                            const char4   vq0 = *reinterpret_cast<const char4*>(pv8 + tok0 * kHeadDim + d4);
+                            const char4   vq1 = *reinterpret_cast<const char4*>(pv8 + (tok0 + 1u) * kHeadDim + d4);
+                            v40 = make_float4(static_cast<float>(vq0.x) * svf0, static_cast<float>(vq0.y) * svf0,
+                                              static_cast<float>(vq0.z) * svf0, static_cast<float>(vq0.w) * svf0);
+                            v41 = make_float4(static_cast<float>(vq1.x) * svf1, static_cast<float>(vq1.y) * svf1,
+                                              static_cast<float>(vq1.z) * svf1, static_cast<float>(vq1.w) * svf1);
+                        }
+                        s_kv_k[tk0 * 32u + lane]        = make_float4(static_cast<float>(kq0.x) * sk0, static_cast<float>(kq0.y) * sk0,
+                                                                      static_cast<float>(kq0.z) * sk0, static_cast<float>(kq0.w) * sk0);
+                        s_kv_v[tk0 * 32u + lane]        = v40;
+                        s_kv_k[(tk0 + 1u) * 32u + lane] = make_float4(static_cast<float>(kq1.x) * sk1, static_cast<float>(kq1.y) * sk1,
+                                                                      static_cast<float>(kq1.z) * sk1, static_cast<float>(kq1.w) * sk1);
+                        s_kv_v[(tk0 + 1u) * 32u + lane] = v41;
+                    } else if (tk0 < n_tk) {
+                        const uint32_t tok0    = base_tok + tk0;
+                        const float    sk_lane = (lane < knb) ? __half2float(sk_base[tok0 * knb + lane]) : 0.0f;
+                        const float    sv_lane = (lane < 4u)  ? __half2float(sv_base[tok0 * 4u  + lane]) : 0.0f;
+                        const char4    kq0     = *reinterpret_cast<const char4*>(pk_base + tok0 * kHeadDim + d4);
+                        const float    sk0     = __shfl(sk_lane, static_cast<int>(k_blk_idx), 32);
+                        const float    svf0    = __shfl(sv_lane, static_cast<int>(v_blk_idx), 32);
+                        float4 v40;
+                        if constexpr (KV_MODE == 1u) {
+                            const uchar2 vp0 = *reinterpret_cast<const uchar2*>(pv_base + tok0 * 64u + lane * 2u);
+                            v40 = make_float4(static_cast<float>(static_cast<int>(vp0.x & 15u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.x >> 4u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.y & 15u) - 8) * svf0,
+                                              static_cast<float>(static_cast<int>(vp0.y >> 4u) - 8) * svf0);
+                        } else {
+                            const char4 vq0 = *reinterpret_cast<const char4*>(
+                                reinterpret_cast<const int8_t*>(pv_base) + tok0 * kHeadDim + d4);
+                            v40 = make_float4(static_cast<float>(vq0.x) * svf0, static_cast<float>(vq0.y) * svf0,
+                                              static_cast<float>(vq0.z) * svf0, static_cast<float>(vq0.w) * svf0);
+                        }
+                        s_kv_k[tk0 * 32u + lane] = make_float4(static_cast<float>(kq0.x) * sk0, static_cast<float>(kq0.y) * sk0,
+                                                               static_cast<float>(kq0.z) * sk0, static_cast<float>(kq0.w) * sk0);
+                        s_kv_v[tk0 * 32u + lane] = v40;
                     }
-                    s_kv_k[tk0 * 32u + lane]        = make_float4(static_cast<float>(kq0.x) * sk0, static_cast<float>(kq0.y) * sk0,
-                                                                  static_cast<float>(kq0.z) * sk0, static_cast<float>(kq0.w) * sk0);
-                    s_kv_v[tk0 * 32u + lane]        = v40;
-                    s_kv_k[(tk0 + 1u) * 32u + lane] = make_float4(static_cast<float>(kq1.x) * sk1, static_cast<float>(kq1.y) * sk1,
-                                                                  static_cast<float>(kq1.z) * sk1, static_cast<float>(kq1.w) * sk1);
-                    s_kv_v[(tk0 + 1u) * 32u + lane] = v41;
-                } else if (tk0 < n_tk) {
-                    const uint32_t tok0    = base_tok + tk0;
-                    const float    sk_lane = (lane < knb) ? __half2float(sk_base[tok0 * knb + lane]) : 0.0f;
-                    const float    sv_lane = (lane < 4u)  ? __half2float(sv_base[tok0 * 4u  + lane]) : 0.0f;
-                    const char4    kq0     = *reinterpret_cast<const char4*>(pk_base + tok0 * kHeadDim + d4);
-                    const float    sk0     = __shfl(sk_lane, static_cast<int>(k_blk_idx), 32);
-                    const float    svf0    = __shfl(sv_lane, static_cast<int>(v_blk_idx), 32);
-                    float4 v40;
-                    if constexpr (KV_MODE == 1u) {
-                        const uchar2 vp0 = *reinterpret_cast<const uchar2*>(pv_base + tok0 * 64u + lane * 2u);
-                        v40 = make_float4(static_cast<float>(static_cast<int>(vp0.x & 15u) - 8) * svf0,
-                                          static_cast<float>(static_cast<int>(vp0.x >> 4u) - 8) * svf0,
-                                          static_cast<float>(static_cast<int>(vp0.y & 15u) - 8) * svf0,
-                                          static_cast<float>(static_cast<int>(vp0.y >> 4u) - 8) * svf0);
-                    } else {
-                        const char4 vq0 = *reinterpret_cast<const char4*>(
-                            reinterpret_cast<const int8_t*>(pv_base) + tok0 * kHeadDim + d4);
-                        v40 = make_float4(static_cast<float>(vq0.x) * svf0, static_cast<float>(vq0.y) * svf0,
-                                          static_cast<float>(vq0.z) * svf0, static_cast<float>(vq0.w) * svf0);
-                    }
-                    s_kv_k[tk0 * 32u + lane] = make_float4(static_cast<float>(kq0.x) * sk0, static_cast<float>(kq0.y) * sk0,
-                                                           static_cast<float>(kq0.z) * sk0, static_cast<float>(kq0.w) * sk0);
-                    s_kv_v[tk0 * 32u + lane] = v40;
                 }
                 lds_barrier();
 
@@ -1552,10 +1576,7 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                         for (uint32_t tk = tk_lo; tk < tk_hi; ++tk) {
                             const float4 k4 = s_kv_k[tk * 32u + lane];
                             const float4 v4 = s_kv_v[tk * 32u + lane];
-                            #pragma unroll
-                            for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                                decode_step_f4(q_reg[g], k4, v4, 0.0f, false, m_sg[g], l_sg[g], o_sg[g]);
-                            }
+                            decode_step_f4(q_reg, k4, v4, 0.0f, false, m_sg, l_sg, o_sg);
                             flush_if_boundary(j_tile + tk);
                         }
                     } else {
@@ -1565,30 +1586,31 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                             const float4   v4    = s_kv_v[tk * 32u + lane];
                             const uint32_t dist  = pos_r - j_key;
                             const bool     hr    = (dist < kRelExtent);
-                            #pragma unroll
-                            for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                                const float rb = hr ? (bf16_to_f32(rel_row_g[g][dist]) * kLog2E) : 0.0f;
-                                decode_step_f4(q_reg[g], k4, v4, rb, hr, m_sg[g], l_sg[g], o_sg[g]);
-                            }
+                            const float    rb    = hr ? (bf16_to_f32(rel_row[dist]) * kLog2E) : 0.0f;
+                            decode_step_f4(q_reg, k4, v4, rb, hr, m_sg, l_sg, o_sg);
                             flush_if_boundary(j_key);
                         }
                     }
                 }
                 lds_barrier();
+                if constexpr (!IS_FULL) {
+                    ring_slot += (t_hi - j_tile);
+                    if (ring_slot >= sv.ring_cap) ring_slot -= sv.ring_cap;
+                }
                 j_tile = t_hi;
             } else if ((j_tile >= pos0) ||
                        (sv.has_hot && j_tile < 4u && j_tile < pos0) ||
                        (sv.has_hot && j_tile >= hot_all_lo && j_tile < pos0)) {
                 // Case 2: Pure Hot-BF16 or Candidate-BF16 cooperative tile (uses q_raw!)
-                uint32_t t_hi = min(u_hi, j_tile + 8u);
+                uint32_t t_hi = min(u_hi, j_tile + kBK);
                 if (j_tile < pos0) {
                     t_hi = min(t_hi, pos0);
                     if (j_tile < 4u) t_hi = min(t_hi, 4u);
                 }
                 const uint32_t n_tk = t_hi - j_tile;
                 #pragma unroll
-                for (uint32_t kk = 0u; kk < 2u; ++kk) {
-                    const uint32_t tk = wave * 2u + kk;
+                for (uint32_t kk = 0u; kk < kKpw; ++kk) {
+                    const uint32_t tk = wave * kKpw + kk;
                     if (tk < n_tk) {
                         const uint32_t j_pos = j_tile + tk;
                         if (j_pos >= pos0) {
@@ -1606,11 +1628,7 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                 lds_barrier();
 
                 if (work_r && sp_lo_r < t_hi && sp_end_r > j_tile) {
-                    float4 qr[kGqaRatio];
-                    #pragma unroll
-                    for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                        qr[g] = use_wht_cold ? load_q_raw_g(g) : q_reg[g];
-                    }
+                    const float4   qr    = use_wht_cold ? load_q_raw() : q_reg;
                     const uint32_t tk_lo = (sp_lo_r > j_tile) ? (sp_lo_r - j_tile) : 0u;
                     const uint32_t tk_hi = min(t_hi, sp_end_r) - j_tile;
                     for (uint32_t tk = tk_lo; tk < tk_hi; ++tk) {
@@ -1619,15 +1637,16 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                         const float4   v4    = s_kv_v[tk * 32u + lane];
                         const uint32_t dist  = pos_r - j_key;
                         const bool     hr    = (dist < kRelExtent);
-                        #pragma unroll
-                        for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-                            const float rb = hr ? (bf16_to_f32(rel_row_g[g][dist]) * kLog2E) : 0.0f;
-                            decode_step_f4(qr[g], k4, v4, rb, hr, m_sg[g], l_sg[g], o_sg[g]);
-                        }
+                        const float    rb    = hr ? (bf16_to_f32(rel_row[dist]) * kLog2E) : 0.0f;
+                        decode_step_f4(qr, k4, v4, rb, hr, m_sg, l_sg, o_sg);
                         flush_if_boundary(j_key);
                     }
                 }
                 lds_barrier();
+                if constexpr (!IS_FULL) {
+                    ring_slot += (t_hi - j_tile);
+                    while (ring_slot >= sv.ring_cap) ring_slot -= sv.ring_cap;
+                }
                 j_tile = t_hi;
             } else {
                 // Case 3 (<= 3 hot/cold boundary keys or non-256 page_tokens fallback): exact per-wave load!
@@ -1650,54 +1669,53 @@ __device__ __forceinline__ void decode_exact_shared_rb4_core(const SharedSlotVie
                         step_wave_key_raw(j_key, k4, v4, is_w);
                     }
                 }
+                if constexpr (!IS_FULL) {
+                    ring_slot += (t_hi - j_tile);
+                    while (ring_slot >= sv.ring_cap) ring_slot -= sv.ring_cap;
+                }
                 j_tile = t_hi;
             }
         }
     }
 
-    // Final write / single-split fused sink + sigmoid(gate): each wave writes its own row `ri` across all 3 heads!
+    // Final write / single-split fused sink + sigmoid(gate): each wave writes its own `(ri, g)` head!
     if (active_r) {
-        #pragma unroll
-        for (uint32_t g = 0u; g < kGqaRatio; ++g) {
-            const uint32_t h     = kvh * kGqaRatio + g;
-            const float    m_acc = multi_grp ? m_all[g] : m_grp[g];
-            const float    l_acc = multi_grp ? l_all[g] : l_grp[g];
-            const float4   a_acc = multi_grp ? *reinterpret_cast<const float4*>(&s_all_a[wave][g][d4]) : a_grp[g];
-            if (sv.num_splits == 1u) {
-                const float sink_s = bf16_to_f32(sv.sink[static_cast<uint64_t>(ridx) * kNumQHeads + h]) * kLog2E;
-                float4 o4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (l_acc > 0.0f) {
-                    const float m_fin = fmaxf(m_acc, sink_s);
-                    const float s_kv  = exp2f(m_acc - m_fin);
-                    const float s_snk = exp2f(sink_s - m_fin);
-                    const float denom = l_acc * s_kv + s_snk;
-                    const float inv   = s_kv / denom;
-                    o4 = make_float4(a_acc.x * inv, a_acc.y * inv, a_acc.z * inv, a_acc.w * inv);
-                }
-                const uint64_t out_off = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kHeadDim + d4;
-                const float4   g4      = ld_bf4_u2(sv.gate + out_off);
-                const float4   gated   = make_float4(o4.x * sigmoid_f32(g4.x), o4.y * sigmoid_f32(g4.y),
-                                                     o4.z * sigmoid_f32(g4.z), o4.w * sigmoid_f32(g4.w));
-                st_bf4_u2(sv.out_gated + out_off, gated);
-            } else {
-                const uint64_t out_ml_idx = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * sv.num_splits + sp;
-                if (lane == 0u) sv.scratch_ml[out_ml_idx] = make_float2(m_acc, l_acc);
-                *reinterpret_cast<float4*>(sv.scratch_acc + out_ml_idx * kHeadDim + d4) = a_acc;
+        const float  m_acc = multi_grp ? m_all : m_grp;
+        const float  l_acc = multi_grp ? l_all : l_grp;
+        const float4 a_acc = multi_grp ? a_all : a_grp;
+        if (sv.num_splits == 1u) {
+            const float sink_s = bf16_to_f32(sv.sink[static_cast<uint64_t>(ridx) * kNumQHeads + h]) * kLog2E;
+            float4 o4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (l_acc > 0.0f) {
+                const float m_fin = fmaxf(m_acc, sink_s);
+                const float s_kv  = exp2f(m_acc - m_fin);
+                const float s_snk = exp2f(sink_s - m_fin);
+                const float denom = l_acc * s_kv + s_snk;
+                const float inv   = s_kv / denom;
+                o4 = make_float4(a_acc.x * inv, a_acc.y * inv, a_acc.z * inv, a_acc.w * inv);
             }
+            const uint64_t out_off = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * kHeadDim + d4;
+            const float4   g4      = ld_bf4_u2(sv.gate + out_off);
+            const float4   gated   = make_float4(o4.x * sigmoid_f32(g4.x), o4.y * sigmoid_f32(g4.y),
+                                                 o4.z * sigmoid_f32(g4.z), o4.w * sigmoid_f32(g4.w));
+            st_bf4_u2(sv.out_gated + out_off, gated);
+        } else {
+            const uint64_t out_ml_idx = (static_cast<uint64_t>(ridx) * kNumQHeads + h) * sv.num_splits + sp;
+            if (lane == 0u) sv.scratch_ml[out_ml_idx] = make_float2(m_acc, l_acc);
+            *reinterpret_cast<float4*>(sv.scratch_acc + out_ml_idx * kHeadDim + d4) = a_acc;
         }
     }
 }
 
-// Grid: (ceil(R / 4), Hk=8, num_splits), Block: (128, 1, 1)
-// Pairing `r_tiles` in `blockIdx.x` schedules row tiles of the same `(kvh, sp)` concurrently for L2 KV reuse!
-template <bool IS_FULL, uint32_t KV_MODE>
-__global__ __launch_bounds__(128, (KV_MODE == 0u) ? 4 : 3)
+// Grid: (ceil(R / RB), Hk=8, num_splits), Block: (32 * 3 * RB, 1, 1)
+template <bool IS_FULL, uint32_t KV_MODE, uint32_t RB>
+__global__ __launch_bounds__(32 * kGqaRatio * RB, (RB == 4u) ? 2 : 4)
 void k_attn_decode_exact_s1_shared(AttnDecodeLaunchArgs a) {
-    const uint32_t r_base = blockIdx.x * 4u;
+    const uint32_t r_base = blockIdx.x * RB;
     const uint32_t kvh    = blockIdx.y;
     const uint32_t sp     = blockIdx.z;
     if (kvh >= kNumKVHeads || sp >= a.num_splits || r_base >= a.num_rows) return;
-    const uint32_t      r_cnt = min(4u, a.num_rows - r_base);
+    const uint32_t      r_cnt = min(RB, a.num_rows - r_base);
     const DecodePosInfo pi0   = resolve_pos(a, r_base);
 
     SharedSlotView sv{};
@@ -1723,7 +1741,7 @@ void k_attn_decode_exact_s1_shared(AttnDecodeLaunchArgs a) {
     sv.num_splits     = a.num_splits;
     sv.has_hot        = a.has_hot_bf16 && (a.kv_hot_bf16 != nullptr);
 
-    decode_exact_shared_rb4_core<IS_FULL, KV_MODE>(sv, kvh, sp, pi0.pos0, 0u, r_base, r_cnt);
+    decode_exact_shared_gqa_core<IS_FULL, KV_MODE, RB>(sv, kvh, sp, pi0.pos0, 0u, r_base, r_cnt);
 }
 
 // ============================================================================
@@ -2711,21 +2729,23 @@ __global__ __launch_bounds__(128, 4) void k_attn_decode_batch_exact_s1(AttnDecod
     }
 }
 
-// Grid: (Hk=8 * ceil(R_s / 4), num_splits, B), Block: (128, 1, 1)
-// Shares each slot's KV cache reads across 4 verify rows x G=3 heads = 12 queries in ONE KV scan
-// (`PRIV=0`, `g_inv=0`, 16 KB BF16 / 20 KB Quant LDS -> 4/3 WGs/CU), 100.000% 0-bit-diff vs sequential R=1!
-template <bool IS_FULL, uint32_t KV_MODE>
-__global__ __launch_bounds__(128, (KV_MODE == 0u) ? 4 : 3)
+// Grid: (Hk=8 * ceil(R_s / RB), num_splits, B), Block: (32 * 3 * RB, 1, 1)
+// Phase 7 Lean 1-head/wave GQA-shared batched exact Split-K:
+//   - `RB = 1` ( 3 waves, 3 KB BF16 /  6 KB Quant LDS): 3x KV sharing for `B=1..16, R_s==1` (fixes 81us local-ring anomaly!)
+//   - `RB = 4` (12 waves, 6 KB BF16 / 12 KB Quant LDS): 12x KV sharing for `R_s >= 2` batched verify (~84 VGPRs vs 206v!)
+// 100.000% 0-bit-diff vs sequential R=1 `k_attn_decode_exact_s1`, `PRIV=0`, `g_inv=0`!
+template <bool IS_FULL, uint32_t KV_MODE, uint32_t RB>
+__global__ __launch_bounds__(32 * kGqaRatio * RB, (RB == 4u) ? 2 : 4)
 void k_attn_decode_batch_exact_s1_shared(AttnDecodeBatchLaunchArgs a) {
     const uint32_t kvh    = blockIdx.x & 7u;
-    const uint32_t r_base = (blockIdx.x >> 3u) * 4u;
+    const uint32_t r_base = (RB == 1u) ? 0u : ((blockIdx.x >> 3u) * RB);
     const uint32_t sp     = blockIdx.y;
     const uint32_t b      = blockIdx.z;
     const uint32_t R_s    = (a.rows_per_slot > 0u) ? a.rows_per_slot : 1u;
     if (kvh >= kNumKVHeads || sp >= a.num_splits || b >= a.batch_size || r_base >= R_s) return;
 
     const BatchSlotDescDev sd    = get_batch_slot(a, b);
-    const uint32_t         r_cnt = min(4u, R_s - r_base);
+    const uint32_t         r_cnt = (RB == 1u) ? 1u : min(RB, R_s - r_base);
 
     SharedSlotView sv{};
     sv.kv_cache_k     = reinterpret_cast<const void*>(sd.swa_k_ptr);
@@ -2750,7 +2770,7 @@ void k_attn_decode_batch_exact_s1_shared(AttnDecodeBatchLaunchArgs a) {
     sv.num_splits     = a.num_splits;
     sv.has_hot        = (sd.hot_ptr != 0ULL);
 
-    decode_exact_shared_rb4_core<IS_FULL, KV_MODE>(sv, kvh, sp, sd.pos, b * R_s, r_base, r_cnt);
+    decode_exact_shared_gqa_core<IS_FULL, KV_MODE, RB>(sv, kvh, sp, sd.pos, b * R_s, r_base, r_cnt);
 }
 
 // Grid: (H=24, R_s, B), Block: (32, 1, 1)
@@ -2837,19 +2857,25 @@ void hip_launch_attn_decode_fused(void* hip_stream, const AttnDecodeLaunchArgs& 
     hipLaunchKernelGGL(k_attn_decode_prologue,
                        dim3(kNumQHeads, a.num_rows, 1u), dim3(128u, 1u, 1u), 0, st, a);
 
-    // 2. Attention Split-K stage (Option B RB=4 shared-KV for multi-row long ctx; 24-WG exact_s1 for R=1 / short ctx / tree)
+    // 2. Attention Split-K stage (Phase 7 lean 1-head/wave GQA-shared RB=1/2/4 for long ctx / WHT-Q4; 24-WG exact_s1 for short ctx/tree)
     if (a.exact_rows) {
         auto launch_exact = [&](auto full_tag, auto kv_tag) {
             constexpr bool     IS_FULL = decltype(full_tag)::value;
             constexpr uint32_t KV_MODE = decltype(kv_tag)::value;
-            const dim3 block(128u, 1u, 1u);
-            if (a.use_shared_rb4) {
+            if (a.shared_rb == 4u) {
                 const uint32_t r_tiles = (a.num_rows + 3u) >> 2u;
-                const dim3 grid(r_tiles, kNumKVHeads, a.num_splits);
-                hipLaunchKernelGGL((k_attn_decode_exact_s1_shared<IS_FULL, KV_MODE>), grid, block, 0, st, a);
+                hipLaunchKernelGGL((k_attn_decode_exact_s1_shared<IS_FULL, KV_MODE, 4u>),
+                                   dim3(r_tiles, kNumKVHeads, a.num_splits), dim3(384u, 1u, 1u), 0, st, a);
+            } else if (a.shared_rb == 2u) {
+                const uint32_t r_tiles = (a.num_rows + 1u) >> 1u;
+                hipLaunchKernelGGL((k_attn_decode_exact_s1_shared<IS_FULL, KV_MODE, 2u>),
+                                   dim3(r_tiles, kNumKVHeads, a.num_splits), dim3(192u, 1u, 1u), 0, st, a);
+            } else if (a.shared_rb == 1u) {
+                hipLaunchKernelGGL((k_attn_decode_exact_s1_shared<IS_FULL, KV_MODE, 1u>),
+                                   dim3(a.num_rows, kNumKVHeads, a.num_splits), dim3(96u, 1u, 1u), 0, st, a);
             } else {
                 const dim3 grid(kGqaRatio * a.num_rows, kNumKVHeads, a.num_splits);
-                hipLaunchKernelGGL((k_attn_decode_exact_s1<IS_FULL, KV_MODE>), grid, block, 0, st, a);
+                hipLaunchKernelGGL((k_attn_decode_exact_s1<IS_FULL, KV_MODE>), grid, dim3(128u, 1u, 1u), 0, st, a);
             }
         };
 
@@ -2886,19 +2912,25 @@ void hip_launch_attn_decode_batch(void* hip_stream, const AttnDecodeBatchLaunchA
     hipLaunchKernelGGL(k_attn_decode_batch_prologue,
                        dim3(kNumQHeads, R_s, a.batch_size), dim3(128u, 1u, 1u), 0, st, a);
 
-    // 2. Batched KV-Sharing Exact Split-K Stage 1 (Option B RB=4 shares 1 KV scan across 4 verify rows x G=3 heads!)
+    // 2. Batched KV-Sharing Exact Split-K Stage 1 (Phase 7 lean 1-head/wave GQA-shared!)
     auto launch_batch = [&](auto full_tag, auto kv_tag) {
         constexpr bool     IS_FULL = decltype(full_tag)::value;
         constexpr uint32_t KV_MODE = decltype(kv_tag)::value;
-        const dim3 block(128u, 1u, 1u);
         if (R_s == 1u) {
-            // Fast 24-WG/slot 4-key-unrolled batch decode (`R_s == 1`): saturates all 64 CUs even at B=4 ctx=128!
-            const dim3 grid(kNumQHeads, a.num_splits, a.batch_size);
-            hipLaunchKernelGGL((k_attn_decode_batch_exact_s1<IS_FULL, KV_MODE>), grid, block, 0, st, a);
+            if (a.use_gqa_shared) {
+                const dim3 grid(kNumKVHeads, a.num_splits, a.batch_size);
+                hipLaunchKernelGGL((k_attn_decode_batch_exact_s1_shared<IS_FULL, KV_MODE, 1u>),
+                                   grid, dim3(96u, 1u, 1u), 0, st, a);
+            } else {
+                const dim3 grid(kNumQHeads, a.num_splits, a.batch_size);
+                hipLaunchKernelGGL((k_attn_decode_batch_exact_s1<IS_FULL, KV_MODE>),
+                                   grid, dim3(128u, 1u, 1u), 0, st, a);
+            }
         } else {
             const uint32_t r_tiles = (R_s + 3u) >> 2u;
             const dim3 grid(kNumKVHeads * r_tiles, a.num_splits, a.batch_size);
-            hipLaunchKernelGGL((k_attn_decode_batch_exact_s1_shared<IS_FULL, KV_MODE>), grid, block, 0, st, a);
+            hipLaunchKernelGGL((k_attn_decode_batch_exact_s1_shared<IS_FULL, KV_MODE, 4u>),
+                               grid, dim3(384u, 1u, 1u), 0, st, a);
         }
     };
 

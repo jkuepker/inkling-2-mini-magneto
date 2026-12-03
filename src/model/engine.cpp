@@ -1468,9 +1468,14 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
             : 0ULL;
     const uint64_t kv_auto_headroom = 1536ULL << 20; // Matches `kAutoSizeHeadroomBytes` (1.5 GiB)
     const uint64_t moe_disp_est     = 288ULL << 20;  // `deq_scratch_buf_` (264 MiB) + aux
+    const bool want_nvfp4_hs = cfg_eff.spec.enable_head_screen && []() {
+        const char* env = std::getenv("MAGNETO_NVFP4_HEAD_SCREEN");
+        return (env != nullptr && env[0] == '1' && env[1] == '\0');
+    }();
+    const uint64_t nvfp4_hs_est     = want_nvfp4_hs ? (260ULL << 20) : 0ULL;
     const uint64_t dflash_est       = wants_dflash ? (448ULL << 20) : 0ULL;
     const uint64_t reserved_extra   =
-        slots_fixed_total + ring_snap_est + kv_auto_headroom + moe_disp_est + dflash_est;
+        slots_fixed_total + ring_snap_est + kv_auto_headroom + moe_disp_est + nvfp4_hs_est + dflash_est;
     const uint32_t eff_chunk_rows = InklingGraph::resolve_max_chunk_rows_for_vram(
         deps.weights->config(), cfg_eff, mem_after_weights.free_bytes, reserved_extra);
     cfg_eff.prefill_chunk = eff_chunk_rows;

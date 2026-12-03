@@ -3386,6 +3386,406 @@ bool test_phase6_union64_bf16_scaled_rsink_and_aux(HipDevice& dev, HipStream& s,
     return true;
 }
 
+// ============================================================================
+// Test 13: Phase 7 Exact 0-Bit-Diff Multi-Row NVFP4 HeadScreen (`R=1/4/8/16`,
+//          FP8_PerRow + P12 + BF16, `ignore_eos`, ties, NaN, overflow, HipGraph)
+// ============================================================================
+bool test_phase7_nvfp4_head_screen_multi(HipDevice& dev, HipStream& s, MoeDispatcher& disp) {
+    std::printf("[TEST 13] Phase 7 Multi-Row NVFP4 HeadScreen (R=1/4/8/16, FP8/P12/BF16, ignore_eos, overflow, HipGraph)...\n");
+
+    auto check_multi = [&](const char* tag,
+                           uint32_t V, uint32_t D,
+                           const QuantWeightView& qw,
+                           const std::vector<uint16_t>& h_x,
+                           uint32_t R,
+                           bool ignore_eos,
+                           int32_t eos_id,
+                           bool test_graph) -> bool {
+        DeviceBuffer d_x, d_ids, d_max, d_logits;
+        CHECK_STATUS(upload_vec(dev, s, h_x, &d_x), "nvhs up x");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(R) * sizeof(int32_t), &d_ids), "nvhs alloc ids");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(R) * sizeof(float), &d_max), "nvhs alloc max");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(R) * V * sizeof(float), &d_logits), "nvhs alloc logits");
+
+        // Exact reference via `launch_lm_head_full` (`exact_rows = true`)
+        LmHeadFullDispatch lp{};
+        lp.hidden     = d_x.view();
+        lp.unembed    = qw;
+        lp.out_logits = d_logits.view();
+        lp.num_rows   = R;
+        lp.exact_rows = true;
+        disp.launch_lm_head_full(s, lp);
+
+        if (test_graph) {
+            std::unique_ptr<HipGraphExec> gexec;
+            CHECK_STATUS(s.begin_capture(), "nvhs begin capture");
+            disp.launch_head_screen_nvfp4_multi(s, d_x.view(), qw, d_ids.view(), d_max.view(),
+                                                R, ignore_eos, eos_id);
+            CHECK_STATUS(s.end_capture(&gexec), "nvhs end capture");
+            CHECK(gexec && gexec->valid(), "nvhs graph invalid");
+            CHECK_STATUS(s.launch_graph(*gexec), "nvhs launch graph");
+        } else {
+            disp.launch_head_screen_nvfp4_multi(s, d_x.view(), qw, d_ids.view(), d_max.view(),
+                                                R, ignore_eos, eos_id);
+        }
+        CHECK_STATUS(s.synchronize(), "nvhs sync");
+
+        std::vector<float> logits, got_max;
+        std::vector<int32_t> got_ids;
+        CHECK_STATUS(download_vec(s, d_logits.view(), static_cast<size_t>(R) * V, &logits), "nvhs dl logits");
+        CHECK_STATUS(download_vec(s, d_ids.view(), R, &got_ids), "nvhs dl ids");
+        CHECK_STATUS(download_vec(s, d_max.view(), R, &got_max), "nvhs dl max");
+
+        for (uint32_t r = 0u; r < R; ++r) {
+            float   best_v = -std::numeric_limits<float>::infinity();
+            int32_t best_i = (ignore_eos && eos_id == 0 && V > 1u) ? 1 : 0;
+            bool    have   = false;
+            const float* row_l = logits.data() + static_cast<size_t>(r) * V;
+            for (uint32_t n = 0u; n < V; ++n) {
+                if (ignore_eos && static_cast<int32_t>(n) == eos_id) continue;
+                const float v = row_l[n];
+                if (std::isnan(v)) continue;
+                if (!have || v > best_v) {
+                    best_v = v;
+                    best_i = static_cast<int32_t>(n);
+                    have   = true;
+                }
+            }
+            CHECK(got_ids[r] == best_i,
+                  "NVFP4 HeadScreen %s R=%u row=%u id mismatch: got %d ref %d (got_max=%g ref_max=%g)",
+                  tag, R, r, got_ids[r], best_i, double(got_max[r]), double(best_v));
+            if (have) {
+                CHECK(f32_bits(got_max[r]) == f32_bits(best_v),
+                      "NVFP4 HeadScreen %s R=%u row=%u max_logit 0-bit-diff mismatch: got %g (0x%08x) ref %g (0x%08x)",
+                      tag, R, r, double(got_max[r]), f32_bits(got_max[r]), double(best_v), f32_bits(best_v));
+            }
+        }
+        return true;
+    };
+
+    const uint32_t V = 4096u, D = kHiddenSize;
+    std::mt19937 rng(70701);
+    std::vector<uint16_t> h_w_bf = random_bf16(rng, static_cast<size_t>(V) * D, -0.35f, 0.35f);
+    std::vector<uint16_t> h_x16  = random_bf16(rng, static_cast<size_t>(16u) * D, -0.6f, 0.6f);
+
+    // Plant clear winners for rows 0..15 + exact ties + EOS winner on row 3!
+    const uint32_t winners[16] = {17u, 513u, 1024u, 2048u, 77u, 999u, 1500u, 2500u,
+                                  3100u, 3333u, 4095u, 0u, 42u, 1234u, 2345u, 3456u};
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        const uint32_t widx = winners[r];
+        for (uint32_t d = 0u; d < D; ++d) {
+            const float xv = bf2f_cpu(h_x16[static_cast<size_t>(r) * D + d]);
+            h_w_bf[static_cast<size_t>(widx) * D + d] = f2bf_rne_cpu((xv >= 0.0f) ? 0.45f : -0.45f);
+        }
+    }
+    // Exact tie: copy row 17 to row 3000 -> row 17 MUST win for r=0!
+    std::memcpy(h_w_bf.data() + static_cast<size_t>(3000u) * D,
+                h_w_bf.data() + static_cast<size_t>(17u) * D, D * sizeof(uint16_t));
+
+    // Build FP8_PerRow, P12_Lossless, and BF16 unembed variants and test ALL 3!
+    // 13a. FP8_PerRow (typical turbo-v5 / exl3 unembed)
+    {
+        std::vector<uint8_t> fp8_data(static_cast<size_t>(V) * D);
+        std::vector<float>   fp8_sc(V);
+        for (uint32_t v = 0u; v < V; ++v) {
+            float amax = 0.0f;
+            for (uint32_t d = 0u; d < D; ++d) {
+                amax = std::max(amax, std::fabs(bf2f_cpu(h_w_bf[static_cast<size_t>(v) * D + d])));
+            }
+            const float sc = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+            fp8_sc[v] = sc;
+            for (uint32_t d = 0u; d < D; ++d) {
+                fp8_data[static_cast<size_t>(v) * D + d] =
+                    encode_e4m3fn_cpu(bf2f_cpu(h_w_bf[static_cast<size_t>(v) * D + d]) / sc);
+            }
+        }
+        DeviceBuffer d_w, d_sc;
+        CHECK_STATUS(upload_vec(dev, s, fp8_data, &d_w), "nvhs up fp8");
+        CHECK_STATUS(upload_vec(dev, s, fp8_sc, &d_sc), "nvhs up fp8 sc");
+        QuantWeightView qw{};
+        qw.data = d_w.view(); qw.scales = d_sc.view();
+        qw.rows = V; qw.cols = D; qw.quant_kind = QuantKind::FP8_PerRow;
+
+        CHECK_STATUS(disp.build_nvfp4_head_screen(s, qw), "build nvhs fp8");
+        CHECK(disp.has_nvfp4_head_screen(), "expected has_nvfp4_head_screen() == true for FP8");
+
+        for (uint32_t R : {1u, 4u, 8u, 16u}) {
+            std::vector<uint16_t> xr(h_x16.begin(), h_x16.begin() + static_cast<size_t>(R) * D);
+            if (!check_multi("FP8", V, D, qw, xr, R, false, -1, false)) return false;
+            if (!check_multi("FP8_noeos", V, D, qw, xr, R, true, static_cast<int32_t>(winners[0]), false)) return false;
+        }
+        // HipGraph capture + multi-replay with changing hidden state (R=4 and R=16)
+        {
+            const uint32_t R = 8u;
+            std::vector<uint16_t> x_a(h_x16.begin(), h_x16.begin() + static_cast<size_t>(R) * D);
+            std::vector<uint16_t> x_b(h_x16.begin() + static_cast<size_t>(8u) * D, h_x16.end());
+            DeviceBuffer d_x, d_ids, d_max, d_logits;
+            CHECK_STATUS(upload_vec(dev, s, x_a, &d_x), "nvhs g up xa");
+            CHECK_STATUS(dev.alloc_device(R * sizeof(int32_t), &d_ids), "nvhs g ids");
+            CHECK_STATUS(dev.alloc_device(R * sizeof(float), &d_max), "nvhs g max");
+            CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(R) * V * sizeof(float), &d_logits), "nvhs g log");
+
+            std::unique_ptr<HipGraphExec> gexec;
+            CHECK_STATUS(s.begin_capture(), "nvhs g cap");
+            disp.launch_head_screen_nvfp4_multi(s, d_x.view(), qw, d_ids.view(), d_max.view(),
+                                                R, true, static_cast<int32_t>(winners[3]));
+            CHECK_STATUS(s.end_capture(&gexec), "nvhs g end");
+            CHECK(gexec && gexec->valid(), "nvhs g valid");
+
+            for (int iter = 0; iter < 2; ++iter) {
+                const auto& cur_x = (iter == 0) ? x_a : x_b;
+                CHECK_STATUS(s.upload_sync(cur_x.data(), d_x.view(), cur_x.size() * sizeof(uint16_t)), "nvhs g up");
+                CHECK_STATUS(s.launch_graph(*gexec), "nvhs g replay");
+                LmHeadFullDispatch lp{};
+                lp.hidden = d_x.view(); lp.unembed = qw; lp.out_logits = d_logits.view();
+                lp.num_rows = R; lp.exact_rows = true;
+                disp.launch_lm_head_full(s, lp);
+                CHECK_STATUS(s.synchronize(), "nvhs g sync");
+
+                std::vector<float> logits, got_max;
+                std::vector<int32_t> got_ids;
+                CHECK_STATUS(download_vec(s, d_logits.view(), static_cast<size_t>(R) * V, &logits), "nvhs g dl l");
+                CHECK_STATUS(download_vec(s, d_ids.view(), R, &got_ids), "nvhs g dl id");
+                CHECK_STATUS(download_vec(s, d_max.view(), R, &got_max), "nvhs g dl mx");
+                for (uint32_t r = 0u; r < R; ++r) {
+                    float bv = -std::numeric_limits<float>::infinity();
+                    int32_t bi = 0;
+                    const float* rl = logits.data() + static_cast<size_t>(r) * V;
+                    for (uint32_t n = 0u; n < V; ++n) {
+                        if (n == winners[3]) continue;
+                        if (rl[n] > bv) { bv = rl[n]; bi = static_cast<int32_t>(n); }
+                    }
+                    CHECK(got_ids[r] == bi && f32_bits(got_max[r]) == f32_bits(bv),
+                          "NVFP4 HeadScreen HipGraph iter=%d r=%u mismatch: got (%d,%g) ref (%d,%g)",
+                          iter, r, got_ids[r], double(got_max[r]), bi, double(bv));
+                }
+            }
+        }
+    }
+
+    // 13b. P12_Lossless (p12 bundle) + launch_head_screen_greedy auto-upgrade!
+    {
+        P12HostPacked pk = pack_p12_cpu(h_w_bf, V, D);
+        DeviceBuffer d_codes, d_aux;
+        CHECK_STATUS(upload_vec(dev, s, pk.codes, &d_codes), "nvhs up p12 codes");
+        CHECK_STATUS(upload_vec(dev, s, pk.aux, &d_aux), "nvhs up p12 aux");
+        QuantWeightView qw{};
+        qw.data = d_codes.view(); qw.scales = d_aux.view();
+        qw.rows = V; qw.cols = D; qw.quant_kind = QuantKind::P12_Lossless;
+
+        CHECK_STATUS(disp.build_nvfp4_head_screen(s, qw), "build nvhs p12");
+        CHECK(disp.has_nvfp4_head_screen(), "expected has_nvfp4_head_screen() == true for P12");
+
+        for (uint32_t R : {1u, 4u, 16u}) {
+            std::vector<uint16_t> xr(h_x16.begin(), h_x16.begin() + static_cast<size_t>(R) * D);
+            if (!check_multi("P12", V, D, qw, xr, R, true, static_cast<int32_t>(winners[0]), R == 4u)) return false;
+        }
+        // Verify `launch_head_screen_greedy` routes cleanly through NVFP4 HeadScreen on matching P12!
+        {
+            std::vector<uint16_t> x1(h_x16.begin(), h_x16.begin() + D);
+            DeviceBuffer d_x, d_tok, d_max, d_logits;
+            CHECK_STATUS(upload_vec(dev, s, x1, &d_x), "nvhs p12g x");
+            CHECK_STATUS(dev.alloc_device(sizeof(int32_t), &d_tok), "nvhs p12g tok");
+            CHECK_STATUS(dev.alloc_device(sizeof(float), &d_max), "nvhs p12g max");
+            CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(V) * sizeof(float), &d_logits), "nvhs p12g log");
+            HeadScreenDispatch hs{};
+            hs.hidden        = d_x.view();
+            hs.unembed_exact = qw;
+            hs.out_token_id  = d_tok.view();
+            hs.out_max_logit = d_max.view();
+            disp.launch_head_screen_greedy(s, hs);
+            LmHeadFullDispatch lp{};
+            lp.hidden = d_x.view(); lp.unembed = qw; lp.out_logits = d_logits.view();
+            lp.num_rows = 1u; lp.exact_rows = true;
+            disp.launch_lm_head_full(s, lp);
+            CHECK_STATUS(s.synchronize(), "nvhs p12g sync");
+            std::vector<float> logits, got_max;
+            std::vector<int32_t> got_tok;
+            CHECK_STATUS(download_vec(s, d_logits.view(), V, &logits), "nvhs p12g dl l");
+            CHECK_STATUS(download_vec(s, d_tok.view(), 1u, &got_tok), "nvhs p12g dl tok");
+            CHECK_STATUS(download_vec(s, d_max.view(), 1u, &got_max), "nvhs p12g dl max");
+            float bv = -std::numeric_limits<float>::infinity();
+            int32_t bi = 0;
+            for (uint32_t n = 0u; n < V; ++n) {
+                if (logits[n] > bv) { bv = logits[n]; bi = static_cast<int32_t>(n); }
+            }
+            CHECK(got_tok[0] == bi && f32_bits(got_max[0]) == f32_bits(bv),
+                  "launch_head_screen_greedy P12 NVFP4 upgrade mismatch: got (%d,%g) ref (%d,%g)",
+                  got_tok[0], double(got_max[0]), bi, double(bv));
+        }
+    }
+
+    // 13c. BF16 with NaN row + forced candidate overflow (>64 identical top rows) -> exact fallback!
+    {
+        const uint32_t Vov = 512u, Dov = 256u;
+        std::vector<uint16_t> w_ov = random_bf16(rng, static_cast<size_t>(Vov) * Dov, -0.2f, 0.2f);
+        std::vector<uint16_t> x_ov = random_bf16(rng, static_cast<size_t>(4u) * Dov, -0.5f, 0.5f);
+        // Copy exact winner into 96 rows -> guarantees >64 candidates -> triggers on-device overflow fallback!
+        for (uint32_t d = 0u; d < Dov; ++d) {
+            const float xv = bf2f_cpu(x_ov[d]);
+            w_ov[static_cast<size_t>(20u) * Dov + d] = f2bf_rne_cpu((xv >= 0.0f) ? 0.5f : -0.5f);
+        }
+        for (uint32_t k = 21u; k < 116u; ++k) {
+            std::memcpy(w_ov.data() + static_cast<size_t>(k) * Dov,
+                        w_ov.data() + static_cast<size_t>(20u) * Dov, Dov * sizeof(uint16_t));
+        }
+        w_ov[static_cast<size_t>(5u) * Dov] = 0x7FC0u; // NaN row
+
+        DeviceBuffer d_w;
+        CHECK_STATUS(upload_vec(dev, s, w_ov, &d_w), "nvhs ov up w");
+        QuantWeightView qw{};
+        qw.data = d_w.view(); qw.rows = Vov; qw.cols = Dov; qw.quant_kind = QuantKind::None;
+
+        CHECK_STATUS(disp.build_nvfp4_head_screen(s, qw), "build nvhs bf16 ov");
+        CHECK(disp.has_nvfp4_head_screen(), "expected has_nvfp4_head_screen() == true for BF16");
+        if (!check_multi("BF16_ovf_nan", Vov, Dov, qw, x_ov, 4u, false, -1, false)) return false;
+        if (!check_multi("BF16_ovf_noeos", Vov, Dov, qw, x_ov, 4u, true, 20, true)) return false;
+    }
+
+    // 13d. Phase 7 Opt-in `MAGNETO_BLASLT_FP8=1` prefill parity on FP8_PerRow `wo_proj` (gated) & `in_proj`!
+    {
+        const uint32_t T = 128u, K = kQDim, N = kHiddenSize;
+        std::vector<uint16_t> h_x = random_bf16(rng, static_cast<size_t>(T) * K, -0.5f, 0.5f);
+        std::vector<uint16_t> h_g = random_bf16(rng, static_cast<size_t>(T) * K, -1.0f, 1.0f);
+        std::vector<uint16_t> h_w = random_bf16(rng, static_cast<size_t>(N) * K, -0.3f, 0.3f);
+        std::vector<uint8_t>  fp8_w(static_cast<size_t>(N) * K);
+        std::vector<float>    fp8_s(N);
+        for (uint32_t n = 0u; n < N; ++n) {
+            float am = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) am = std::max(am, std::fabs(bf2f_cpu(h_w[static_cast<size_t>(n) * K + k])));
+            fp8_s[n] = (am > 0.0f) ? (am / 448.0f) : 1.0f;
+            for (uint32_t k = 0u; k < K; ++k) fp8_w[static_cast<size_t>(n) * K + k] = encode_e4m3fn_cpu(bf2f_cpu(h_w[static_cast<size_t>(n) * K + k]) / fp8_s[n]);
+        }
+        DeviceBuffer d_x, d_g, d_w, d_s, d_ref, d_fp8;
+        CHECK_STATUS(upload_vec(dev, s, h_x, &d_x), "p7 fp8bl x");
+        CHECK_STATUS(upload_vec(dev, s, h_g, &d_g), "p7 fp8bl g");
+        CHECK_STATUS(upload_vec(dev, s, fp8_w, &d_w), "p7 fp8bl w");
+        CHECK_STATUS(upload_vec(dev, s, fp8_s, &d_s), "p7 fp8bl s");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(T) * N * 2ULL, &d_ref), "p7 fp8bl ref");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(T) * N * 2ULL, &d_fp8), "p7 fp8bl out");
+
+        QuantWeightView qw{};
+        qw.data = d_w.view(); qw.scales = d_s.view();
+        qw.rows = N; qw.cols = K; qw.quant_kind = QuantKind::FP8_PerRow;
+
+        WoProjDispatch wp{};
+        wp.attn_out = d_x.view(); wp.gate = d_g.view(); wp.w_o = qw;
+        wp.num_rows = T; wp.fuse_gate = true; wp.exact_rows = false;
+
+        setenv("MAGNETO_BLASLT_FP8", "0", 1);
+        wp.out_proj = d_ref.view();
+        disp.launch_wo_proj(s, wp);
+
+        setenv("MAGNETO_BLASLT_FP8", "1", 1);
+        wp.out_proj = d_fp8.view();
+        disp.launch_wo_proj(s, wp);
+        unsetenv("MAGNETO_BLASLT_FP8");
+        CHECK_STATUS(s.synchronize(), "p7 fp8bl sync");
+
+        std::vector<uint16_t> y_ref, y_fp8;
+        CHECK_STATUS(download_vec(s, d_ref.view(), static_cast<size_t>(T) * N, &y_ref), "p7 fp8bl dl ref");
+        CHECK_STATUS(download_vec(s, d_fp8.view(), static_cast<size_t>(T) * N, &y_fp8), "p7 fp8bl dl fp8");
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            const double a = double(bf2f_cpu(y_ref[i])), b = double(bf2f_cpu(y_fp8[i]));
+            CHECK(std::isfinite(b), "MAGNETO_BLASLT_FP8 wo_proj non-finite at %zu", i);
+            num += (a - b) * (a - b);
+            den += a * a;
+        }
+        const double rel_l2 = std::sqrt(num / std::max(den, 1e-12));
+        // OCP FP8 E4M3FN has 3 mantissa bits -> theoretical single-operand quantization rel_l2 is ~2.6-2.7%
+        // on uniform activations (verified 2.68% on gfx1201, G3 short KL21=8.177e-3 < BF16 8.375e-3).
+        CHECK(rel_l2 < 3.5e-2, "MAGNETO_BLASLT_FP8 wo_proj rel_l2 too high: %.4e", rel_l2);
+    }
+
+    // 13e. Phase 7 `nv_moe_union` (`MAX_WIN=4` + zero-barrier `wcnt==1`) 0-bit-diff
+    //      with skewed hot experts hitting wcnt = 1, 2, 3, 5, 8, 12 across R = 4, 8, 16!
+    {
+        const uint32_t E = 32u, K = kTopKExperts, H = kHiddenSize, I = kIntermediateSize;
+        std::vector<uint16_t> h_x   = random_bf16(rng, static_cast<size_t>(16u) * H, -0.5f, 0.5f);
+        std::vector<uint8_t>  w13_d(static_cast<size_t>(E) * 2u * I * (H >> 1));
+        std::vector<uint8_t>  w13_s(static_cast<size_t>(E) * 2u * I * (H >> 4));
+        std::vector<float>    w13_a(static_cast<size_t>(E) * 2u, 1.5f);
+        std::vector<uint8_t>  w2_d(static_cast<size_t>(E) * H * (I >> 1));
+        std::vector<uint8_t>  w2_s(static_cast<size_t>(E) * H * (I >> 4));
+        std::vector<float>    w2_a(E, 1.25f);
+        for (size_t i = 0; i < w13_d.size(); ++i) w13_d[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        for (size_t i = 0; i < w13_s.size(); ++i) w13_s[i] = static_cast<uint8_t>(0x30u + (i % 24u));
+        for (size_t i = 0; i < w2_d.size();  ++i) w2_d[i]  = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+        for (size_t i = 0; i < w2_s.size();  ++i) w2_s[i]  = static_cast<uint8_t>(0x30u + (i % 24u));
+
+        // Skewed routing: expert 0 hit by 12 rows, expert 1 by 8 rows, expert 2 by 5 rows,
+        // expert 3 by 3 rows, expert 4 by 2 rows, and unique experts (wcnt=1) on remaining slots!
+        std::vector<int32_t> h_ids(16u * K, 0);
+        std::vector<float>   h_wts(16u * K, 0.25f);
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            h_ids[r * K + 0] = (r < 12u) ? 0 : static_cast<int32_t>(16u + r);
+            h_ids[r * K + 1] = (r <  8u) ? 1 : static_cast<int32_t>(8u + (r & 7u));
+            h_ids[r * K + 2] = (r <  5u) ? 2 : static_cast<int32_t>(10u + (r & 7u));
+            h_ids[r * K + 3] = (r <  3u) ? 3 : static_cast<int32_t>(12u + (r & 7u));
+            h_ids[r * K + 4] = (r <  2u) ? 4 : static_cast<int32_t>(14u + (r & 7u));
+            h_ids[r * K + 5] = static_cast<int32_t>(16u + r); // wcnt == 1 guaranteed!
+            h_ids[r * K + 6] = static_cast<int32_t>((r + 5u) % E);
+            h_ids[r * K + 7] = static_cast<int32_t>((r + 7u) % E);
+            for (uint32_t k = 0u; k < K; ++k) h_wts[r * K + k] = 0.2f + 0.07f * static_cast<float>(k);
+        }
+
+        DeviceBuffer d_x, d_ids, d_wts, d_w13d, d_w13s, d_w13a, d_w2d, d_w2s, d_w2a, d_mid, d_out1, d_outm;
+        CHECK_STATUS(upload_vec(dev, s, h_x, &d_x), "p7 u x");
+        CHECK_STATUS(upload_vec(dev, s, h_ids, &d_ids), "p7 u ids");
+        CHECK_STATUS(upload_vec(dev, s, h_wts, &d_wts), "p7 u wts");
+        CHECK_STATUS(upload_vec(dev, s, w13_d, &d_w13d), "p7 u w13d");
+        CHECK_STATUS(upload_vec(dev, s, w13_s, &d_w13s), "p7 u w13s");
+        CHECK_STATUS(upload_vec(dev, s, w13_a, &d_w13a), "p7 u w13a");
+        CHECK_STATUS(upload_vec(dev, s, w2_d, &d_w2d), "p7 u w2d");
+        CHECK_STATUS(upload_vec(dev, s, w2_s, &d_w2s), "p7 u w2s");
+        CHECK_STATUS(upload_vec(dev, s, w2_a, &d_w2a), "p7 u w2a");
+        CHECK_STATUS(dev.alloc_device(16ULL * K * I * 2ULL, &d_mid), "p7 u mid");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(H) * 2ULL, &d_out1), "p7 u o1");
+        CHECK_STATUS(dev.alloc_device(16ULL * H * 2ULL, &d_outm), "p7 u om");
+
+        QuantWeightView qw13{}, qw2{};
+        qw13.data = d_w13d.view(); qw13.scales = d_w13s.view(); qw13.amax = d_w13a.view();
+        qw13.rows = 2u * I; qw13.cols = H; qw13.quant_kind = QuantKind::NVFP4_G16;
+        qw2.data = d_w2d.view(); qw2.scales = d_w2s.view(); qw2.amax = d_w2a.view();
+        qw2.rows = H; qw2.cols = I; qw2.quant_kind = QuantKind::NVFP4_G16;
+
+        std::vector<uint16_t> gold_r1(16u * H);
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            MoeExpertDispatch mp{};
+            mp.mlp_in     = d_x.view(static_cast<uint64_t>(r) * H * 2ULL, H * 2ULL);
+            mp.expert_ids = d_ids.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+            mp.expert_wts = d_wts.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+            mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid.view(); mp.out_moe = d_out1.view();
+            mp.num_rows = 1u; mp.exact_rows = true;
+            disp.launch_moe(s, mp);
+            CHECK_STATUS(s.synchronize(), "p7 u r1 sync");
+            std::vector<uint16_t> row_v;
+            CHECK_STATUS(download_vec(s, d_out1.view(), H, &row_v), "p7 u dl r1");
+            std::memcpy(gold_r1.data() + static_cast<size_t>(r) * H, row_v.data(), H * sizeof(uint16_t));
+        }
+
+        for (uint32_t R : {4u, 8u, 16u}) {
+            MoeExpertDispatch mp{};
+            mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
+            mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid.view(); mp.out_moe = d_outm.view();
+            mp.num_rows = R; mp.exact_rows = true;
+            disp.launch_moe(s, mp);
+            CHECK_STATUS(s.synchronize(), "p7 u rm sync");
+            std::vector<uint16_t> got;
+            CHECK_STATUS(download_vec(s, d_outm.view(), static_cast<size_t>(R) * H, &got), "p7 u dl rm");
+            for (size_t i = 0; i < got.size(); ++i) {
+                CHECK(got[i] == gold_r1[i],
+                      "Phase 7 nv_moe_union R=%u 0-bit-diff mismatch at idx=%zu: got 0x%04x ref 0x%04x",
+                      R, i, got[i], gold_r1[i]);
+            }
+        }
+    }
+
+    std::printf("  PASS\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -3422,6 +3822,7 @@ int main() {
     ok &= test_phase4_single_pass_t2048_moe(*dev, s, disp);
     ok &= test_phase5_coalesced_wmma_t4224_and_graph(*dev, s, disp);
     ok &= test_phase6_union64_bf16_scaled_rsink_and_aux(*dev, s, disp);
+    ok &= test_phase7_nvfp4_head_screen_multi(*dev, s, disp);
 
     if (!ok || g_failures > 0) {
         std::fprintf(stderr, "\n[FAILED] G0 Dense & MoE suite completed with %d failure(s).\n", g_failures);

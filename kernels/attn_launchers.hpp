@@ -455,7 +455,7 @@ struct AttnDecodeLaunchArgs {
     bool        open_verify    = false;
     bool        exact_rows     = true;
     bool        has_hot_bf16   = false;
-    bool        use_shared_rb4 = false;
+    uint32_t    shared_rb      = 0u; // 0=exact_s1, 1/2/4=lean 1-head/wave GQA-shared (3/6/12 waves)
 };
 
 void hip_launch_attn_decode_fused(void* hip_stream, const AttnDecodeLaunchArgs& a);
@@ -491,6 +491,7 @@ struct AttnDecodeBatchLaunchArgs {
     bool             exact_rows     = true;
     uint32_t         rows_per_slot  = 1u;
     bool             open_verify    = false;
+    bool             use_gqa_shared = false; // R_s==1: lean 3-wave GQA-shared (1.0x KV reads, 0 % div)
 };
 
 void hip_launch_attn_decode_batch(void* hip_stream, const AttnDecodeBatchLaunchArgs& a);
@@ -685,6 +686,31 @@ struct SamplerLaunchArgs {
 };
 
 void hip_launch_sample_or_verify(void* hip_stream, const SamplerLaunchArgs& a);
+
+struct SampleBatchGreedyLaunchArgs {
+    const void* logits             = nullptr; // [B, V] F32
+    void*       out_feedback_slots = nullptr; // TokenFeedbackSlot[B]
+    void*       part_vals          = nullptr; // [B, 64] F32 scratch
+    void*       part_ids           = nullptr; // [B, 64] I32 scratch
+    uint32_t    batch_size         = 0u;      // 1..16
+    uint32_t    vocab_size         = kVocabSizeReal;
+    uint32_t    ignore_eos_bits    = 0u;
+    uint32_t    num_chunks         = 32u;     // <= 64, stall-safe
+};
+
+void hip_launch_sample_batch_greedy(void* hip_stream, const SampleBatchGreedyLaunchArgs& a);
+
+struct VerifyFromArgmaxLaunchArgs {
+    const void* argmax_ids       = nullptr; // [R] I32
+    const void* draft_ids        = nullptr; // Optional [R-1] I32 (falls back to step_params->draft_ids)
+    const void* step_params      = nullptr; // Optional fixed-address StepParams (HipGraph-safe)
+    void*       out_feedback_dev = nullptr; // TokenFeedbackSlot
+    uint32_t    num_rows         = 1u;
+    bool        ignore_eos       = false;
+    int32_t     eos_token_id     = -1;      // < 0 -> kTokEos
+};
+
+void hip_launch_verify_from_argmax_ids(void* hip_stream, const VerifyFromArgmaxLaunchArgs& a);
 
 struct PromptLogprobsLaunchArgs {
     const void* logits            = nullptr; // [T, V] F32 pre-softcap

@@ -62,8 +62,8 @@ inline bool hits_2048_wave_stall(uint32_t total_waves) noexcept {
 }
 
 struct DecodeSplitPlan {
-    uint32_t num_splits     = 1u;
-    bool     use_shared_rb4 = false;
+    uint32_t num_splits = 1u;
+    uint32_t shared_rb  = 0u; // 0=exact_s1, 1/2/4=lean 1-head/wave GQA-shared (3/6/12 waves)
 };
 
 inline DecodeSplitPlan choose_decode_splits(const AttnDecodeFusedDispatch& p,
@@ -97,25 +97,39 @@ inline DecodeSplitPlan choose_decode_splits(const AttnDecodeFusedDispatch& p,
         sp = (max_vis <= 512u) ? 1u : std::clamp(ceil_div_u32(max_vis, 256u), 1u, max_splits);
     }
 
-    // Keep all c=1 / linear decode & DFlash2 verify (`R=1..16`) on the high-occupancy (4 WGs/CU,
-    // 2 KB LDS, L2-grouped `(3*R, Hk=8, num_splits)` grid!) `k_attn_decode_exact_s1` kernel!
-    // Option B `RB=4` shared-KV core (`V=206, 20 KB LDS` = 1 WG/CU) stays strictly on batched
-    // `launch_attn_decode_batch` (`R_s >= 2`) where `B * Hk * sp` already saturates all 64 CUs!
-    (void)has_tree;
-    constexpr bool use_shared_rb4 = false;
+    // Phase 7 lean 1-head/wave GQA-shared exact Split-K (`74-86 VGPRs`, `3-6 KB` LDS, `PRIV=0, g_inv=0`!):
+    //   - Strictly for BF16 (`kv_dtype == BF16`), where it propelled 4K DFlash2 to 178.3 tok/s (+18.2%)!
+    //   - Keep quantized KV (`WHT-Q4`/`Q8`) on Phase 6's 4-key-unrolled 64B-scale `decode_cold_quant_range`
+    //     (`shared_rb = 0`, 4 barriers/split vs 22) which already hits 127.3+ tok/s at 32K WHT-Q4!
+    uint32_t shared_rb = 0u;
+    if (p.exact_rows && !has_tree && p.kv_dtype == KVDtype::BF16) {
+        if (R >= 3u && sp >= 8u) {
+            shared_rb = 4u;
+        } else if (R == 2u && sp >= 8u) {
+            shared_rb = 2u;
+        } else if (R == 1u && sp >= 16u) {
+            shared_rb = 1u;
+        }
+    }
 
-    const uint32_t waves_per_split = p.exact_rows ? (kNumQHeads * 4u * R) : (kNumKVHeads * 4u);
+    uint32_t waves_per_split = kNumKVHeads * 4u;
+    if (p.exact_rows) {
+        if (shared_rb == 4u)      waves_per_split = ceil_div_u32(R, 4u) * kNumKVHeads * 12u;
+        else if (shared_rb == 2u) waves_per_split = ceil_div_u32(R, 2u) * kNumKVHeads * 6u;
+        else if (shared_rb == 1u) waves_per_split = R * kNumKVHeads * 3u;
+        else                      waves_per_split = kNumQHeads * 4u * R;
+    }
     if (hits_2048_wave_stall(sp * waves_per_split)) {
         // Nudging UP keeps exact_rows 100% 0-bit-diff (extra splits are no-ops).
         for (uint32_t d = 1u; d <= 3u && sp + d <= max_splits; ++d) {
             if (!hits_2048_wave_stall((sp + d) * waves_per_split)) {
-                return {sp + d, use_shared_rb4};
+                return {sp + d, shared_rb};
             }
         }
         if (!p.exact_rows) {
             for (uint32_t d = 1u; d <= 3u && sp > d; ++d) {
                 if (!hits_2048_wave_stall((sp - d) * waves_per_split)) {
-                    return {sp - d, use_shared_rb4};
+                    return {sp - d, shared_rb};
                 }
             }
         } else if (sp > 58u) {
@@ -123,12 +137,12 @@ inline DecodeSplitPlan choose_decode_splits(const AttnDecodeFusedDispatch& p,
             // nudging down to 59 or 58 keeps exact_rows 100% 0-bit-diff (dodges R=16, sp=60 stall!).
             for (uint32_t d = 1u; d <= 2u && sp - d >= 58u; ++d) {
                 if (!hits_2048_wave_stall((sp - d) * waves_per_split)) {
-                    return {sp - d, use_shared_rb4};
+                    return {sp - d, shared_rb};
                 }
             }
         }
     }
-    return {sp, use_shared_rb4};
+    return {sp, shared_rb};
 }
 
 // Compute the unified transient work_buf_ layout offsets for a given `T` (<= max_rows_).
@@ -1498,7 +1512,7 @@ void AttnDispatcher::launch_attn_decode_fused(HipStream& s, const AttnDecodeFuse
     a.open_verify    = p.open_verify;
     a.exact_rows     = p.exact_rows;
     a.has_hot_bf16   = p.kv_hot_bf16.valid();
-    a.use_shared_rb4 = plan.use_shared_rb4;
+    a.shared_rb      = plan.shared_rb;
 
     k_attn::hip_launch_attn_decode_fused(s.native_handle(), a);
 #else
@@ -1526,21 +1540,14 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
     uint32_t num_splits = 1u;
     if (!p.slots_dev.valid() || p.max_pos > 0u) {
         const uint32_t max_vis = p.is_full_visit ? (max_pos_eff + 1u) : std::min(kSlidingWindow, max_pos_eff + 1u);
-        if (R_s == 1u && ((max_vis <= 256u) ||
-                          (B >= 8u && (!p.is_full_visit || max_vis <= 1024u)) ||
-                          (B >= 4u && max_vis <= 512u))) {
-            // `H=24 * B >= 192` WGs (3-6 WGs/CU!) saturates all 64 CUs with `num_splits = 1`,
-            // skipping 40-48 `k_attn_decode_batch_combine` launches/step with 0-bit-diff!
+        if (R_s == 1u && (max_vis <= 256u || (B >= 8u && !p.is_full_visit))) {
+            // Single-split fast path: 24 WGs/slot = 192 (B=8) / 384 (B=16) WGs with fused inline combine!
             num_splits = 1u;
         } else {
             num_splits = std::clamp(ceil_div_u32(max_vis, 256u), 1u, kMaxDecodeSplits);
         }
     } else {
-        if (R_s == 1u && !p.is_full_visit && B >= 8u) {
-            num_splits = 1u;
-        } else {
-            num_splits = p.is_full_visit ? kMaxDecodeSplits : std::min(kMaxDecodeSplits, 4u);
-        }
+        num_splits = p.is_full_visit ? kMaxDecodeSplits : ((B >= 8u && R_s == 1u) ? 1u : std::min(kMaxDecodeSplits, 4u));
     }
 
     // Clamp `num_splits` so `compute_decode_layout(M, num_splits)` fits cleanly inside scratch!
@@ -1551,9 +1558,13 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
         --num_splits;
     }
 
+    // Keep 24-WG/slot 4-key-unrolled `k_attn_decode_batch_exact_s1` for `R_s == 1` (`B = 1..16`),
+    // avoiding extra LDS barriers & combine launches on B=4/8/16; `R_s >= 2` uses lean `RB=4` shared!
+    const bool use_gqa_shared = false;
+
     const uint32_t waves_per_split = (R_s == 1u)
-        ? (kNumQHeads * 4u * B)
-        : (kNumKVHeads * 4u * B * ceil_div_u32(R_s, 4u));
+        ? (use_gqa_shared ? (kNumKVHeads * 3u * B) : (kNumQHeads * 4u * B))
+        : (kNumKVHeads * 12u * B * ceil_div_u32(R_s, 4u));
     if (hits_2048_wave_stall(num_splits * waves_per_split)) {
         bool fixed = false;
         for (uint32_t d = 1u; d <= 3u && num_splits + d <= kMaxDecodeSplits; ++d) {
@@ -1609,6 +1620,7 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
     a.is_full_visit  = p.is_full_visit;
     a.exact_rows     = p.exact_rows;
     a.open_verify    = p.open_verify;
+    a.use_gqa_shared = use_gqa_shared;
 
     if (!p.slots_dev.valid()) {
         for (uint32_t b = 0u; b < B; ++b) {
@@ -2053,6 +2065,76 @@ void AttnDispatcher::launch_prompt_logprobs(HipStream& s, const PromptLogprobsTo
     }
 #else
     (void)s; (void)p;
+#endif
+}
+
+void AttnDispatcher::launch_sample_batch_greedy(HipStream& s,
+                                                const DeviceView& logits,
+                                                const DeviceView& out_feedback_slots,
+                                                uint32_t batch_size,
+                                                uint32_t vocab_size,
+                                                uint32_t ignore_eos_bits) {
+#ifdef MAGNETO_ENABLE_HIP
+    if (batch_size == 0u || vocab_size == 0u || !logits.valid() || !out_feedback_slots.valid()) return;
+    if (!sampler_buf_.valid()) return;
+
+    const SamplerLayout sl = compute_sampler_layout(max_verify_rows_);
+    const DeviceView    sb = sampler_buf_.view();
+    const uint32_t max_b   = std::max<uint32_t>(1u, max_verify_rows_);
+    const uint64_t row_bytes = static_cast<uint64_t>(vocab_size) * sizeof(float);
+
+    for (uint32_t b0 = 0u; b0 < batch_size; b0 += max_b) {
+        const uint32_t cur_b = std::min(max_b, batch_size - b0);
+        // Choose chunk count in [1..64] saturating 64 CUs while dodging 2048-wave stall (`chunks * cur_b * 8`).
+        uint32_t chunks = (cur_b <= 3u) ? 64u : ((cur_b <= 7u) ? 48u : ((cur_b <= 12u) ? 36u : 28u));
+        while (chunks > 8u && hits_2048_wave_stall(chunks * cur_b * 8u)) {
+            chunks -= 4u;
+        }
+        if (hits_2048_wave_stall(chunks * cur_b * 8u)) {
+            chunks = (chunks < 60u) ? (chunks + 4u) : (chunks - 2u);
+        }
+
+        k_attn::SampleBatchGreedyLaunchArgs a{};
+        a.logits             = logits.slice(static_cast<uint64_t>(b0) * row_bytes,
+                                            static_cast<uint64_t>(cur_b) * row_bytes).dev_ptr;
+        a.out_feedback_slots = out_feedback_slots.slice(static_cast<uint64_t>(b0) * sizeof(TokenFeedbackSlot),
+                                                        static_cast<uint64_t>(cur_b) * sizeof(TokenFeedbackSlot)).dev_ptr;
+        a.part_vals          = sb.slice(sl.part_vals_off, sb.size - sl.part_vals_off).dev_ptr;
+        a.part_ids           = sb.slice(sl.part_ids_off,  sb.size - sl.part_ids_off).dev_ptr;
+        a.batch_size         = cur_b;
+        a.vocab_size         = vocab_size;
+        a.ignore_eos_bits    = (b0 < 32u) ? (ignore_eos_bits >> b0) : 0u;
+        a.num_chunks         = chunks;
+
+        k_attn::hip_launch_sample_batch_greedy(s.native_handle(), a);
+    }
+#else
+    (void)s; (void)logits; (void)out_feedback_slots; (void)batch_size; (void)vocab_size; (void)ignore_eos_bits;
+#endif
+}
+
+void AttnDispatcher::launch_verify_from_argmax_ids(HipStream& s,
+                                                   const DeviceView& argmax_ids,
+                                                   const DeviceView& draft_ids,
+                                                   const DeviceView& step_params,
+                                                   const DeviceView& out_feedback_dev,
+                                                   uint32_t num_rows,
+                                                   bool ignore_eos,
+                                                   int32_t eos_token_id) {
+#ifdef MAGNETO_ENABLE_HIP
+    if (!argmax_ids.valid() || !out_feedback_dev.valid() || num_rows == 0u) return;
+    k_attn::VerifyFromArgmaxLaunchArgs a{};
+    a.argmax_ids       = argmax_ids.dev_ptr;
+    a.draft_ids        = draft_ids.dev_ptr;
+    a.step_params      = step_params.dev_ptr;
+    a.out_feedback_dev = out_feedback_dev.dev_ptr;
+    a.num_rows         = num_rows;
+    a.ignore_eos       = ignore_eos;
+    a.eos_token_id     = eos_token_id;
+    k_attn::hip_launch_verify_from_argmax_ids(s.native_handle(), a);
+#else
+    (void)s; (void)argmax_ids; (void)draft_ids; (void)step_params;
+    (void)out_feedback_dev; (void)num_rows; (void)ignore_eos; (void)eos_token_id;
 #endif
 }
 

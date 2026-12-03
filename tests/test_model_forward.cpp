@@ -254,9 +254,9 @@ public:
     explicit RecordingKernelRegistry(HipDevice& dev) : dev_(dev) {}
 
     Status init(HipDevice&) override {
-        Status st = dev_.alloc_pinned(32ULL * sizeof(TokenFeedbackSlot) + 64, &stage_fb_);
+        Status st = dev_.alloc_pinned(64ULL * sizeof(TokenFeedbackSlot) + 64, &stage_fb_);
         if (!st.ok()) return st;
-        st = dev_.alloc_pinned(64, &stage_hs_);
+        st = dev_.alloc_pinned(64ULL * sizeof(int32_t), &stage_hs_);
         if (!st.ok()) return st;
         st = dev_.alloc_pinned(64ULL * 65ULL * sizeof(int32_t), &stage_ids_);
         if (!st.ok()) return st;
@@ -322,7 +322,9 @@ public:
                                     uint32_t num_seqs) override {
         ++attn_prefill_packed_calls;
         attn_prefill_packed_seqs += num_seqs;
+        last_packed_end_pos_.resize(num_seqs);
         for (uint32_t i = 0; i < num_seqs; ++i) {
+            last_packed_end_pos_[i] = items[i].pos0 + items[i].num_tokens - 1u;
             launch_attn_prefill(s, items[i]);
         }
     }
@@ -383,6 +385,103 @@ public:
                                  p.out_token_id.slice(0, sizeof(int32_t)),
                                  sizeof(int32_t));
         }
+    }
+
+    Status build_nvfp4_head_screen(HipStream&, const QuantWeightView&) override {
+        ++build_nvfp4_hs_calls;
+        nvfp4_hs_built = allow_nvfp4_hs;
+        return Status::Ok();
+    }
+
+    bool has_nvfp4_head_screen() const noexcept override {
+        return nvfp4_hs_built;
+    }
+
+    void launch_head_screen_nvfp4_multi(HipStream& s,
+                                        const DeviceView&,
+                                        const QuantWeightView&,
+                                        const DeviceView& out_argmax_ids,
+                                        const DeviceView&,
+                                        uint32_t num_rows,
+                                        bool ignore_eos,
+                                        int32_t eos_token_id) override {
+        ++nvfp4_hs_calls;
+        last_nvfp4_hs_rows       = num_rows;
+        last_nvfp4_hs_ignore_eos = ignore_eos;
+        if (out_argmax_ids.valid() && num_rows > 0u && num_rows <= 64u) {
+            auto* ptr = stage_hs_.view().as<int32_t>();
+            const int32_t tok = (ignore_eos && next_greedy_token == eos_token_id)
+                                    ? next_fallback_token
+                                    : next_greedy_token;
+            for (uint32_t r = 0u; r < num_rows; ++r) ptr[r] = tok;
+            const uint64_t bytes = static_cast<uint64_t>(num_rows) * sizeof(int32_t);
+            (void)s.upload_async(stage_hs_.view(0, bytes), out_argmax_ids.slice(0, bytes), bytes);
+        }
+    }
+
+    void launch_sample_batch_greedy(HipStream& s,
+                                    const DeviceView&,
+                                    const DeviceView& out_feedback_slots,
+                                    uint32_t batch_size,
+                                    uint32_t,
+                                    uint32_t ignore_eos_bits) override {
+        ++batch_greedy_calls;
+        last_batch_greedy_b        = batch_size;
+        last_batch_greedy_ign_bits = ignore_eos_bits;
+        if (!out_feedback_slots.valid() || batch_size == 0u || batch_size > 32u) return;
+        auto* fbs = stage_fb_.view().as<TokenFeedbackSlot>();
+        for (uint32_t b = 0u; b < batch_size; ++b) {
+            TokenFeedbackSlot fb{};
+            fb.flags = 2u;
+            const int32_t base_tok = (pos_dependent_tokens && b < last_packed_end_pos_.size())
+                                         ? static_cast<int32_t>(1000u + last_packed_end_pos_[b])
+                                         : next_greedy_token;
+            const bool ign = ((ignore_eos_bits >> b) & 1u) != 0u;
+            fb.token_ids[0] = (ign && base_tok == kTokEos) ? next_fallback_token : base_tok;
+            fb.num_emitted  = 1u;
+            fbs[b]          = fb;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(batch_size) * sizeof(TokenFeedbackSlot);
+        (void)s.upload_async(stage_fb_.view(0, bytes), out_feedback_slots.slice(0, bytes), bytes);
+    }
+
+    void launch_verify_from_argmax_ids(HipStream& s,
+                                       const DeviceView&,
+                                       const DeviceView&,
+                                       const DeviceView& step_params,
+                                       const DeviceView& out_feedback_dev,
+                                       uint32_t num_rows,
+                                       bool ignore_eos,
+                                       int32_t eos_token_id) override {
+        ++verify_from_argmax_calls;
+        last_verify_argmax_rows = num_rows;
+        last_verify_argmax_sp   = step_params.valid();
+        if (!out_feedback_dev.valid()) return;
+        TokenFeedbackSlot fb{};
+        fb.flags = 2u;
+        if (num_rows > 1u) {
+            const uint32_t acc = std::min<uint32_t>(mock_verify_accept, num_rows - 1u);
+            for (uint32_t i = 0u; i < acc; ++i) fb.token_ids[i] = static_cast<int32_t>(500u + i);
+            fb.token_ids[acc] = next_bonus_token;
+            fb.num_emitted    = acc + 1u;
+        } else {
+            fb.token_ids[0] = (ignore_eos && next_greedy_token == eos_token_id)
+                                  ? next_fallback_token
+                                  : next_greedy_token;
+            fb.num_emitted  = 1u;
+        }
+        // Use dedicated high slots (60..62) so HipGraph prewarm captures for Decode (R=1)
+        // and VerifyChain (R>1) never clobber each other's baked pinned H2D source!
+        const uint32_t slot_idx = (num_rows > 1u) ? 62u : (ignore_eos ? 61u : 60u);
+        const uint64_t fb_off   = static_cast<uint64_t>(slot_idx) * sizeof(TokenFeedbackSlot);
+        std::memcpy(static_cast<uint8_t*>(stage_fb_.host_ptr()) + fb_off, &fb, sizeof(fb));
+        (void)s.upload_async(stage_fb_.view(fb_off, sizeof(fb)),
+                             out_feedback_dev.slice(0, sizeof(fb)),
+                             sizeof(fb));
+    }
+
+    void launch_copy_bf16(HipStream&, const DeviceView&, const DeviceView&, uint64_t) override {
+        ++copy_bf16_calls;
     }
 
     void launch_lm_head_full(HipStream&, const LmHeadFullDispatch& p) override {
@@ -507,6 +606,20 @@ public:
     uint32_t union_abi_calls            = 0;
     uint32_t union_route_calls          = 0;
     uint32_t head_screen_calls          = 0;
+    bool     allow_nvfp4_hs             = false;
+    bool     nvfp4_hs_built             = false;
+    uint32_t build_nvfp4_hs_calls       = 0;
+    uint32_t nvfp4_hs_calls             = 0;
+    uint32_t last_nvfp4_hs_rows         = 0;
+    bool     last_nvfp4_hs_ignore_eos   = false;
+    uint32_t batch_greedy_calls         = 0;
+    uint32_t last_batch_greedy_b        = 0;
+    uint32_t last_batch_greedy_ign_bits = 0;
+    uint32_t verify_from_argmax_calls   = 0;
+    uint32_t last_verify_argmax_rows    = 0;
+    bool     last_verify_argmax_sp      = false;
+    uint32_t copy_bf16_calls            = 0;
+    std::vector<uint32_t> last_packed_end_pos_;
     uint32_t lm_head_calls              = 0;
     uint32_t lm_head_exact_true_calls   = 0;
     uint32_t lm_head_exact_false_calls  = 0;
@@ -1315,15 +1428,20 @@ int test_gpu_graph_and_registry(HipDevice& device) {
                          greedy, nullptr, 0, 1u + i, false};
         }
 
-        // (i) Eager B=8 (`strict_rows_exact=false`): exact_rows=false on in_proj/wo_proj/MoE/lm_head!
+        // (i) Eager B=8 (`strict_rows_exact=false`): exact_rows=false on in_proj/wo_proj/lm_head,
+        //     Option-A UnionTable reuse on non-EXL3 NVFP4/MXFP8 MoE (saves 48 build_union launches!),
+        //     and 1-launch batched greedy sampler replacing 8 per-slot sampler loops!
         rec.enable_batch_graph = false;
         const uint32_t ip_ef0   = rec.in_proj_exact_false_calls;
         const uint32_t vp_ef0   = rec.visit_prep_exact_false_calls;
         const uint32_t wo_ef0   = rec.wo_proj_exact_false_calls;
         const uint32_t moe_ef0  = rec.moe_exact_false_calls;
-        const uint32_t moe_wb0  = rec.moe_wmma_bf16_calls;
-        const uint32_t moeft0   = rec.moe_fused_tail_calls;
+        const uint32_t moeft0   = rec.moe_fused_tail_batch_calls;
+        const uint32_t urou0    = rec.union_route_calls;
+        const uint32_t uabi0    = rec.union_abi_calls;
         const uint32_t lm_ef0   = rec.lm_head_exact_false_calls;
+        const uint32_t bg0      = rec.batch_greedy_calls;
+        const uint32_t samp0    = rec.sampler_calls;
 
         DecodeBatchOutcome bout8{};
         ForwardTraceStats btrace8{};
@@ -1333,10 +1451,15 @@ int test_gpu_graph_and_registry(HipDevice& device) {
         CHECK(rec.in_proj_exact_false_calls - ip_ef0 == 46u);
         CHECK(rec.visit_prep_exact_false_calls - vp_ef0 == 2u);
         CHECK(rec.wo_proj_exact_false_calls - wo_ef0 == 48u);
-        CHECK(rec.moe_exact_false_calls - moe_ef0 == 48u);
-        CHECK(rec.moe_wmma_bf16_calls - moe_wb0 == 48u);
-        CHECK(rec.moe_fused_tail_calls == moeft0); // WMMA MoE bypassed SIMT fused tail!
+        CHECK(rec.moe_exact_false_calls == moe_ef0); // Non-EXL3 B=8 reuses Option-A UnionTable!
+        CHECK(rec.moe_fused_tail_batch_calls - moeft0 == 48u);
+        CHECK(rec.union_route_calls - urou0 == 48u);
+        CHECK(rec.union_abi_calls - uabi0 == 48u);
         CHECK(rec.lm_head_exact_false_calls - lm_ef0 == 1u);
+        CHECK(rec.batch_greedy_calls - bg0 == 1u);
+        CHECK(rec.last_batch_greedy_b == 8u);
+        CHECK(rec.sampler_calls == samp0);
+        CHECK(btrace8.batch_greedy_sampler_calls == 1u);
 
         // (ii) `GraphMode::BatchedDecode` `HipGraph` capture + 2 replays at B=8 (all-greedy)!
         rec.enable_batch_graph = true;
@@ -1391,6 +1514,214 @@ int test_gpu_graph_and_registry(HipDevice& device) {
         }
 
         for (uint32_t i = 1u; i < 8u; ++i) kv_mgr->release_slot(300u + i);
+    }
+
+    // 3l. Phase 7: Exact Multi-Row NVFP4 HeadScreen (`R=1` decode, `R=2..8` VerifyChain, `B=8` batched decode),
+    //     eligibility guards (`T>0`, `logit_bias`, `grammar_mask`, default-OFF `MAGNETO_NVFP4_HEAD_SCREEN`, mixed `ignore_eos`),
+    //     1-launch `launch_sample_batch_greedy`, and `prewarm_decode_graphs()` 0-miss HipGraph hits!
+    {
+        std::unique_ptr<DeviceArena> arena_p7;
+        CHECK(DeviceArena::create(device, arena_bytes, &arena_p7).ok());
+
+        // (i) Default OFF (`MAGNETO_NVFP4_HEAD_SCREEN` unset / `0`): MUST NOT build NVFP4 HeadScreen!
+        rec.allow_nvfp4_hs = true;
+        rec.nvfp4_hs_built = false;
+        ::unsetenv("MAGNETO_NVFP4_HEAD_SCREEN");
+        {
+            const uint32_t bld0 = rec.build_nvfp4_hs_calls;
+            InklingGraph default_off_graph(cfg, *weights, device, device.compute_stream(),
+                                           rec, *kv_mgr, *arena_p7);
+            CHECK(default_off_graph.init().ok());
+            CHECK(!default_off_graph.has_nvfp4_head_screen());
+            CHECK(rec.build_nvfp4_hs_calls == bld0);
+        }
+        // Reset bump-pointer DeviceArena before initializing the next InklingGraph on the same arena!
+        arena_p7->reset();
+
+        // (ii) Opt-in ON (`MAGNETO_NVFP4_HEAD_SCREEN=1`): `init()` builds NVFP4 HeadScreen;
+        //      `prewarm_decode_graphs()` pre-warms `Decode` (`head_mode=4`), `VerifyChain` (`R=2..8`, `head_mode=4`),
+        //      AND `BatchedDecode` (`B=4,8`)!
+        rec.enable_batch_graph = true;
+        rec.nvfp4_hs_built     = false;
+        ::setenv("MAGNETO_NVFP4_HEAD_SCREEN", "1", 1);
+        InklingGraph p7_graph(cfg, *weights, device, device.compute_stream(),
+                              rec, *kv_mgr, *arena_p7);
+        const Status p7_init_st = p7_graph.init();
+        ::unsetenv("MAGNETO_NVFP4_HEAD_SCREEN");
+        CHECK(p7_init_st.ok());
+        CHECK(p7_graph.has_nvfp4_head_screen());
+
+        const uint64_t pw_misses0 = p7_graph.graph_cache_misses();
+        const uint32_t pw_total = p7_graph.prewarm_decode_graphs(*slot, /*prewarm_verify=*/true);
+        CHECK(pw_total >= 26u); // Decode + VerifyChain + BatchedDecode (B=4, 8)
+        CHECK(p7_graph.graph_cache_misses() == pw_misses0);
+
+        // (iii) `c=1` Plain Decode (`R=1`): 0-miss HipGraph hit from Token 1 via NVFP4 HeadScreen!
+        {
+            const uint64_t h0 = p7_graph.graph_cache_hits();
+            const uint64_t m0 = p7_graph.graph_cache_misses();
+            ForwardTraceStats tr{};
+            int32_t tok = -1;
+            bool eos = false;
+            CHECK(p7_graph.run_decode_step(*slot, 101, slot->seq_len, greedy, nullptr, 0, 1u,
+                                           &tok, &eos, &tr).ok());
+            CHECK(tok == rec.next_greedy_token);
+            CHECK(p7_graph.graph_cache_misses() == m0);
+            CHECK(p7_graph.graph_cache_hits() == h0 + 1u);
+            CHECK(tr.hip_graph_replays == 1u);
+            CHECK(tr.nvfp4_head_screen_calls == 1u);
+            CHECK(tr.full_lm_head_calls == 0u);
+        }
+
+        // (iv) `c=1` `VerifyChain` (`R=6`): 0-miss HipGraph hit via NVFP4 HeadScreen + verify_from_argmax_ids!
+        {
+            const uint64_t h0 = p7_graph.graph_cache_hits();
+            const uint64_t m0 = p7_graph.graph_cache_misses();
+            const int32_t dids5[5] = {500, 501, 502, 503, 504};
+            SpecStepOutcome vout{};
+            ForwardTraceStats vtr{};
+            CHECK(p7_graph.run_spec_verify_step(*slot, 101, slot->seq_len, dids5, nullptr, 5u,
+                                                greedy, nullptr, 0, 2u, &vout, &vtr,
+                                                /*capture_taps=*/true).ok());
+            CHECK(vout.emitted_tokens.size() == rec.mock_verify_accept + 1u);
+            CHECK(p7_graph.graph_cache_misses() == m0);
+            CHECK(p7_graph.graph_cache_hits() == h0 + 1u);
+            CHECK(vtr.hip_graph_replays == 1u);
+            CHECK(vtr.nvfp4_head_screen_calls == 1u);
+            CHECK(vtr.full_lm_head_calls == 0u);
+        }
+
+        // (v) Eligibility guards (eager mode): `T=0` uses NVFP4 HeadScreen; `T>0`, `logit_bias`,
+        //     `grammar_mask`, and `set_head_screen_enabled(false)` MUST NEVER use NVFP4 HeadScreen!
+        p7_graph.set_hip_graphs_enabled(false);
+        {
+            const uint32_t nv0 = rec.nvfp4_hs_calls;
+            const uint32_t va0 = rec.verify_from_argmax_calls;
+            const uint32_t lm0 = rec.lm_head_calls;
+            int32_t tok = -1;
+            bool eos = false;
+            SamplingParams g_ign = greedy;
+            g_ign.ignore_eos = true;
+            rec.next_greedy_token = kTokEos;
+            CHECK(p7_graph.run_decode_step(*slot, 101, slot->seq_len, g_ign, nullptr, 0, 3u,
+                                           &tok, &eos).ok());
+            CHECK(tok == rec.next_fallback_token); // NVFP4 HeadScreen suppressed EOS directly!
+            CHECK(!eos);
+            CHECK(rec.nvfp4_hs_calls == nv0 + 1u);
+            CHECK(rec.last_nvfp4_hs_rows == 1u);
+            CHECK(rec.last_nvfp4_hs_ignore_eos == true);
+            CHECK(rec.verify_from_argmax_calls == va0 + 1u);
+            CHECK(rec.lm_head_calls == lm0);
+            rec.next_greedy_token = 101;
+
+            // T > 0
+            CHECK(p7_graph.run_decode_step(*slot, 101, slot->seq_len, sampled, nullptr, 0, 4u,
+                                           &tok, &eos).ok());
+            CHECK(rec.nvfp4_hs_calls == nv0 + 1u);
+            CHECK(rec.lm_head_calls == lm0 + 1u);
+
+            // logit_bias with T=0
+            SamplingParams g_bias = greedy;
+            g_bias.logit_bias = {{42, 2.0f}};
+            CHECK(p7_graph.run_decode_step(*slot, 101, slot->seq_len, g_bias, nullptr, 0, 5u,
+                                           &tok, &eos).ok());
+            CHECK(rec.nvfp4_hs_calls == nv0 + 1u);
+            CHECK(rec.lm_head_calls == lm0 + 2u);
+
+            // grammar_mask with T=0
+            const uint32_t gmask_word = 0xFFFFFFFFu;
+            CHECK(p7_graph.run_decode_step(*slot, 101, slot->seq_len, greedy, &gmask_word, 1u, 6u,
+                                           &tok, &eos).ok());
+            CHECK(rec.nvfp4_hs_calls == nv0 + 1u);
+            CHECK(rec.lm_head_calls == lm0 + 3u);
+
+            // Disabled head screen at runtime
+            p7_graph.set_head_screen_enabled(false);
+            CHECK(p7_graph.run_decode_step(*slot, 101, slot->seq_len, greedy, nullptr, 0, 7u,
+                                           &tok, &eos).ok());
+            CHECK(rec.nvfp4_hs_calls == nv0 + 1u);
+            CHECK(rec.lm_head_calls == lm0 + 4u);
+            p7_graph.set_head_screen_enabled(true);
+        }
+        p7_graph.set_hip_graphs_enabled(true);
+
+        // (vi) `run_decode_batch` (`B=8`):
+        //      (a) All-greedy uniform `ignore_eos`: 0-miss pre-warmed BatchedDecode HipGraph via NVFP4 HeadScreen!
+        //      (b) Mixed `ignore_eos` across slots: falls back cleanly to `lm_head_full` + 1-launch `sample_batch_greedy(bits)`!
+        //      (c) Mixed `T > 0` in batch: falls back to per-slot `launch_sample_or_verify` (0 HeadScreen, 0 batch_greedy)!
+        {
+            SequenceKVState* p7_slots[8]{};
+            p7_slots[0] = slot;
+            for (uint32_t i = 1u; i < 8u; ++i) {
+                CHECK(kv_mgr->acquire_slot(400u + i, &p7_slots[i]).ok() && p7_slots[i] != nullptr);
+            }
+            std::vector<DecodeBatchItem> b8(8);
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                b8[i] = {p7_slots[i], static_cast<int32_t>(10 + i), p7_slots[i]->seq_len,
+                         greedy, nullptr, 0, 1u + i, false};
+            }
+
+            // (a) Uniform greedy B=8 -> 0-miss HipGraph hit via pre-warmed NVFP4 HeadScreen!
+            const uint64_t h0 = p7_graph.graph_cache_hits();
+            const uint64_t m0 = p7_graph.graph_cache_misses();
+            DecodeBatchOutcome bo{};
+            ForwardTraceStats btr{};
+            CHECK(p7_graph.run_decode_batch(b8, &bo, &btr).ok());
+            CHECK(bo.next_tokens.size() == 8u);
+            CHECK(p7_graph.graph_cache_misses() == m0);
+            CHECK(p7_graph.graph_cache_hits() == h0 + 1u);
+            CHECK(btr.hip_graph_replays == 1u);
+            CHECK(btr.nvfp4_head_screen_calls == 1u);
+            CHECK(btr.full_lm_head_calls == 0u);
+            CHECK(btr.batch_greedy_sampler_calls == 0u);
+
+            // (b) Mixed `ignore_eos` across slots (slot 0 `ignore_eos=true`, slot 2 `min_tokens` active):
+            //     MUST NOT use uniform HeadScreen; MUST use `lm_head_full` + 1-launch `sample_batch_greedy(0b00000101)`!
+            for (uint32_t i = 0u; i < 8u; ++i) b8[i].pos = p7_slots[i]->seq_len;
+            b8[0].sampling.ignore_eos = true;
+            b8[2].sampling.min_tokens = 100u;
+            b8[2].generated_so_far    = 5u;
+            const uint32_t nv_m0   = rec.nvfp4_hs_calls;
+            const uint32_t bg_m0   = rec.batch_greedy_calls;
+            const uint32_t lm_m0   = rec.lm_head_calls;
+            const uint32_t samp_m0 = rec.sampler_calls;
+            rec.next_greedy_token  = kTokEos;
+            DecodeBatchOutcome bo_mix{};
+            ForwardTraceStats btr_mix{};
+            CHECK(p7_graph.run_decode_batch(b8, &bo_mix, &btr_mix).ok());
+            CHECK(rec.nvfp4_hs_calls == nv_m0);
+            CHECK(rec.lm_head_calls == lm_m0 + 1u);
+            CHECK(rec.batch_greedy_calls == bg_m0 + 1u);
+            CHECK(rec.last_batch_greedy_b == 8u);
+            CHECK(rec.last_batch_greedy_ign_bits == ((1u << 0u) | (1u << 2u)));
+            CHECK(rec.sampler_calls == samp_m0);
+            CHECK(bo_mix.next_tokens[0] == rec.next_fallback_token);
+            CHECK(bo_mix.next_tokens[1] == kTokEos);
+            CHECK(bo_mix.next_tokens[2] == rec.next_fallback_token);
+            CHECK(btr_mix.batch_greedy_sampler_calls == 1u);
+            rec.next_greedy_token = 101;
+
+            // (c) Mixed `T > 0` in batch -> falls back to per-slot `launch_sample_or_verify`!
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                b8[i].pos      = p7_slots[i]->seq_len;
+                b8[i].sampling = greedy;
+            }
+            b8[3].sampling = sampled;
+            const uint32_t nv_t0   = rec.nvfp4_hs_calls;
+            const uint32_t bg_t0   = rec.batch_greedy_calls;
+            const uint32_t samp_t0 = rec.sampler_calls;
+            DecodeBatchOutcome bo_t{};
+            CHECK(p7_graph.run_decode_batch(b8, &bo_t).ok());
+            CHECK(rec.nvfp4_hs_calls == nv_t0);
+            CHECK(rec.batch_greedy_calls == bg_t0);
+            CHECK(rec.sampler_calls - samp_t0 == 8u);
+
+            for (uint32_t i = 1u; i < 8u; ++i) kv_mgr->release_slot(400u + i);
+        }
+
+        rec.allow_nvfp4_hs     = false;
+        rec.nvfp4_hs_built     = false;
+        rec.enable_batch_graph = false;
     }
 
     kv_mgr->release_slot(0u);

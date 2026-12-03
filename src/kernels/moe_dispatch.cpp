@@ -134,6 +134,50 @@ void launch_inproj_r_sink_wmma(void* stream, uint32_t quant_kind,
                                void* out_r, void* out_sink, void* out_kt, void* out_vt,
                                uint32_t num_rows, uint32_t in_cols, uint32_t x_flags);
 
+// Phase 7: Exact 0-Bit-Diff Multi-Row NVFP4 HeadScreen (`R = 1..16`)
+uint64_t nvhs_workspace_bytes() noexcept;
+
+void launch_nvhs_build(void* stream,
+                       QuantKind exact_qk,
+                       const void* exact_data,
+                       const void* exact_scales,
+                       bool scale_per_row,
+                       void* out_nv_data,
+                       void* out_nv_scales,
+                       void* out_row_gs,
+                       void* out_beta,
+                       uint32_t vocab_size,
+                       uint32_t hidden_size);
+
+void launch_nvhs_multi_pipeline(void* stream,
+                                const void* hidden,
+                                const void* nv_data,
+                                const void* nv_scales,
+                                const void* row_gs,
+                                const void* beta,
+                                QuantKind   exact_qk,
+                                const void* exact_data,
+                                const void* exact_scales,
+                                bool        exact_scale_per_row,
+                                void*       scratch_a_bits,
+                                void*       scratch_ws,
+                                void*       out_argmax_ids,
+                                void*       out_max_logits,
+                                uint32_t    num_rows,
+                                uint32_t    vocab_size,
+                                uint32_t    hidden_size,
+                                bool        ignore_eos,
+                                int32_t     eos_token_id,
+                                bool        force_exact_fallback);
+
+void launch_quantize_bf16_to_fp8_per_row(void* stream, const void* x_bf16,
+                                         void* out_fp8, void* out_scales_f32,
+                                         uint32_t num_rows, uint32_t cols);
+
+void launch_apply_gate_quant_fp8_per_row(void* stream, const void* x_bf16, const void* gate_bf16,
+                                         void* out_fp8, void* out_scales_f32,
+                                         uint32_t num_rows, uint32_t cols);
+
 } // namespace kernels
 
 namespace {
@@ -189,6 +233,13 @@ inline void* mut_ptr_or_dummy(const DeviceView& v, const DeviceView& dummy) noex
 
 inline float effective_outer_denom(const QuantWeightView& w) noexcept {
     return (w.outer_denom > 0.0f) ? w.outer_denom : kNvfp4OuterDenom;
+}
+
+// Phase 7: Opt-in FP8_E4M3 x FP8_E4M3 -> BF16 hipBLASLt (`OUTER_VEC_32F`) for FP8_PerRow prefill.
+// Default-off until G3 KL21 <= 1.05e-2 & speedup verified!
+inline bool env_blaslt_fp8_enabled() noexcept {
+    const char* v = std::getenv("MAGNETO_BLASLT_FP8");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
 inline void infer_moe_dims(const QuantWeightView& w13, const QuantWeightView& w2,
@@ -398,12 +449,38 @@ void MoeDispatcher::launch_dense_linear(HipStream& s,
         }
 
         // Quantized weight prefill (P12 / FP8_PerRow / NVFP4 / MXFP8):
-        //   - Dequantize N-slab to BF16 (0-bit exact unscaled for P12 / FP8 / NVFP4 / MXFP8!)
-        //   - Run hipBLASLt BF16 -> BF16 (P12/MXFP8 BF16-out) or BF16 -> F32 + exact FP32 post-scale!
+        //   - Phase 7 opt-in `MAGNETO_BLASLT_FP8=1`: direct FP8_E4M3 x FP8_E4M3 -> BF16 (`OUTER_VEC_32F`)
+        //     with zero weight dequantization & fused `apply_gate_quant_fp8` on `wo_proj`!
+        //   - Default: dequantize N-slab to BF16 + hipBLASLt BF16 -> BF16/F32.
         const bool is_p12 = (w.quant_kind == QuantKind::P12_Lossless);
         const bool is_fp8 = (w.quant_kind == QuantKind::FP8_PerRow);
         const bool is_nv  = is_nvfp4(w.quant_kind);
         const bool is_mx  = (w.quant_kind == QuantKind::MXFP8_G32);
+
+        if (is_fp8 && !f32_out && env_blaslt_fp8_enabled() && ((w.cols & 15u) == 0u) && w.scales.valid()) {
+            const uint64_t x_fp8_b = align_up(static_cast<uint64_t>(num_rows) * w.cols, kDeviceArenaAlign);
+            const uint64_t x_sc_b  = align_up(static_cast<uint64_t>(num_rows) * sizeof(float), kDeviceArenaAlign);
+            if (x_fp8_b + x_sc_b <= pool.size) {
+                DeviceView x_fp8 = pool.slice(0ULL, static_cast<uint64_t>(num_rows) * w.cols);
+                DeviceView x_sc  = pool.slice(x_fp8_b, static_cast<uint64_t>(num_rows) * sizeof(float));
+                const bool spr   = (w.scales.size >= static_cast<uint64_t>(w.rows) * sizeof(float));
+                DeviceView w_sc  = spr ? w.scales.slice(0ULL, static_cast<uint64_t>(w.rows) * sizeof(float))
+                                       : w.scales.slice(0ULL, sizeof(float));
+                if (do_gate) {
+                    kernels::launch_apply_gate_quant_fp8_per_row(hs, x.dev_ptr, gate.dev_ptr,
+                                                                 x_fp8.dev_ptr, x_sc.dev_ptr,
+                                                                 num_rows, w.cols);
+                } else {
+                    kernels::launch_quantize_bf16_to_fp8_per_row(hs, x.dev_ptr,
+                                                                 x_fp8.dev_ptr, x_sc.dev_ptr,
+                                                                 num_rows, w.cols);
+                }
+                if (blas.gemm_fp8_to_bf16(s, x_fp8, w.data, x_sc, w_sc, y,
+                                          num_rows, w.rows, w.cols, false, true).ok()) {
+                    return;
+                }
+            }
+        }
 
         uint32_t scale_mode = 0u;
         const void* scale_ptr = dummy.dev_ptr;
@@ -580,6 +657,67 @@ void MoeDispatcher::launch_in_proj_prefill(HipStream& s, const InProjDispatch& p
         // so ALL `in_proj` segments output BF16 directly via fast `gemm_bf16_to_bf16` (zero `scale_f32_to_bf16`,
         // zero F32 `tmp_f32` slab, zero `MT16x16x32` F32 hipBLASLt!).
         const bool spr = is_fp8 && (w.scales.size >= static_cast<uint64_t>(total_rows) * sizeof(float));
+
+        // Phase 7: Opt-in `MAGNETO_BLASLT_FP8=1` direct FP8_E4M3 x FP8_E4M3 -> BF16 (`OUTER_VEC_32F`).
+        // Quantizes each distinct input (`x_q`, `x_k`, `x_v`) ONCE and falls back seamlessly per-segment
+        // if hipBLASLt declines a small N (e.g. N=24 sink).
+        if (is_fp8 && env_blaslt_fp8_enabled() && ((K & 15u) == 0u) && w.scales.valid()) {
+            const uint64_t x_fp8_b = align_up(static_cast<uint64_t>(p.num_rows) * K, kDeviceArenaAlign);
+            const uint64_t x_sc_b  = align_up(static_cast<uint64_t>(p.num_rows) * sizeof(float), kDeviceArenaAlign);
+            const uint64_t slot_b  = x_fp8_b + x_sc_b;
+            if (3ULL * slot_b <= pool.size) {
+                const void* q_src[3] = {nullptr, nullptr, nullptr};
+                DeviceView  q_fp8[3]{};
+                DeviceView  q_sc[3]{};
+                uint32_t    q_cnt = 0u;
+
+                auto get_quant_x = [&](const DeviceView& x_v, DeviceView& out_xf8, DeviceView& out_xsc) {
+                    for (uint32_t j = 0u; j < q_cnt; ++j) {
+                        if (q_src[j] == x_v.dev_ptr) {
+                            out_xf8 = q_fp8[j];
+                            out_xsc = q_sc[j];
+                            return;
+                        }
+                    }
+                    const uint64_t base = static_cast<uint64_t>(q_cnt) * slot_b;
+                    q_src[q_cnt] = x_v.dev_ptr;
+                    q_fp8[q_cnt] = pool.slice(base, static_cast<uint64_t>(p.num_rows) * K);
+                    q_sc[q_cnt]  = pool.slice(base + x_fp8_b, static_cast<uint64_t>(p.num_rows) * sizeof(float));
+                    kernels::launch_quantize_bf16_to_fp8_per_row(hs, x_v.dev_ptr,
+                                                                 q_fp8[q_cnt].dev_ptr, q_sc[q_cnt].dev_ptr,
+                                                                 p.num_rows, K);
+                    out_xf8 = q_fp8[q_cnt];
+                    out_xsc = q_sc[q_cnt];
+                    ++q_cnt;
+                };
+
+                const uint64_t fb_base = 3ULL * slot_b;
+                for (uint32_t i = 0u; i < nsegs; ++i) {
+                    const Seg& sg = segs[i];
+                    if (sg.rows == 0u || !sg.out.valid()) continue;
+                    DeviceView xf8, xsc;
+                    get_quant_x(sg.x, xf8, xsc);
+                    DeviceView w_seg  = w.data.slice(static_cast<uint64_t>(sg.row_off) * K,
+                                                     static_cast<uint64_t>(sg.rows) * K);
+                    DeviceView ws_seg = spr
+                                      ? w.scales.slice(static_cast<uint64_t>(sg.row_off) * sizeof(float),
+                                                       static_cast<uint64_t>(sg.rows) * sizeof(float))
+                                      : w.scales.slice(0ULL, sizeof(float));
+                    if (!blas.gemm_fp8_to_bf16(s, xf8, w_seg, xsc, ws_seg, sg.out,
+                                               p.num_rows, sg.rows, K, false, true).ok()) {
+                        // Seamless BF16 fallback for small/unaligned segment (e.g. N=24 sink).
+                        const uint64_t seg_bf_b = static_cast<uint64_t>(sg.rows) * K * sizeof(uint16_t);
+                        DeviceView w_fb = pool.slice(fb_base, seg_bf_b);
+                        kernels::launch_dequant_fp8_to_bf16(hs, w.data.dev_ptr, ptr_or_dummy(w.scales, dummy),
+                                                            spr, /*apply_scale=*/true,
+                                                            sg.row_off, sg.rows, K, w_fb.dev_ptr);
+                        (void)blas.gemm_bf16_to_bf16(s, sg.x, w_fb, sg.out, p.num_rows, sg.rows, K, false, true);
+                    }
+                }
+                return;
+            }
+        }
+
         DeviceView w_bf16 = w.data;
         if (!is_bf16) {
             w_bf16 = pool.slice(0ULL, static_cast<uint64_t>(total_rows) * K * sizeof(uint16_t));
@@ -1298,7 +1436,9 @@ void MoeDispatcher::launch_moe_prefill_wmma(HipStream& s, const MoeExpertDispatc
     //   - Large/full chunk (`> 1024`, e.g. single-pass `T<=4224`):   `BM = 128` (4x4 coalesced, 32 waves/CU!)
     uint32_t bm = 64u;
     if (is_exl3_m) {
-        bm = (p.num_rows <= 64u) ? 16u : 64u;
+        if (p.num_rows <= 64u)       bm = 16u;
+        else if (p.num_rows <= 256u) bm = 64u;
+        else                         bm = 128u;
     } else {
         if (p.num_rows <= 64u)        bm = 16u;
         else if (p.num_rows <= 256u)  bm = 32u;
@@ -1667,6 +1807,17 @@ void MoeDispatcher::launch_head_screen_greedy(HipStream& s, const HeadScreenDisp
     const uint32_t C = (p.max_candidates > 0u) ? p.max_candidates : 64u;
     if (V == 0u || D == 0u) return;
 
+    // Phase 7: If startup NVFP4 HeadScreen was built for this exact `unembed` (e.g. `p12` R=1),
+    // route through the 2x faster exact NVFP4 HeadScreen automatically!
+    if (has_nvfp4_head_screen_ &&
+        p.unembed_exact.data.dev_ptr == nvhs_unembed_ptr_ &&
+        V == nvhs_vocab_ && D == nvhs_hidden_) {
+        launch_head_screen_nvfp4_multi(s, p.hidden, p.unembed_exact,
+                                       p.out_token_id, p.out_max_logit,
+                                       /*num_rows=*/1u, /*ignore_eos=*/false, /*eos_token_id=*/-1);
+        return;
+    }
+
     void* hs = s.native_handle();
     const DeviceView dummy = dummy_buf_.view();
 
@@ -1722,6 +1873,155 @@ void MoeDispatcher::launch_quant_lut_verify(HipStream& s,
                                      out_e2m1_f32_16.dev_ptr,
                                      out_e4m3_f32_256.dev_ptr,
                                      out_ue8m0_f32_256.dev_ptr);
+}
+
+Status MoeDispatcher::build_nvfp4_head_screen(HipStream& s, const QuantWeightView& unembed) {
+    has_nvfp4_head_screen_ = false;
+    nvhs_weights_buf_.reset();
+    nvhs_scratch_buf_.reset();
+    nvhs_unembed_ptr_ = nullptr;
+    nvhs_vocab_       = 0u;
+    nvhs_hidden_      = 0u;
+
+    if (!initialized_ || device_ == nullptr || !unembed.data.valid()) {
+        return Status::Ok();
+    }
+    const uint32_t V = (unembed.rows > 0u) ? unembed.rows : kVocabSizeReal;
+    const uint32_t D = (unembed.cols > 0u) ? unembed.cols : kHiddenSize;
+    if (V == 0u || D == 0u || (D & 15u) != 0u) {
+        return Status::Ok();
+    }
+    const bool qk_ok = (unembed.quant_kind == QuantKind::FP8_PerRow) ||
+                       (unembed.quant_kind == QuantKind::P12_Lossless) ||
+                       (unembed.quant_kind == QuantKind::None);
+    if (!qk_ok) {
+        return Status::Ok();
+    }
+
+    const uint64_t data_bytes   = align_up(static_cast<uint64_t>(V) * (D >> 1), kDeviceArenaAlign);
+    const uint64_t scales_bytes = align_up(static_cast<uint64_t>(V) * (D >> 4), kDeviceArenaAlign);
+    const uint64_t gs_bytes     = align_up(static_cast<uint64_t>(V) * sizeof(float), kDeviceArenaAlign);
+    const uint64_t beta_bytes   = align_up(static_cast<uint64_t>(V) * sizeof(float), kDeviceArenaAlign);
+    const uint64_t total_w_b    = data_bytes + scales_bytes + gs_bytes + beta_bytes;
+
+    const uint64_t logits_bytes = align_up(16ULL * static_cast<uint64_t>(V) * sizeof(float), kDeviceArenaAlign);
+    const uint64_t ws_bytes     = align_up(kernels::nvhs_workspace_bytes(), kDeviceArenaAlign);
+    const uint64_t total_s_b    = logits_bytes + ws_bytes;
+
+    // Gracefully skip (return Ok with has_nvfp4_head_screen_ = false) if free VRAM is tight!
+    HipMemInfo mi{};
+    if (device_->mem_info(&mi).ok()) {
+        constexpr uint64_t kHeadroomBytes = 128ULL << 20;
+        if (mi.free_bytes < total_w_b + total_s_b + kHeadroomBytes) {
+            return Status::Ok();
+        }
+    }
+
+    Status st = device_->alloc_device(total_w_b, &nvhs_weights_buf_);
+    if (!st.ok()) {
+        nvhs_weights_buf_.reset();
+        return Status::Ok();
+    }
+    st = device_->alloc_device(total_s_b, &nvhs_scratch_buf_);
+    if (!st.ok()) {
+        nvhs_weights_buf_.reset();
+        nvhs_scratch_buf_.reset();
+        return Status::Ok();
+    }
+
+    nvhs_scales_off_ = data_bytes;
+    nvhs_row_gs_off_ = data_bytes + scales_bytes;
+    nvhs_beta_off_   = data_bytes + scales_bytes + gs_bytes;
+    nvhs_ws_off_     = logits_bytes;
+
+    const DeviceView dummy = dummy_buf_.view();
+    const bool spr = (unembed.quant_kind == QuantKind::FP8_PerRow) &&
+                     (unembed.scales.size >= static_cast<uint64_t>(V) * sizeof(float));
+
+    kernels::launch_nvhs_build(
+        s.native_handle(),
+        unembed.quant_kind,
+        unembed.data.dev_ptr,
+        ptr_or_dummy(unembed.scales, dummy),
+        spr,
+        nvhs_weights_buf_.view(0ULL, data_bytes).dev_ptr,
+        nvhs_weights_buf_.view(nvhs_scales_off_, scales_bytes).dev_ptr,
+        nvhs_weights_buf_.view(nvhs_row_gs_off_, gs_bytes).dev_ptr,
+        nvhs_weights_buf_.view(nvhs_beta_off_, beta_bytes).dev_ptr,
+        V, D);
+
+    st = s.synchronize();
+    if (!st.ok()) {
+        nvhs_weights_buf_.reset();
+        nvhs_scratch_buf_.reset();
+        return st;
+    }
+
+    nvhs_unembed_ptr_      = unembed.data.dev_ptr;
+    nvhs_vocab_            = V;
+    nvhs_hidden_           = D;
+    has_nvfp4_head_screen_ = true;
+    return Status::Ok();
+}
+
+void MoeDispatcher::launch_head_screen_nvfp4_multi(HipStream& s,
+                                                   const DeviceView& hidden,
+                                                   const QuantWeightView& unembed_exact,
+                                                   const DeviceView& out_argmax_ids,
+                                                   const DeviceView& out_max_logits,
+                                                   uint32_t num_rows,
+                                                   bool ignore_eos,
+                                                   int32_t eos_token_id) {
+    if (num_rows == 0u || !hidden.valid() || !unembed_exact.data.valid() || !out_argmax_ids.valid()) return;
+    const uint32_t V = (unembed_exact.rows > 0u) ? unembed_exact.rows : kVocabSizeReal;
+    const uint32_t D = (unembed_exact.cols > 0u) ? unembed_exact.cols : kHiddenSize;
+    if (V == 0u || D == 0u) return;
+
+    const DeviceView dummy = dummy_buf_.view();
+    const bool spr = (unembed_exact.quant_kind == QuantKind::FP8_PerRow) &&
+                     (unembed_exact.scales.size >= static_cast<uint64_t>(V) * sizeof(float));
+
+    const bool screen_ready = has_nvfp4_head_screen_ &&
+                              nvhs_weights_buf_.valid() &&
+                              nvhs_scratch_buf_.valid() &&
+                              (unembed_exact.data.dev_ptr == nvhs_unembed_ptr_) &&
+                              (V == nvhs_vocab_) && (D == nvhs_hidden_);
+
+    const void* nv_d   = screen_ready ? nvhs_weights_buf_.view(0ULL).dev_ptr : dummy.dev_ptr;
+    const void* nv_s   = screen_ready ? nvhs_weights_buf_.view(nvhs_scales_off_).dev_ptr : dummy.dev_ptr;
+    const void* nv_gs  = screen_ready ? nvhs_weights_buf_.view(nvhs_row_gs_off_).dev_ptr : dummy.dev_ptr;
+    const void* nv_b   = screen_ready ? nvhs_weights_buf_.view(nvhs_beta_off_).dev_ptr : dummy.dev_ptr;
+    void*       a_buf  = screen_ready ? nvhs_scratch_buf_.view(0ULL).dev_ptr : dummy.dev_ptr;
+    void*       ws_buf = screen_ready
+                       ? nvhs_scratch_buf_.view(nvhs_ws_off_).dev_ptr
+                       : aux_buf_.view(kAuxHsWsRingBase, align_up(kernels::nvhs_workspace_bytes(), kDeviceArenaAlign)).dev_ptr;
+
+    for (uint32_t r0 = 0u; r0 < num_rows; r0 += 16u) {
+        const uint32_t r_cur = std::min(16u, num_rows - r0);
+        DeviceView h_sub   = hidden.slice(static_cast<uint64_t>(r0) * D * sizeof(uint16_t),
+                                          static_cast<uint64_t>(r_cur) * D * sizeof(uint16_t));
+        DeviceView id_sub  = out_argmax_ids.slice(static_cast<uint64_t>(r0) * sizeof(int32_t),
+                                                  static_cast<uint64_t>(r_cur) * sizeof(int32_t));
+        DeviceView max_sub = out_max_logits.valid()
+                           ? out_max_logits.slice(static_cast<uint64_t>(r0) * sizeof(float),
+                                                  static_cast<uint64_t>(r_cur) * sizeof(float))
+                           : DeviceView{};
+
+        kernels::launch_nvhs_multi_pipeline(
+            s.native_handle(),
+            h_sub.dev_ptr,
+            nv_d, nv_s, nv_gs, nv_b,
+            unembed_exact.quant_kind,
+            unembed_exact.data.dev_ptr,
+            ptr_or_dummy(unembed_exact.scales, dummy),
+            spr,
+            a_buf, ws_buf,
+            id_sub.dev_ptr,
+            max_sub.valid() ? max_sub.dev_ptr : nullptr,
+            r_cur, V, D,
+            ignore_eos, eos_token_id,
+            /*force_exact_fallback=*/!screen_ready);
+    }
 }
 
 } // namespace magneto

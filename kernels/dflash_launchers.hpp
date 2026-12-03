@@ -39,15 +39,15 @@ static_assert(sizeof(DFlashStepParamsDev) == 64u, "DFlashStepParamsDev fits in o
 static_assert(std::is_trivially_copyable_v<DFlashStepParamsDev>, "DFlashStepParamsDev must be trivially copyable");
 
 // Deterministic 3-bucket Split-K selector shared by both eager and HipGraph DFlash2 paths:
-//   <= 256  ->  1 split  (fused epilogue, zero combine launch for ctx=128 & short prompts!)
-//   <= 1024 ->  4 splits (32 WGs/layer, zero over-splitting on GSM8K & 1K!)
-//   >  1024 -> 16 splits (128 WGs/layer = full 64-CU saturation at 2K SWA!)
+//   <= 256  ->  8 splits ( 64 WGs/layer = 100% 64-CU saturation at ctx=128!)
+//   <= 1024 -> 12 splits ( 96 WGs/layer for GSM8K & 1K!)
+//   >  1024 -> 16 splits (128 WGs/layer = 2 WGs/CU at 2K SWA!)
 // Keeps at most 3 tiny HipGraph cache entries (zero mid-decode recaptures) with 0-bit-diff vs eager!
 inline uint32_t dflash_choose_attn_splits(uint32_t tot_k,
                                           uint32_t T,
                                           uint32_t num_kv_heads) noexcept {
     if (T == 0u || num_kv_heads == 0u) return 1u;
-    uint32_t eff_splits = (tot_k <= 256u) ? 1u : ((tot_k <= 1024u) ? 4u : 16u);
+    uint32_t eff_splits = (tot_k <= 256u) ? 8u : ((tot_k <= 1024u) ? 12u : 16u);
     const uint32_t r_tiles = (T + 7u) / 8u;
     auto hits_stall = [](uint32_t waves) noexcept -> bool {
         if (waves < 1984u) return false;

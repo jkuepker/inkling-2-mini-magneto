@@ -1635,6 +1635,150 @@ __global__ __launch_bounds__(32) void exl3_moe_gather_tail_kernel(const uint16_t
     }
 }
 
+__device__ __forceinline__ uint16_t exl3_f2bf_rne_fast(float v) {
+    const uint32_t u    = __float_as_uint(v);
+    const uint32_t qnan = (u >> 16) | 0x0040u;
+    const uint32_t rne  = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+    return static_cast<uint16_t>(((u & 0x7FFFFFFFu) > 0x7F800000u) ? qnan : rne);
+}
+
+__device__ __forceinline__ uint32_t exl3_bf_pack2_fast(float lo, float hi) {
+    return static_cast<uint32_t>(exl3_f2bf_rne_fast(lo)) |
+           (static_cast<uint32_t>(exl3_f2bf_rne_fast(hi)) << 16);
+}
+
+// Phase 7: 1-Wave-Generation `vec2` (36 blocks x 32T = 36 <= 64 CUs!) EXL3 gather_tail (0-bit-diff!).
+__global__ __launch_bounds__(32) void exl3_moe_gather_tail_vec2_kernel(const uint32_t* __restrict__   y_pair2,
+                                                                       const int32_t* __restrict__    expert_ids,
+                                                                       const uint32_t* __restrict__   sconv_w2,
+                                                                       uint32_t* __restrict__         conv_ring2,
+                                                                       const uint32_t* __restrict__   attn_out2,
+                                                                       uint32_t* __restrict__         blocks2,
+                                                                       uint32_t* __restrict__         partial2,
+                                                                       const StepParams* __restrict__ step_params,
+                                                                       Exl3SimtParams                 p) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t c2  = blockIdx.x * 32u + tid;
+    const uint32_t h2  = p.hidden_size >> 1;
+    if (c2 >= h2) return;
+
+    const uint32_t R = (p.num_rows < 16u) ? p.num_rows : 16u;
+    const uint32_t K = p.topk;
+    const uint32_t E = p.num_experts;
+    const bool is_block_first = (p.flags & 2u) != 0u;
+    const bool has_tree_conv  = (p.flags & 32u) != 0u;
+    const uint32_t pos0 = (step_params != nullptr) ? step_params->pos0 : p.pos0;
+    const uint32_t Rr   = (p.ring_rows >= 4u) ? p.ring_rows : 19u;
+
+    const uint32_t tw0 = sconv_w2[0ULL * h2 + c2];
+    const uint32_t tw1 = sconv_w2[1ULL * h2 + c2];
+    const uint32_t tw2 = sconv_w2[2ULL * h2 + c2];
+    const uint32_t tw3 = sconv_w2[3ULL * h2 + c2];
+
+    const int32_t q1 = static_cast<int32_t>(pos0) - 1;
+    const int32_t q2 = static_cast<int32_t>(pos0) - 2;
+    const int32_t q3 = static_cast<int32_t>(pos0) - 3;
+    const uint32_t pr0 = (q1 >= 0) ? conv_ring2[static_cast<uint64_t>(static_cast<uint32_t>(q1) % Rr) * h2 + c2] : 0u;
+    const uint32_t pr1 = (q2 >= 0) ? conv_ring2[static_cast<uint64_t>(static_cast<uint32_t>(q2) % Rr) * h2 + c2] : 0u;
+    const uint32_t pr2 = (q3 >= 0) ? conv_ring2[static_cast<uint64_t>(static_cast<uint32_t>(q3) % Rr) * h2 + c2] : 0u;
+
+    if (R == 1u) {
+        float s0 = 0.0f, s1 = 0.0f;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const int32_t id = expert_ids[k];
+            if (id < 0 || static_cast<uint32_t>(id) >= E) continue;
+            const uint32_t v = y_pair2[static_cast<uint64_t>(k) * h2 + c2];
+            s0 += bf_lo(v); s1 += bf_hi(v);
+        }
+        const uint32_t m_pk = exl3_bf_pack2_fast(s0, s1);
+        conv_ring2[static_cast<uint64_t>(pos0 % Rr) * h2 + c2] = m_pk;
+
+        const float x0_0 = bf_lo(m_pk), x0_1 = bf_hi(m_pk);
+        float c0 = fmaf(bf_lo(tw0), x0_0, x0_0);
+        c0 = fmaf(bf_lo(tw1), bf_lo(pr0), c0);
+        c0 = fmaf(bf_lo(tw2), bf_lo(pr1), c0);
+        c0 = fmaf(bf_lo(tw3), bf_lo(pr2), c0);
+        const float mc0 = bf2f(exl3_f2bf_rne_fast(c0 * kInvSqrt5));
+
+        float c1 = fmaf(bf_hi(tw0), x0_1, x0_1);
+        c1 = fmaf(bf_hi(tw1), bf_hi(pr0), c1);
+        c1 = fmaf(bf_hi(tw2), bf_hi(pr1), c1);
+        c1 = fmaf(bf_hi(tw3), bf_hi(pr2), c1);
+        const float mc1 = bf2f(exl3_f2bf_rne_fast(c1 * kInvSqrt5));
+
+        const uint32_t a_pk  = attn_out2[c2];
+        const uint32_t p_old = partial2[c2];
+        if (is_block_first) {
+            blocks2[static_cast<uint64_t>(p.num_blocks) * h2 + c2] = p_old;
+            partial2[c2] = exl3_bf_pack2_fast(bf_lo(a_pk) + mc0, bf_hi(a_pk) + mc1);
+        } else {
+            partial2[c2] = exl3_bf_pack2_fast((bf_lo(p_old) + bf_lo(a_pk)) + mc0,
+                                              (bf_hi(p_old) + bf_hi(a_pk)) + mc1);
+        }
+        return;
+    }
+
+    __shared__ uint32_t s_moe[16][32];
+    for (uint32_t r = 0u; r < R; ++r) {
+        float s0 = 0.0f, s1 = 0.0f;
+        const int32_t*  idr = expert_ids + static_cast<uint64_t>(r) * K;
+        const uint32_t* ypr = y_pair2 + static_cast<uint64_t>(r) * K * h2 + c2;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const int32_t id = idr[k];
+            if (id < 0 || static_cast<uint32_t>(id) >= E) continue;
+            const uint32_t v = ypr[static_cast<uint64_t>(k) * h2];
+            s0 += bf_lo(v); s1 += bf_hi(v);
+        }
+        s_moe[r][tid] = exl3_bf_pack2_fast(s0, s1);
+    }
+
+    auto pick_pre = [&](int32_t idx) -> uint32_t {
+        return (idx == -1) ? pr0 : ((idx == -2) ? pr1 : pr2);
+    };
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uint32_t x0_pk = s_moe[r][tid];
+        uint32_t x1_pk, x2_pk, x3_pk;
+        if (has_tree_conv) {
+            const int32_t p1 = exl3_tree_step_prev(p.tree_parent, static_cast<int32_t>(r));
+            const int32_t p2 = exl3_tree_step_prev(p.tree_parent, p1);
+            const int32_t p3 = exl3_tree_step_prev(p.tree_parent, p2);
+            x1_pk = (p1 >= 0) ? s_moe[static_cast<uint32_t>(p1)][tid] : pick_pre(p1);
+            x2_pk = (p2 >= 0) ? s_moe[static_cast<uint32_t>(p2)][tid] : pick_pre(p2);
+            x3_pk = (p3 >= 0) ? s_moe[static_cast<uint32_t>(p3)][tid] : pick_pre(p3);
+        } else {
+            x1_pk = (r >= 1u) ? s_moe[r - 1u][tid] : pr0;
+            x2_pk = (r >= 2u) ? s_moe[r - 2u][tid] : ((r == 1u) ? pr0 : pr1);
+            x3_pk = (r >= 3u) ? s_moe[r - 3u][tid] : ((r == 2u) ? pr0 : ((r == 1u) ? pr1 : pr2));
+        }
+
+        const float x0_0 = bf_lo(x0_pk), x0_1 = bf_hi(x0_pk);
+        float c0 = fmaf(bf_lo(tw0), x0_0, x0_0);
+        c0 = fmaf(bf_lo(tw1), bf_lo(x1_pk), c0);
+        c0 = fmaf(bf_lo(tw2), bf_lo(x2_pk), c0);
+        c0 = fmaf(bf_lo(tw3), bf_lo(x3_pk), c0);
+        const float mc0 = bf2f(exl3_f2bf_rne_fast(c0 * kInvSqrt5));
+
+        float c1 = fmaf(bf_hi(tw0), x0_1, x0_1);
+        c1 = fmaf(bf_hi(tw1), bf_hi(x1_pk), c1);
+        c1 = fmaf(bf_hi(tw2), bf_hi(x2_pk), c1);
+        c1 = fmaf(bf_hi(tw3), bf_hi(x3_pk), c1);
+        const float mc1 = bf2f(exl3_f2bf_rne_fast(c1 * kInvSqrt5));
+
+        conv_ring2[static_cast<uint64_t>((pos0 + r) % Rr) * h2 + c2] = x0_pk;
+
+        const uint64_t idx   = static_cast<uint64_t>(r) * h2 + c2;
+        const uint32_t a_pk  = attn_out2[idx];
+        const uint32_t p_old = partial2[idx];
+        if (is_block_first) {
+            blocks2[(static_cast<uint64_t>(p.num_blocks) * R + r) * h2 + c2] = p_old;
+            partial2[idx] = exl3_bf_pack2_fast(bf_lo(a_pk) + mc0, bf_hi(a_pk) + mc1);
+        } else {
+            partial2[idx] = exl3_bf_pack2_fast((bf_lo(p_old) + bf_lo(a_pk)) + mc0,
+                                               (bf_hi(p_old) + bf_hi(a_pk)) + mc1);
+        }
+    }
+}
+
 // ============================================================================
 // 6b. Phase 3 Fused Grouped `gfx1201` FP16 WMMA EXL3 Prefill (`T >= 17`)
 //     ONE launch for ALL active experts `w13 + H128 + SiTU + H128`, ONE launch for `w2 + H128 + scatter`!
@@ -1651,6 +1795,15 @@ __device__ __forceinline__ uint2 exl3_load_f16x4_u2(const __half* ptr, bool a8) 
     const uint32_t p1 = static_cast<uint32_t>(__half_as_ushort(ptr[2]))
                       | (static_cast<uint32_t>(__half_as_ushort(ptr[3])) << 16);
     return make_uint2(p0, p1);
+}
+
+__device__ __forceinline__ uint4 exl3_load_f16x8_u4(const __half* ptr, bool a16) {
+    if (a16) {
+        return *reinterpret_cast<const uint4*>(ptr);
+    }
+    const uint2 lo = exl3_load_f16x4_u2(ptr, false);
+    const uint2 hi = exl3_load_f16x4_u2(ptr + 4, false);
+    return make_uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
 template <uint32_t BM>
@@ -2039,6 +2192,399 @@ __global__ __launch_bounds__(256) void exl3_moe_wmma_w2_scatter_f16_kernel(
                 const float4 h  = exl3_had128_sg(z4, lane);
                 exl3_store_f4_as_bf16(
                     y_pair + static_cast<uint64_t>(s_pair[m_loc]) * hidden_size + nb * 128u + col4,
+                    make_float4(h.x * sv.x, h.y * sv.y, h.z * sv.z, h.w * sv.w));
+            }
+        }
+        exl3_lds_barrier();
+    }
+}
+
+// ============================================================================
+// 6c. Phase 7 Cooperative `BM=128` FP16 WMMA EXL3 Prefill (`T > 256`)
+//     - `w13`: 512T (16 waves = 4 M-waves x 4 N-waves), EXACT 1 trellis decode/wave
+//       (waves 0..7 decode Gate, waves 8..15 decode Up -> 2x faster trellis decode!),
+//       EXACT 1 `uint4` (16 B) X-load/thread, exact 32 KiB aliased LDS, 1 wave/row epilogue!
+//     - `w2`:  256T (8 waves = 2 M-waves x 4 N-waves), EXACT 1 `uint4` (16 B) mid-load/thread,
+//       exact 16 KiB aliased LDS!
+//     - Halves EXL3 trellis weight reads & MCG decode VALU vs `BM=64` (`PRIV=0, g_inv=0`).
+// ============================================================================
+union Exl3W13Bm128Shared {
+    struct {
+        alignas(16) uint16_t xg[2][128][16];  // 8,192 B
+        alignas(16) uint16_t xu[2][128][16];  // 8,192 B
+        alignas(16) uint16_t wg[2][128][16];  // 8,192 B
+        alignas(16) uint16_t wu[2][128][16];  // 8,192 B
+    } gemm;                                   // 32,768 B exact!
+    struct {
+        uint32_t s_tok[128];                  // 512 B (prologue only)
+    } pro;
+    struct {
+        alignas(16) float g[16][132];         // 8,448 B
+        alignas(16) float u[16][132];         // 8,448 B
+        float             s_wt[128];          // 512 B
+    } epi;                                    // 17,408 B <= 32,768 B
+};
+static_assert(sizeof(Exl3W13Bm128Shared) == 32768u, "Exl3W13Bm128Shared must be exact 32 KiB");
+
+union Exl3W2Bm128Shared {
+    struct {
+        alignas(16) uint16_t m[2][128][16];   // 8,192 B
+        alignas(16) uint16_t w[2][128][16];   // 8,192 B
+    } gemm;                                   // 16,384 B exact!
+    struct {
+        alignas(16) float out[16][132];       // 8,448 B
+        uint32_t          s_pair[128];        // 512 B
+    } epi;                                    // 8,960 B <= 16,384 B
+};
+static_assert(sizeof(Exl3W2Bm128Shared) == 16384u, "Exl3W2Bm128Shared must be exact 16 KiB");
+
+template <uint32_t K_BITS>
+__global__ __launch_bounds__(512) void exl3_moe_wmma_w13_situ_bm128_f16_kernel(
+    const __half* __restrict__   x_rot,
+    const float* __restrict__    expert_wts,
+    const int32_t* __restrict__  pairs,
+    const uint2* __restrict__    tile_map,
+    const uint32_t* __restrict__ d_num_tiles,
+    const uint32_t* __restrict__ w13,
+    const __half* __restrict__   svh_13,
+    const __half* __restrict__   suh_dn,
+    __half* __restrict__         mid_rot,
+    uint32_t num_tokens,
+    uint32_t hidden_size,
+    uint32_t inter_size,
+    uint32_t topk,
+    float    gate_cap,
+    float    up_cap) {
+    const uint32_t tile_idx = blockIdx.y;
+    if (tile_idx >= d_num_tiles[0]) return;
+    const uint32_t nb    = blockIdx.x;
+    const uint32_t nb_gu = inter_size >> 7;
+    if (nb >= nb_gu) return;
+
+    __shared__ Exl3W13Bm128Shared sh;
+
+    const uint2    tm   = tile_map[tile_idx];
+    const uint32_t e    = tm.x & 0xFFFFu;
+    const uint32_t rows = tm.x >> 16;
+    const uint32_t s0   = tm.y;
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;   // 0..15
+    const uint32_t lane   = tid & 31u;
+    const uint32_t m_wave = wave >> 2;  // 0..3 (32 rows/wave = 2 tiles)
+    const uint32_t n_wave = wave & 3u;  // 0..3 (32 cols/wave = 2 tiles)
+    const uint32_t h_hlf  = lane >> 4;
+    const uint32_t l_idx  = lane & 15u;
+
+    if (tid < 128u) {
+        if (tid < rows) {
+            const uint32_t pr = static_cast<uint32_t>(pairs[s0 + tid]);
+            sh.pro.s_tok[tid] = (topk == 8u) ? (pr >> 3) : (pr / topk);
+        } else {
+            sh.pro.s_tok[tid] = 0u;
+        }
+    }
+    exl3_lds_barrier();
+
+    // 512T X-loading: threads 0..255 load xg (1 uint4/thread), threads 256..511 load xu (1 uint4/thread)!
+    const bool     x_is_u  = (tid >= 256u);
+    const uint32_t ld_m    = (tid & 255u) >> 1; // 0..127
+    const uint32_t ld_k8   = tid & 1u;          // 0 or 1 (8 f16 each = 16 B)
+    const uint32_t ld_k_sw = (ld_k8 ^ ((ld_m >> 2) & 1u)) << 3;
+    const bool     ld_ok   = (ld_m < rows);
+    const __half* __restrict__ x_base = x_is_u ? (x_rot + static_cast<uint64_t>(num_tokens) * hidden_size) : x_rot;
+    const uint64_t ld_off  = ld_ok ? (static_cast<uint64_t>(sh.pro.s_tok[ld_m]) * hidden_size + (ld_k8 << 3)) : 0ULL;
+    const bool     x_a16   = ((reinterpret_cast<uintptr_t>(x_rot) & 15ULL) == 0ULL) && ((hidden_size & 7u) == 0u);
+    exl3_lds_barrier(); // Done reading sh.pro.s_tok before aliasing with sh.gemm!
+
+    // 16-wave W-loading: waves 0..7 decode Gate (8 trellis tiles), waves 8..15 decode Up (8 trellis tiles)!
+    constexpr uint32_t WPT = 8u * K_BITS;
+    const uint32_t kt_gu   = hidden_size >> 4;
+    const uint64_t stride  = 8ULL * WPT;
+    const bool     w_is_u  = (wave >= 8u);
+    const uint32_t w_sg    = wave & 7u;
+    const uint64_t base_w  = ((((static_cast<uint64_t>(e) * nb_gu + nb) * 2ULL + (w_is_u ? 1ULL : 0ULL)) * kt_gu) * 8ULL + w_sg) * WPT;
+    const uint32_t* __restrict__ pw = w13 + base_w;
+
+    const Exl3LaneMap lm = exl3_make_lane_map<K_BITS>(lane);
+    const uint32_t wn0   = w_sg * 16u + (lane >> 2);
+    const uint32_t wn1   = wn0 + 8u;
+    const uint32_t wr0   = (lane & 3u) * 2u;
+    const uint32_t w_sw  = (wn0 >> 2) & 1u;
+    const uint32_t wr_lo = (w_sw << 3) | wr0;
+    const uint32_t wr_hi = ((1u ^ w_sw) << 3) | wr0;
+
+    const bool m_act = (m_wave * 32u < rows);
+    const v8f32 z8 = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32 ag[2][2] = {{z8, z8}, {z8, z8}};
+    v8f32 au[2][2] = {{z8, z8}, {z8, z8}};
+
+    auto stage_tile = [&](uint32_t w_word, uint4 xv, uint32_t b) {
+        Exl3Half4 c0, c1;
+        exl3_decode_shfl_word<K_BITS>(w_word, lm, c0, c1);
+        if (!w_is_u) {
+            *reinterpret_cast<__half2*>(&sh.gemm.wg[b][wn0][wr_lo]) = c0.lo;
+            *reinterpret_cast<__half2*>(&sh.gemm.wg[b][wn0][wr_hi]) = c0.hi;
+            *reinterpret_cast<__half2*>(&sh.gemm.wg[b][wn1][wr_lo]) = c1.lo;
+            *reinterpret_cast<__half2*>(&sh.gemm.wg[b][wn1][wr_hi]) = c1.hi;
+        } else {
+            *reinterpret_cast<__half2*>(&sh.gemm.wu[b][wn0][wr_lo]) = c0.lo;
+            *reinterpret_cast<__half2*>(&sh.gemm.wu[b][wn0][wr_hi]) = c0.hi;
+            *reinterpret_cast<__half2*>(&sh.gemm.wu[b][wn1][wr_lo]) = c1.lo;
+            *reinterpret_cast<__half2*>(&sh.gemm.wu[b][wn1][wr_hi]) = c1.hi;
+        }
+        if (!x_is_u) {
+            *reinterpret_cast<uint4*>(&sh.gemm.xg[b][ld_m][ld_k_sw]) = xv;
+        } else {
+            *reinterpret_cast<uint4*>(&sh.gemm.xu[b][ld_m][ld_k_sw]) = xv;
+        }
+    };
+
+    if (kt_gu > 0u) {
+        uint32_t my_w = exl3_load_lane_word<K_BITS>(pw, lane); pw += stride;
+        uint4    xv   = ld_ok ? exl3_load_f16x8_u4(x_base + ld_off, x_a16) : make_uint4(0u, 0u, 0u, 0u);
+        stage_tile(my_w, xv, 0u);
+        exl3_lds_barrier();
+
+        uint32_t buf = 0u;
+        const uint32_t r_sw_col = (h_hlf ^ ((l_idx >> 2) & 1u)) << 3;
+        const uint32_t w_base   = n_wave * 32u + l_idx;
+        const uint32_t m_loc0   = m_wave * 32u + l_idx;
+        const uint32_t m_loc1   = m_loc0 + 16u;
+
+        for (uint32_t kt = 0u; kt < kt_gu; ++kt) {
+            const uint32_t next_buf = buf ^ 1u;
+            uint32_t my_w_n = 0u;
+            uint4    xv_n   = make_uint4(0u, 0u, 0u, 0u);
+            if (kt + 1u < kt_gu) {
+                my_w_n = exl3_load_lane_word<K_BITS>(pw, lane); pw += stride;
+                if (ld_ok) {
+                    xv_n = exl3_load_f16x8_u4(x_base + ld_off + ((kt + 1u) << 4), x_a16);
+                }
+            }
+
+            if (m_act) {
+                const v8f16 xgf0 = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.xg[buf][m_loc0][r_sw_col]));
+                const v8f16 xuf0 = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.xu[buf][m_loc0][r_sw_col]));
+                const v8f16 xgf1 = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.xg[buf][m_loc1][r_sw_col]));
+                const v8f16 xuf1 = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.xu[buf][m_loc1][r_sw_col]));
+                #pragma unroll
+                for (uint32_t ns = 0u; ns < 2u; ++ns) {
+                    const v8f16 wgf = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.wg[buf][w_base + ns * 16u][r_sw_col]));
+                    const v8f16 wuf = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.wu[buf][w_base + ns * 16u][r_sw_col]));
+                    ag[0][ns] = exl3_wmma_f16_16x16x16(wgf, xgf0, ag[0][ns]);
+                    au[0][ns] = exl3_wmma_f16_16x16x16(wuf, xuf0, au[0][ns]);
+                    ag[1][ns] = exl3_wmma_f16_16x16x16(wgf, xgf1, ag[1][ns]);
+                    au[1][ns] = exl3_wmma_f16_16x16x16(wuf, xuf1, au[1][ns]);
+                }
+            }
+
+            if (kt + 1u < kt_gu) {
+                stage_tile(my_w_n, xv_n, next_buf);
+                exl3_lds_barrier();
+                buf = next_buf;
+            }
+        }
+        exl3_lds_barrier();
+    }
+
+    if (tid < 128u) {
+        sh.epi.s_wt[tid] = (tid < rows) ? expert_wts[static_cast<uint32_t>(pairs[s0 + tid])] : 0.0f;
+    }
+    exl3_lds_barrier();
+
+    const uint32_t col4 = lane * 4u;
+    const float4 svg = exl3_load_f16_as_f4(svh_13 + (static_cast<uint64_t>(e) * 2ULL + 0ULL) * inter_size + nb * 128u + col4);
+    const float4 svu = exl3_load_f16_as_f4(svh_13 + (static_cast<uint64_t>(e) * 2ULL + 1ULL) * inter_size + nb * 128u + col4);
+    const float4 sd  = exl3_load_f16_as_f4(suh_dn + static_cast<uint64_t>(e) * inter_size + nb * 128u + col4);
+
+    for (uint32_t strip = 0u; strip < 8u; ++strip) {
+        if (strip * 16u >= rows) break;
+        const uint32_t strip_mw = strip >> 1;
+        const uint32_t strip_ms = strip & 1u;
+        if (m_wave == strip_mw) {
+            #pragma unroll
+            for (uint32_t ns = 0u; ns < 2u; ++ns) {
+                const uint32_t c_base = n_wave * 32u + ns * 16u + h_hlf * 8u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    sh.epi.g[l_idx][c_base + j] = ag[strip_ms][ns][j];
+                    sh.epi.u[l_idx][c_base + j] = au[strip_ms][ns][j];
+                }
+            }
+        }
+        exl3_lds_barrier();
+
+        // 16 waves = EXACT 1 wave per row of the 16-row strip (2x faster epilogue!)
+        const uint32_t m_loc = strip * 16u + wave;
+        if (m_loc < rows) {
+            const float4 g4  = *reinterpret_cast<const float4*>(&sh.epi.g[wave][col4]);
+            const float4 u4  = *reinterpret_cast<const float4*>(&sh.epi.u[wave][col4]);
+            const float4 hg  = exl3_had128_sg(g4, lane);
+            const float4 hu  = exl3_had128_sg(u4, lane);
+            const float  wt  = sh.epi.s_wt[m_loc];
+            const float4 act = make_float4(
+                exl3_situ_f32(hg.x * svg.x, hu.x * svu.x, wt, gate_cap, up_cap) * sd.x,
+                exl3_situ_f32(hg.y * svg.y, hu.y * svu.y, wt, gate_cap, up_cap) * sd.y,
+                exl3_situ_f32(hg.z * svg.z, hu.z * svu.z, wt, gate_cap, up_cap) * sd.z,
+                exl3_situ_f32(hg.w * svg.w, hu.w * svu.w, wt, gate_cap, up_cap) * sd.w);
+            const float4 rot = exl3_had128_sg(act, lane);
+            exl3_store_f4_as_f16(mid_rot + static_cast<uint64_t>(s0 + m_loc) * inter_size + nb * 128u + col4, rot);
+        }
+        exl3_lds_barrier();
+    }
+}
+
+template <uint32_t K_BITS>
+__global__ __launch_bounds__(256, 2) void exl3_moe_wmma_w2_scatter_bm128_f16_kernel(
+    const __half* __restrict__   mid_rot,
+    const int32_t* __restrict__  pairs,
+    const uint2* __restrict__    tile_map,
+    const uint32_t* __restrict__ d_num_tiles,
+    const uint32_t* __restrict__ w2,
+    const __half* __restrict__   svh_dn,
+    uint16_t* __restrict__       y_pair,
+    uint32_t hidden_size,
+    uint32_t inter_size) {
+    const uint32_t tile_idx = blockIdx.y;
+    if (tile_idx >= d_num_tiles[0]) return;
+    const uint32_t nb    = blockIdx.x;
+    const uint32_t nb_dn = hidden_size >> 7;
+    if (nb >= nb_dn) return;
+
+    __shared__ Exl3W2Bm128Shared sh;
+
+    const uint2    tm   = tile_map[tile_idx];
+    const uint32_t e    = tm.x & 0xFFFFu;
+    const uint32_t rows = tm.x >> 16;
+    const uint32_t s0   = tm.y;
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;   // 0..7
+    const uint32_t lane   = tid & 31u;
+    const uint32_t m_wave = wave >> 2;  // 0..1 (64 rows/wave = 4 tiles)
+    const uint32_t n_wave = wave & 3u;  // 0..3 (32 cols/wave = 2 tiles)
+    const uint32_t h_hlf  = lane >> 4;
+    const uint32_t l_idx  = lane & 15u;
+
+    constexpr uint32_t WPT = 8u * K_BITS;
+    const uint32_t kt_dn   = inter_size >> 4;
+    const uint64_t stride  = 8ULL * WPT;
+    const uint64_t base_d  = (((static_cast<uint64_t>(e) * nb_dn + nb) * kt_dn) * 8ULL + wave) * WPT;
+    const uint32_t* __restrict__ pd = w2 + base_d;
+
+    const Exl3LaneMap lm = exl3_make_lane_map<K_BITS>(lane);
+    const uint32_t wn0   = wave * 16u + (lane >> 2);
+    const uint32_t wn1   = wn0 + 8u;
+    const uint32_t wr0   = (lane & 3u) * 2u;
+    const uint32_t w_sw  = (wn0 >> 2) & 1u;
+    const uint32_t wr_lo = (w_sw << 3) | wr0;
+    const uint32_t wr_hi = ((1u ^ w_sw) << 3) | wr0;
+
+    // 256T mid_rot loading: EXACT 1 uint4 (16 B = 8 f16) per thread across 128 rows x 16 cols!
+    const uint32_t ld_m    = tid >> 1;  // 0..127
+    const uint32_t ld_k8   = tid & 1u;  // 0..1
+    const uint32_t ld_k_sw = (ld_k8 ^ ((ld_m >> 2) & 1u)) << 3;
+    const bool     ld_ok   = (ld_m < rows);
+    const uint64_t ld_off  = ld_ok ? (static_cast<uint64_t>(s0 + ld_m) * inter_size + (ld_k8 << 3)) : 0ULL;
+    const bool     m_a16   = ((reinterpret_cast<uintptr_t>(mid_rot) & 15ULL) == 0ULL) && ((inter_size & 7u) == 0u);
+    const bool     m_act   = (m_wave * 64u < rows);
+
+    const v8f32 z8 = v8f32{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    v8f32 acc[4][2];
+    #pragma unroll
+    for (uint32_t ms = 0u; ms < 4u; ++ms) {
+        acc[ms][0] = z8;
+        acc[ms][1] = z8;
+    }
+
+    auto stage_tile = [&](uint32_t wd_w, uint4 mv, uint32_t b) {
+        Exl3Half4 cd0, cd1;
+        exl3_decode_shfl_word<K_BITS>(wd_w, lm, cd0, cd1);
+        *reinterpret_cast<__half2*>(&sh.gemm.w[b][wn0][wr_lo]) = cd0.lo;
+        *reinterpret_cast<__half2*>(&sh.gemm.w[b][wn0][wr_hi]) = cd0.hi;
+        *reinterpret_cast<__half2*>(&sh.gemm.w[b][wn1][wr_lo]) = cd1.lo;
+        *reinterpret_cast<__half2*>(&sh.gemm.w[b][wn1][wr_hi]) = cd1.hi;
+        *reinterpret_cast<uint4*>(&sh.gemm.m[b][ld_m][ld_k_sw]) = mv;
+    };
+
+    if (kt_dn > 0u) {
+        uint32_t my_w = exl3_load_lane_word<K_BITS>(pd, lane); pd += stride;
+        uint4    mv   = ld_ok ? exl3_load_f16x8_u4(mid_rot + ld_off, m_a16) : make_uint4(0u, 0u, 0u, 0u);
+        stage_tile(my_w, mv, 0u);
+        exl3_lds_barrier();
+
+        uint32_t buf = 0u;
+        const uint32_t r_sw_col = (h_hlf ^ ((l_idx >> 2) & 1u)) << 3;
+        const uint32_t w_base   = n_wave * 32u + l_idx;
+        const uint32_t m_base   = m_wave * 64u + l_idx;
+
+        for (uint32_t kt = 0u; kt < kt_dn; ++kt) {
+            const uint32_t next_buf = buf ^ 1u;
+            uint32_t my_w_n = 0u;
+            uint4    mv_n   = make_uint4(0u, 0u, 0u, 0u);
+            if (kt + 1u < kt_dn) {
+                my_w_n = exl3_load_lane_word<K_BITS>(pd, lane); pd += stride;
+                if (ld_ok) {
+                    mv_n = exl3_load_f16x8_u4(mid_rot + ld_off + ((kt + 1u) << 4), m_a16);
+                }
+            }
+
+            if (m_act) {
+                const v8f16 wf0 = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.w[buf][w_base +  0u][r_sw_col]));
+                const v8f16 wf1 = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.w[buf][w_base + 16u][r_sw_col]));
+                #pragma unroll
+                for (uint32_t ms = 0u; ms < 4u; ++ms) {
+                    const v8f16 mf = exl3_u4_to_v8f16(*reinterpret_cast<const uint4*>(&sh.gemm.m[buf][m_base + ms * 16u][r_sw_col]));
+                    acc[ms][0] = exl3_wmma_f16_16x16x16(wf0, mf, acc[ms][0]);
+                    acc[ms][1] = exl3_wmma_f16_16x16x16(wf1, mf, acc[ms][1]);
+                }
+            }
+
+            if (kt + 1u < kt_dn) {
+                stage_tile(my_w_n, mv_n, next_buf);
+                exl3_lds_barrier();
+                buf = next_buf;
+            }
+        }
+        exl3_lds_barrier();
+    }
+
+    if (tid < 128u) {
+        sh.epi.s_pair[tid] = (tid < rows) ? static_cast<uint32_t>(pairs[s0 + tid]) : 0u;
+    }
+    exl3_lds_barrier();
+
+    const uint32_t col4 = lane * 4u;
+    const float4 sv = exl3_load_f16_as_f4(svh_dn + static_cast<uint64_t>(e) * hidden_size + nb * 128u + col4);
+
+    for (uint32_t strip = 0u; strip < 8u; ++strip) {
+        if (strip * 16u >= rows) break;
+        const uint32_t strip_mw = strip >> 2;
+        const uint32_t strip_ms = strip & 3u;
+        if (m_wave == strip_mw) {
+            #pragma unroll
+            for (uint32_t ns = 0u; ns < 2u; ++ns) {
+                const v8f32 a_sel = (strip_ms == 0u) ? acc[0][ns]
+                                  : ((strip_ms == 1u) ? acc[1][ns]
+                                  : ((strip_ms == 2u) ? acc[2][ns] : acc[3][ns]));
+                const uint32_t c_base = n_wave * 32u + ns * 16u + h_hlf * 8u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    sh.epi.out[l_idx][c_base + j] = a_sel[j];
+                }
+            }
+        }
+        exl3_lds_barrier();
+
+        #pragma unroll
+        for (uint32_t r_sub = wave; r_sub < 16u; r_sub += 8u) {
+            const uint32_t m_loc = strip * 16u + r_sub;
+            if (m_loc < rows) {
+                const float4 z4 = *reinterpret_cast<const float4*>(&sh.epi.out[r_sub][col4]);
+                const float4 h  = exl3_had128_sg(z4, lane);
+                exl3_store_f4_as_bf16(
+                    y_pair + static_cast<uint64_t>(sh.epi.s_pair[m_loc]) * hidden_size + nb * 128u + col4,
                     make_float4(h.x * sv.x, h.y * sv.y, h.z * sv.z, h.w * sv.w));
             }
         }
@@ -2585,6 +3131,28 @@ void launch_exl3_moe_gather_tail(void* stream,
         launch_exl3_combine_prefill(stream, y_pair_bf16, expert_ids_i32, out_moe_bf16, R, p.hidden_size, p.num_experts, p.topk);
         return;
     }
+    const bool vec2_ok = ((p.hidden_size & 1u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(y_pair_bf16) & 3ULL) == 0ULL) &&
+                         ((reinterpret_cast<uintptr_t>(sconv_w_bf16) & 3ULL) == 0ULL) &&
+                         ((reinterpret_cast<uintptr_t>(conv_ring_bf16) & 3ULL) == 0ULL) &&
+                         ((reinterpret_cast<uintptr_t>(attn_out_bf16) & 3ULL) == 0ULL) &&
+                         ((reinterpret_cast<uintptr_t>(blocks_bf16) & 3ULL) == 0ULL) &&
+                         ((reinterpret_cast<uintptr_t>(partial_bf16) & 3ULL) == 0ULL);
+    if (vec2_ok) {
+        const uint32_t gx = avoid_2048_wave_stall(exl3_ceil_div(p.hidden_size >> 1, 32u), 1u, 32u);
+        hipLaunchKernelGGL(exl3_moe_gather_tail_vec2_kernel, dim3(gx, 1u, 1u), dim3(32u, 1u, 1u), 0,
+                           static_cast<hipStream_t>(stream),
+                           static_cast<const uint32_t*>(y_pair_bf16),
+                           static_cast<const int32_t*>(expert_ids_i32),
+                           static_cast<const uint32_t*>(sconv_w_bf16),
+                           static_cast<uint32_t*>(conv_ring_bf16),
+                           static_cast<const uint32_t*>(attn_out_bf16),
+                           static_cast<uint32_t*>(blocks_bf16),
+                           static_cast<uint32_t*>(partial_bf16),
+                           static_cast<const StepParams*>(step_params_opt),
+                           p);
+        return;
+    }
     const uint32_t gx = avoid_2048_wave_stall(exl3_ceil_div(p.hidden_size, 32u), 1u, 32u);
     hipLaunchKernelGGL(exl3_moe_gather_tail_kernel, dim3(gx, 1u, 1u), dim3(32u, 1u, 1u), 0,
                        static_cast<hipStream_t>(stream),
@@ -2717,9 +3285,39 @@ void launch_exl3_moe_wmma_w13_situ(void* stream,
                                    uint32_t bm) {
     const uint32_t nb_gu = inter_size >> 7;
     if (max_tiles == 0u || nb_gu == 0u) return;
+    auto hs = static_cast<hipStream_t>(stream);
+    if (bm == 128u) {
+        const uint32_t gx = avoid_2048_wave_stall(nb_gu, max_tiles, 512u);
+        dim3 grid(gx, max_tiles, 1u), block(512u, 1u, 1u);
+        if (k_bits == 3u) {
+            hipLaunchKernelGGL((exl3_moe_wmma_w13_situ_bm128_f16_kernel<3u>), grid, block, 0, hs,
+                               static_cast<const __half*>(x_rot_f16),
+                               static_cast<const float*>(expert_wts_f32),
+                               static_cast<const int32_t*>(pairs_i32),
+                               static_cast<const uint2*>(tile_map_u2),
+                               static_cast<const uint32_t*>(d_num_tiles_u32),
+                               static_cast<const uint32_t*>(w13_u32),
+                               static_cast<const __half*>(svh_13_f16),
+                               static_cast<const __half*>(suh_dn_f16),
+                               static_cast<__half*>(mid_rot_f16),
+                               num_tokens, hidden_size, inter_size, topk, gate_cap, up_cap);
+        } else {
+            hipLaunchKernelGGL((exl3_moe_wmma_w13_situ_bm128_f16_kernel<2u>), grid, block, 0, hs,
+                               static_cast<const __half*>(x_rot_f16),
+                               static_cast<const float*>(expert_wts_f32),
+                               static_cast<const int32_t*>(pairs_i32),
+                               static_cast<const uint2*>(tile_map_u2),
+                               static_cast<const uint32_t*>(d_num_tiles_u32),
+                               static_cast<const uint32_t*>(w13_u32),
+                               static_cast<const __half*>(svh_13_f16),
+                               static_cast<const __half*>(suh_dn_f16),
+                               static_cast<__half*>(mid_rot_f16),
+                               num_tokens, hidden_size, inter_size, topk, gate_cap, up_cap);
+        }
+        return;
+    }
     const uint32_t gx = avoid_2048_wave_stall(nb_gu, max_tiles, 256u);
     dim3 grid(gx, max_tiles, 1u), block(256u, 1u, 1u);
-    auto hs = static_cast<hipStream_t>(stream);
     if (bm == 16u) {
         if (k_bits == 3u) {
             hipLaunchKernelGGL((exl3_moe_wmma_w13_situ_f16_kernel<3u, 16u>), grid, block, 0, hs,
@@ -2793,6 +3391,30 @@ void launch_exl3_moe_wmma_w2_scatter(void* stream,
     const uint32_t gx = avoid_2048_wave_stall(nb_dn, max_tiles, 256u);
     dim3 grid(gx, max_tiles, 1u), block(256u, 1u, 1u);
     auto hs = static_cast<hipStream_t>(stream);
+    if (bm == 128u) {
+        if (k_bits == 3u) {
+            hipLaunchKernelGGL((exl3_moe_wmma_w2_scatter_bm128_f16_kernel<3u>), grid, block, 0, hs,
+                               static_cast<const __half*>(mid_rot_f16),
+                               static_cast<const int32_t*>(pairs_i32),
+                               static_cast<const uint2*>(tile_map_u2),
+                               static_cast<const uint32_t*>(d_num_tiles_u32),
+                               static_cast<const uint32_t*>(w2_u32),
+                               static_cast<const __half*>(svh_dn_f16),
+                               static_cast<uint16_t*>(y_pair_bf16),
+                               hidden_size, inter_size);
+        } else {
+            hipLaunchKernelGGL((exl3_moe_wmma_w2_scatter_bm128_f16_kernel<2u>), grid, block, 0, hs,
+                               static_cast<const __half*>(mid_rot_f16),
+                               static_cast<const int32_t*>(pairs_i32),
+                               static_cast<const uint2*>(tile_map_u2),
+                               static_cast<const uint32_t*>(d_num_tiles_u32),
+                               static_cast<const uint32_t*>(w2_u32),
+                               static_cast<const __half*>(svh_dn_f16),
+                               static_cast<uint16_t*>(y_pair_bf16),
+                               hidden_size, inter_size);
+        }
+        return;
+    }
     if (bm == 16u) {
         if (k_bits == 3u) {
             hipLaunchKernelGGL((exl3_moe_wmma_w2_scatter_f16_kernel<3u, 16u>), grid, block, 0, hs,
