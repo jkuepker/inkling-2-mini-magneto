@@ -5,9 +5,11 @@
 #include "dp_router_engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -18,45 +20,192 @@
 namespace magneto {
 
 struct DpRouterEngine::InFlightEntry {
-    size_t                             replica_idx = 0;
-    uint64_t                           request_id  = 0;
+    size_t                             replica_idx   = 0;
+    uint64_t                           request_id    = 0;
+    uint64_t                           prompt_tokens = 0;
     std::shared_ptr<std::atomic<bool>> cancel_flag;
+    std::atomic<bool>                  prefill_done{false};
     std::atomic<bool>                  released{false};
 
-    InFlightEntry(size_t idx, uint64_t rid, std::shared_ptr<std::atomic<bool>> cflag)
-        : replica_idx(idx), request_id(rid), cancel_flag(std::move(cflag)) {}
+    InFlightEntry(size_t idx,
+                  uint64_t rid,
+                  uint64_t p_tokens,
+                  std::shared_ptr<std::atomic<bool>> cflag)
+        : replica_idx(idx),
+          request_id(rid),
+          prompt_tokens(p_tokens),
+          cancel_flag(std::move(cflag)) {}
 };
 
 struct DpRouterEngine::SharedRouterState {
+    static constexpr uint64_t kSlotLoadWeightTokens  = 2048u;
+    static constexpr size_t   kPrefixHistoryCapacity = 64u;
+    static constexpr uint64_t kWarmPrefixPrefillSlack = 1024u;
+
     struct alignas(64) ReplicaCounters {
         std::atomic<uint32_t> active_requests{0};
+        std::atomic<uint32_t> prefilling_requests{0};
+        std::atomic<uint64_t> queued_prefill_tokens{0};
+        std::atomic<uint64_t> active_context_tokens{0};
         std::atomic<uint64_t> routed_total{0};
+    };
+
+    // Fixed-size per-replica recent-prefix ring (protected by route_mu; zero heap allocations).
+    struct PrefixHistoryRing {
+        std::array<uint64_t, kPrefixHistoryCapacity> hashes{};
+        size_t                                       cursor = 0;
+        size_t                                       count  = 0;
+
+        bool contains(uint64_t h) const noexcept {
+            for (size_t i = 0; i < count; ++i) {
+                if (hashes[i] == h) return true;
+            }
+            return false;
+        }
+
+        void record(uint64_t h) noexcept {
+            if (contains(h)) return;
+            hashes[cursor] = h;
+            cursor = (cursor + 1u) % kPrefixHistoryCapacity;
+            if (count < kPrefixHistoryCapacity) ++count;
+        }
     };
 
     size_t                                                       num_replicas = 0;
     std::unique_ptr<ReplicaCounters[]>                           counters;
+    std::vector<uint32_t>                                        max_num_seqs;
     mutable std::mutex                                           route_mu;
     std::unordered_map<uint64_t, std::shared_ptr<InFlightEntry>> active_routes;
+    std::vector<PrefixHistoryRing>                               prefix_history;
 
     explicit SharedRouterState(size_t n)
         : num_replicas(n),
-          counters(n > 0 ? std::make_unique<ReplicaCounters[]>(n) : nullptr) {}
+          counters(n > 0 ? std::make_unique<ReplicaCounters[]>(n) : nullptr),
+          max_num_seqs(n, 0u),
+          prefix_history(n) {
+        active_routes.reserve(64);
+    }
+
+    static uint64_t replica_load_score(const ReplicaCounters& c) noexcept {
+        const uint64_t act = c.active_requests.load(std::memory_order_acquire);
+        const uint64_t pf  = c.queued_prefill_tokens.load(std::memory_order_acquire);
+        return act * kSlotLoadWeightTokens + pf;
+    }
+
+    // Lock-free transition from prefill -> decode invoked once on the first streamed token
+    // (zero mutex contention during token streaming!).
+    static void mark_prefill_complete(const std::shared_ptr<SharedRouterState>& router,
+                                      const std::shared_ptr<InFlightEntry>& entry) noexcept {
+        if (!router || !entry) return;
+        if (entry->prefill_done.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (entry->replica_idx < router->num_replicas) {
+            auto& c = router->counters[entry->replica_idx];
+            c.prefilling_requests.fetch_sub(1u, std::memory_order_acq_rel);
+            c.queued_prefill_tokens.fetch_sub(entry->prompt_tokens, std::memory_order_acq_rel);
+        }
+    }
 
     static void release(const std::shared_ptr<SharedRouterState>& router,
                         const std::shared_ptr<InFlightEntry>& entry) noexcept {
         if (!router || !entry) return;
+        mark_prefill_complete(router, entry);
         if (entry->released.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
         if (entry->replica_idx < router->num_replicas) {
-            router->counters[entry->replica_idx].active_requests.fetch_sub(
-                1u, std::memory_order_acq_rel);
+            auto& c = router->counters[entry->replica_idx];
+            c.active_requests.fetch_sub(1u, std::memory_order_acq_rel);
+            c.active_context_tokens.fetch_sub(entry->prompt_tokens, std::memory_order_acq_rel);
         }
         std::lock_guard<std::mutex> lk(router->route_mu);
         auto it = router->active_routes.find(entry->request_id);
         if (it != router->active_routes.end() && it->second == entry) {
             router->active_routes.erase(it);
         }
+    }
+
+    // Multi-metric replica comparison:
+    //   1. Prefer non-saturated replicas (`active < max_num_seqs`) over saturated ones.
+    //   2. Minimize composite load score (`active_requests * 2048 + queued_prefill_tokens`),
+    //      which guarantees exact 2+2 / 8+8 splits on homogeneous waves AND avoids piling
+    //      requests behind heavy 4K/16K prefills while another replica is only decoding.
+    //   3. Tie-break by lower `queued_prefill_tokens`, then lower `active_requests`, then
+    //      lower `active_context_tokens` (balances KV cache bandwidth).
+    bool is_replica_lighter(size_t cand, size_t best) const noexcept {
+        const auto& cc = counters[cand];
+        const auto& bc = counters[best];
+
+        const uint32_t c_act = cc.active_requests.load(std::memory_order_acquire);
+        const uint32_t b_act = bc.active_requests.load(std::memory_order_acquire);
+        const bool c_sat = (max_num_seqs[cand] > 0u && c_act >= max_num_seqs[cand]);
+        const bool b_sat = (max_num_seqs[best] > 0u && b_act >= max_num_seqs[best]);
+        if (c_sat != b_sat) return !c_sat;
+
+        const uint64_t c_pf = cc.queued_prefill_tokens.load(std::memory_order_acquire);
+        const uint64_t b_pf = bc.queued_prefill_tokens.load(std::memory_order_acquire);
+        const uint64_t c_score = replica_load_score(cc);
+        const uint64_t b_score = replica_load_score(bc);
+        if (c_score != b_score) return c_score < b_score;
+
+        if (c_pf != b_pf) return c_pf < b_pf;
+        if (c_act != b_act) return c_act < b_act;
+
+        const uint64_t c_ctx = cc.active_context_tokens.load(std::memory_order_acquire);
+        const uint64_t b_ctx = bc.active_context_tokens.load(std::memory_order_acquire);
+        return c_ctx < b_ctx;
+    }
+
+    size_t select_for_request_locked(size_t preferred_idx,
+                                     uint64_t prefix_hash,
+                                     uint32_t max_prefix_skew) const noexcept {
+        if (num_replicas <= 1u) return 0u;
+        const size_t pref = preferred_idx % num_replicas;
+
+        // First find the globally least-loaded replica (starting at `pref` so complete ties favor `pref`).
+        size_t best_idx = pref;
+        for (size_t step = 1u; step < num_replicas; ++step) {
+            const size_t idx = (pref + step) % num_replicas;
+            if (is_replica_lighter(idx, best_idx)) {
+                best_idx = idx;
+            }
+        }
+        if (best_idx == pref) {
+            return pref;
+        }
+
+        // Check if `pref` should retain prefix-cache affinity without creating skew or prefill pileup.
+        const auto& pc = counters[pref];
+        const auto& bc = counters[best_idx];
+        const uint32_t pref_act = pc.active_requests.load(std::memory_order_acquire);
+        const uint32_t best_act = bc.active_requests.load(std::memory_order_acquire);
+        const bool pref_sat = (max_num_seqs[pref] > 0u && pref_act >= max_num_seqs[pref]);
+        const bool best_sat = (max_num_seqs[best_idx] > 0u && best_act >= max_num_seqs[best_idx]);
+        if (pref_sat && !best_sat) {
+            return best_idx;
+        }
+
+        const uint64_t pref_pf = pc.queued_prefill_tokens.load(std::memory_order_acquire);
+        const uint64_t best_pf = bc.queued_prefill_tokens.load(std::memory_order_acquire);
+        const bool warm_hit = (prefix_hash != 0u) && prefix_history[pref].contains(prefix_hash);
+
+        if (warm_hit && pref_act <= best_act + max_prefix_skew) {
+            // Preserve warm KV radix cache locality ONLY when `pref` is not backed up with heavy prefill!
+            const uint64_t max_pf_delta =
+                static_cast<uint64_t>(max_prefix_skew) * kSlotLoadWeightTokens + kWarmPrefixPrefillSlack;
+            if (pref_pf <= best_pf + max_pf_delta) {
+                return pref;
+            }
+        } else if (max_prefix_skew > 0u && pref_act <= best_act + max_prefix_skew) {
+            const uint64_t pref_score = static_cast<uint64_t>(pref_act) * kSlotLoadWeightTokens + pref_pf;
+            const uint64_t best_score = static_cast<uint64_t>(best_act) * kSlotLoadWeightTokens + best_pf;
+            if (pref_score <= best_score + static_cast<uint64_t>(max_prefix_skew) * kSlotLoadWeightTokens) {
+                return pref;
+            }
+        }
+
+        return best_idx;
     }
 
     struct CallbackReleaseGuard {
@@ -75,11 +224,25 @@ struct DpRouterEngine::SharedRouterState {
 
 namespace {
 
-struct ActiveCounterScopeGuard {
-    std::atomic<uint32_t>* counter = nullptr;
-    ~ActiveCounterScopeGuard() {
-        if (counter) {
-            counter->fetch_sub(1u, std::memory_order_acq_rel);
+struct PlpLoadScopeGuard {
+    std::atomic<uint32_t>* active_requests       = nullptr;
+    std::atomic<uint32_t>* prefilling_requests   = nullptr;
+    std::atomic<uint64_t>* queued_prefill_tokens = nullptr;
+    std::atomic<uint64_t>* active_context_tokens = nullptr;
+    uint64_t               prompt_tokens         = 0;
+
+    ~PlpLoadScopeGuard() {
+        if (active_requests) {
+            active_requests->fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        if (prefilling_requests) {
+            prefilling_requests->fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        if (queued_prefill_tokens) {
+            queued_prefill_tokens->fetch_sub(prompt_tokens, std::memory_order_acq_rel);
+        }
+        if (active_context_tokens) {
+            active_context_tokens->fetch_sub(prompt_tokens, std::memory_order_acq_rel);
         }
     }
 };
@@ -101,15 +264,20 @@ DpRouterEngine::DpRouterEngine(std::vector<std::unique_ptr<Engine>> replicas,
       device_ids_(std::move(device_ids)),
       max_prefix_skew_(max_prefix_skew),
       state_(std::make_shared<SharedRouterState>(replicas_.size())) {
-    if (device_ids_.size() != replicas_.size()) {
+    const bool populate_device_ids = (device_ids_.size() != replicas_.size());
+    if (populate_device_ids) {
         device_ids_.clear();
         device_ids_.reserve(replicas_.size());
-        for (size_t i = 0; i < replicas_.size(); ++i) {
-            if (replicas_[i]) {
-                device_ids_.push_back(replicas_[i]->server_info().device_id);
-            } else {
-                device_ids_.push_back(static_cast<int32_t>(i));
+    }
+    for (size_t i = 0; i < replicas_.size(); ++i) {
+        if (replicas_[i]) {
+            const ServerInfo ri = replicas_[i]->server_info();
+            state_->max_num_seqs[i] = ri.max_num_seqs;
+            if (populate_device_ids) {
+                device_ids_.push_back(ri.device_id);
             }
+        } else if (populate_device_ids) {
+            device_ids_.push_back(static_cast<int32_t>(i));
         }
     }
     prev_dp_size_ = server::get_prometheus_dp_size();
@@ -313,13 +481,9 @@ size_t DpRouterEngine::select_least_loaded_locked(size_t tie_start_idx) const no
 
     const size_t start = tie_start_idx % n;
     size_t best_idx = start;
-    uint32_t min_active = state_->counters[start].active_requests.load(std::memory_order_acquire);
-
     for (size_t step = 1u; step < n; ++step) {
         const size_t idx = (start + step) % n;
-        const uint32_t act = state_->counters[idx].active_requests.load(std::memory_order_acquire);
-        if (act < min_active) {
-            min_active = act;
+        if (state_->is_replica_lighter(idx, best_idx)) {
             best_idx = idx;
         }
     }
@@ -327,23 +491,7 @@ size_t DpRouterEngine::select_least_loaded_locked(size_t tie_start_idx) const no
 }
 
 size_t DpRouterEngine::select_replica_locked(size_t preferred_idx) const noexcept {
-    const size_t n = state_->num_replicas;
-    if (n <= 1u) return 0u;
-
-    const size_t pref = preferred_idx % n;
-    const size_t least_idx = select_least_loaded_locked(pref);
-    const uint32_t min_active =
-        state_->counters[least_idx].active_requests.load(std::memory_order_acquire);
-    const uint32_t pref_active =
-        state_->counters[pref].active_requests.load(std::memory_order_acquire);
-
-    // Keep post-dispatch skew <= (1 + max_prefix_skew_). With default max_prefix_skew_ == 0,
-    // `pref_active <= min_active` preserves 100% prefix stickiness on sequential / balanced traffic
-    // while strictly guaranteeing exact `2+2` (c=4) and `8+8` (c=16) splits even on shared prefixes.
-    if (pref_active <= min_active + max_prefix_skew_) {
-        return pref;
-    }
-    return least_idx;
+    return state_->select_for_request_locked(preferred_idx, /*prefix_hash=*/0u, max_prefix_skew_);
 }
 
 // ============================================================================
@@ -437,23 +585,35 @@ Status DpRouterEngine::submit(GenerationRequest req, TokenCallback on_event) {
     }
 
     const uint64_t prefix_hash = hash_prompt_prefix(req.prompt_tokens, kDefaultPrefixTokens);
+    const uint64_t prompt_tok_n = static_cast<uint64_t>(req.prompt_tokens.size());
     const size_t preferred =
         static_cast<size_t>(prefix_hash % static_cast<uint64_t>(replicas_.size()));
 
+    // Allocate InFlightEntry outside `route_mu` so lock critical section is pure register/map ops.
+    auto entry = std::make_shared<InFlightEntry>(0u, req.request_id, prompt_tok_n, req.cancel_flag);
     size_t chosen = 0u;
-    std::shared_ptr<InFlightEntry> entry;
     {
         std::lock_guard<std::mutex> lk(state_->route_mu);
-        chosen = select_replica_locked(preferred);
-        state_->counters[chosen].active_requests.fetch_add(1u, std::memory_order_acq_rel);
-        state_->counters[chosen].routed_total.fetch_add(1u, std::memory_order_relaxed);
-        entry = std::make_shared<InFlightEntry>(chosen, req.request_id, req.cancel_flag);
+        chosen = state_->select_for_request_locked(preferred, prefix_hash, max_prefix_skew_);
+        entry->replica_idx = chosen;
+        auto& c = state_->counters[chosen];
+        c.active_requests.fetch_add(1u, std::memory_order_acq_rel);
+        c.prefilling_requests.fetch_add(1u, std::memory_order_acq_rel);
+        c.queued_prefill_tokens.fetch_add(prompt_tok_n, std::memory_order_acq_rel);
+        c.active_context_tokens.fetch_add(prompt_tok_n, std::memory_order_acq_rel);
+        c.routed_total.fetch_add(1u, std::memory_order_relaxed);
+        state_->prefix_history[chosen].record(prefix_hash);
         state_->active_routes[req.request_id] = entry;
     }
 
     auto guard = std::make_shared<SharedRouterState::CallbackReleaseGuard>(state_, entry);
     TokenCallback wrapped_cb = [guard = std::move(guard),
                                 cb = std::move(on_event)](const TokenStreamEvent& ev) {
+        // Lock-free prefill->decode transition on first token: zero mutex acquisition during streaming!
+        if (!guard->entry->prefill_done.load(std::memory_order_relaxed) &&
+            (!ev.token_ids.empty() || ev.finish_reason != FinishReason::None)) {
+            SharedRouterState::mark_prefill_complete(guard->router, guard->entry);
+        }
         if (ev.finish_reason != FinishReason::None) {
             SharedRouterState::release(guard->router, guard->entry);
         }
@@ -508,16 +668,26 @@ Status DpRouterEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_t
         return Status::Err(ErrorCode::Busy, "DpRouterEngine not ready");
     }
 
+    const uint64_t prompt_tok_n = static_cast<uint64_t>(prompt_tokens.size());
     size_t chosen = 0u;
     {
         std::lock_guard<std::mutex> lk(state_->route_mu);
         const size_t tie_start = static_cast<size_t>(
             plp_tie_cursor_.fetch_add(1u, std::memory_order_relaxed) % replicas_.size());
         chosen = select_least_loaded_locked(tie_start);
-        state_->counters[chosen].active_requests.fetch_add(1u, std::memory_order_acq_rel);
+        auto& c = state_->counters[chosen];
+        c.active_requests.fetch_add(1u, std::memory_order_acq_rel);
+        c.prefilling_requests.fetch_add(1u, std::memory_order_acq_rel);
+        c.queued_prefill_tokens.fetch_add(prompt_tok_n, std::memory_order_acq_rel);
+        c.active_context_tokens.fetch_add(prompt_tok_n, std::memory_order_acq_rel);
     }
 
-    ActiveCounterScopeGuard guard{&state_->counters[chosen].active_requests};
+    auto& chosen_c = state_->counters[chosen];
+    PlpLoadScopeGuard guard{&chosen_c.active_requests,
+                            &chosen_c.prefilling_requests,
+                            &chosen_c.queued_prefill_tokens,
+                            &chosen_c.active_context_tokens,
+                            prompt_tok_n};
     return replicas_[chosen]->eval_prompt_logprobs(prompt_tokens, top_k, out);
 }
 

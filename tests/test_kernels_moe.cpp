@@ -2425,6 +2425,397 @@ bool test_phase4_single_pass_t2048_moe(HipDevice& dev, HipStream& s, MoeDispatch
     return true;
 }
 
+// ============================================================================
+// Test 11: Phase 5 Coalesced WMMA MoE (`T = 24/64/136/384/4224`, BF16 & Opt-in FP8),
+//          Coalesced Dense WMMA (`R = 24/48/64`, Fused `w_r + w_sink`), & HIP Graph Safety
+// ============================================================================
+bool test_phase5_coalesced_wmma_t4224_and_graph(HipDevice& dev, HipStream& s, MoeDispatcher& disp) {
+    std::printf("[TEST 11] Phase 5 Coalesced WMMA MoE (BM=16/32/64/128, T<=4224, BF16+FP8), Dense R=24..64, HIP Graph...\n");
+
+    std::mt19937 rng(50505);
+
+    // 11a. Full-dim H=2304, I=1152 NVFP4 & MXFP8 across ALL 4 BM regimes (T=24,64,136,384,4224)
+    //      for BOTH BF16 WMMA (default) AND opt-in FP8 WMMA (`use_wmma_fp8 = true`), incl. `-1` sentinel & MX s=0!
+    {
+        const uint32_t E = 8u, K = kTopKExperts, H = kHiddenSize, I = kIntermediateSize, T_max = 4224u;
+        std::vector<uint16_t> h_x = random_bf16(rng, static_cast<size_t>(T_max) * H, -0.4f, 0.4f);
+        std::vector<int32_t>  h_ids(static_cast<size_t>(T_max) * K);
+        std::vector<float>    h_wts(static_cast<size_t>(T_max) * K);
+        for (uint32_t r = 0u; r < T_max; ++r) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                h_ids[static_cast<size_t>(r) * K + k] = static_cast<int32_t>((r * 3u + k) % E);
+                h_wts[static_cast<size_t>(r) * K + k] = 0.45f + 0.1f * static_cast<float>(k);
+            }
+        }
+        // Inject invalid expert sentinel on boundary rows
+        h_ids[static_cast<size_t>(23u) * K + 7u]   = -1;
+        h_ids[static_cast<size_t>(4223u) * K + 7u] = -1;
+
+        DeviceBuffer d_x, d_ids, d_wts, d_mid_r1, d_out_r1, d_out_t;
+        CHECK_STATUS(upload_vec(dev, s, h_x, &d_x), "p5 up x");
+        CHECK_STATUS(upload_vec(dev, s, h_ids, &d_ids), "p5 up ids");
+        CHECK_STATUS(upload_vec(dev, s, h_wts, &d_wts), "p5 up wts");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(K) * I * sizeof(uint16_t), &d_mid_r1), "p5 mid r1");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(H) * sizeof(uint16_t), &d_out_r1), "p5 out r1");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(T_max) * H * sizeof(uint16_t), &d_out_t), "p5 out t");
+
+        const std::array<uint32_t, 8> probe_rows = {0u, 23u, 63u, 135u, 383u, 2048u, 4095u, 4223u};
+
+        auto verify_all_regimes = [&](const QuantWeightView& qw13, const QuantWeightView& qw2,
+                                      const char* tag) -> bool {
+            std::array<std::vector<uint16_t>, 8> r1_gold;
+            for (size_t pi = 0; pi < probe_rows.size(); ++pi) {
+                const uint32_t r = probe_rows[pi];
+                MoeExpertDispatch mp{};
+                mp.mlp_in     = d_x.view(static_cast<uint64_t>(r) * H * 2ULL, H * 2ULL);
+                mp.expert_ids = d_ids.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+                mp.expert_wts = d_wts.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+                mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_r1.view();
+                mp.num_rows = 1u; mp.exact_rows = true;
+                disp.launch_moe(s, mp);
+                CHECK_STATUS(s.synchronize(), "p5 sync r1");
+                CHECK_STATUS(download_vec(s, d_out_r1.view(), H, &r1_gold[pi]), "p5 dl r1");
+            }
+
+            for (bool use_fp8 : {false, true}) {
+                const double tol_l2 = use_fp8 ? 8.0e-2 : 1.5e-2;
+                for (uint32_t T : {24u, 64u, 136u, 384u, 4224u}) {
+                    MoeExpertDispatch mp{};
+                    mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
+                    mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_t.view();
+                    mp.num_rows = T; mp.exact_rows = false;
+                    mp.use_wmma_bf16 = !use_fp8;
+                    mp.use_wmma_fp8  = use_fp8;
+                    disp.launch_moe(s, mp);
+                    CHECK_STATUS(s.synchronize(), "p5 sync wmma");
+
+                    for (size_t pi = 0; pi < probe_rows.size(); ++pi) {
+                        const uint32_t r = probe_rows[pi];
+                        if (r >= T) continue;
+                        std::vector<uint16_t> got;
+                        CHECK_STATUS(download_vec(s, d_out_t.view(static_cast<uint64_t>(r) * H * 2ULL, H * 2ULL), H, &got),
+                                     "p5 dl row");
+                        double num = 0.0, den = 0.0;
+                        for (uint32_t h = 0u; h < H; ++h) {
+                            const double g = double(bf2f_cpu(got[h])), ref = double(bf2f_cpu(r1_gold[pi][h]));
+                            CHECK(std::isfinite(g), "%s (fp8=%d) T=%u non-finite at r=%u h=%u",
+                                  tag, int(use_fp8), T, r, h);
+                            num += (g - ref) * (g - ref);
+                            den += ref * ref;
+                        }
+                        const double rel_l2 = std::sqrt(num / std::max(den, 1e-12));
+                        CHECK(rel_l2 < tol_l2, "%s (fp8=%d) T=%u r=%u rel_l2 too high: %.4e (tol=%.2e)",
+                              tag, int(use_fp8), T, r, rel_l2, tol_l2);
+                    }
+                }
+            }
+            return true;
+        };
+
+        // NVFP4 full-dim (BF16 + FP8 WMMA across BM=16/32/64/128, single-pass T=4224!)
+        {
+            std::vector<uint8_t> h_w13(static_cast<size_t>(E) * 2u * I * (H / 2u));
+            std::vector<uint8_t> h_s13(static_cast<size_t>(E) * 2u * I * (H / 16u), 0x30u);
+            std::vector<float>   h_a13(E * 2u, 3.25f);
+            std::vector<uint8_t> h_w2(static_cast<size_t>(E) * H * (I / 2u));
+            std::vector<uint8_t> h_s2(static_cast<size_t>(E) * H * (I / 16u), 0x30u);
+            std::vector<float>   h_a2(E, 3.25f);
+            for (size_t i = 0; i < h_w13.size(); ++i) h_w13[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+            for (size_t i = 0; i < h_w2.size(); ++i)  h_w2[i]  = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+            // Vary scales across blocks so scale transpose/indexing bugs are immediately caught
+            for (size_t i = 0; i < h_s13.size(); ++i) h_s13[i] = static_cast<uint8_t>(0x24u + (i % 19u));
+            for (size_t i = 0; i < h_s2.size(); ++i)  h_s2[i]  = static_cast<uint8_t>(0x24u + (i % 17u));
+
+            DeviceBuffer dw13, ds13, da13, dw2, ds2, da2;
+            CHECK_STATUS(upload_vec(dev, s, h_w13, &dw13), "p5 nv w13");
+            CHECK_STATUS(upload_vec(dev, s, h_s13, &ds13), "p5 nv s13");
+            CHECK_STATUS(upload_vec(dev, s, h_a13, &da13), "p5 nv a13");
+            CHECK_STATUS(upload_vec(dev, s, h_w2, &dw2), "p5 nv w2");
+            CHECK_STATUS(upload_vec(dev, s, h_s2, &ds2), "p5 nv s2");
+            CHECK_STATUS(upload_vec(dev, s, h_a2, &da2), "p5 nv a2");
+
+            QuantWeightView qw13{}, qw2{};
+            qw13.data = dw13.view(); qw13.scales = ds13.view(); qw13.amax = da13.view();
+            qw13.quant_kind = QuantKind::NVFP4_G16; qw13.rows = 2u * I; qw13.cols = H; qw13.group_size = 16; qw13.outer_denom = kNvfp4OuterDenom;
+            qw2.data = dw2.view(); qw2.scales = ds2.view(); qw2.amax = da2.view();
+            qw2.quant_kind = QuantKind::NVFP4_G16; qw2.rows = H; qw2.cols = I; qw2.group_size = 16; qw2.outer_denom = kNvfp4OuterDenom;
+            if (!verify_all_regimes(qw13, qw2, "P5-NVFP4")) return false;
+        }
+
+        // MXFP8 full-dim (BF16 + FP8 WMMA across BM=16/32/64/128, single-pass T=4224, incl. s=0 anti-FTZ!)
+        // Use a non-periodic full-rank hash across rows/experts so every row is distinct (avoiding artificial
+        // rank-1 cancellation amplification on FP8 activation quantization while preserving s=0 anti-FTZ!).
+        {
+            std::vector<uint8_t> h_w13(static_cast<size_t>(E) * 2u * I * H);
+            std::vector<uint8_t> h_s13(static_cast<size_t>(E) * 2u * I * (H / 32u), 119u);
+            std::vector<uint8_t> h_w2(static_cast<size_t>(E) * H * I);
+            std::vector<uint8_t> h_s2(static_cast<size_t>(E) * H * (I / 32u), 119u);
+            for (size_t i = 0; i < h_w13.size(); ++i) {
+                const uint32_t h = static_cast<uint32_t>((i * 2654435761ULL) >> 16);
+                h_w13[i] = static_cast<uint8_t>((h % 80u) | ((h & 256u) ? 0x80u : 0u));
+            }
+            for (size_t i = 0; i < h_w2.size(); ++i) {
+                const uint32_t h = static_cast<uint32_t>((i * 2246822519ULL) >> 16);
+                h_w2[i] = static_cast<uint8_t>((h % 80u) | ((h & 256u) ? 0x80u : 0u));
+            }
+            for (size_t i = 0; i < h_s13.size(); ++i) h_s13[i] = ((i % 37u) == 0u) ? 0u : static_cast<uint8_t>(117u + (i % 5u));
+            for (size_t i = 0; i < h_s2.size(); ++i)  h_s2[i]  = ((i % 41u) == 0u) ? 0u : static_cast<uint8_t>(117u + (i % 5u));
+
+            DeviceBuffer dw13, ds13, dw2, ds2;
+            CHECK_STATUS(upload_vec(dev, s, h_w13, &dw13), "p5 mx w13");
+            CHECK_STATUS(upload_vec(dev, s, h_s13, &ds13), "p5 mx s13");
+            CHECK_STATUS(upload_vec(dev, s, h_w2, &dw2), "p5 mx w2");
+            CHECK_STATUS(upload_vec(dev, s, h_s2, &ds2), "p5 mx s2");
+
+            QuantWeightView qw13{}, qw2{};
+            qw13.data = dw13.view(); qw13.scales = ds13.view(); qw13.quant_kind = QuantKind::MXFP8_G32; qw13.rows = 2u * I; qw13.cols = H; qw13.group_size = 32;
+            qw2.data = dw2.view(); qw2.scales = ds2.view(); qw2.quant_kind = QuantKind::MXFP8_G32; qw2.rows = H; qw2.cols = I; qw2.group_size = 32;
+            if (!verify_all_regimes(qw13, qw2, "P5-MXFP8")) return false;
+        }
+    }
+
+    // 11b. Batched DFlash2 R = 24, 48, 64 (!exact_rows) Coalesced Dense WMMA (NWAVES=1/2/8, BM=32/64),
+    //      Split-Sensitive Fused `w_r + w_sink` + `kv_taps`, & Full HIP Graph Capture + Replay Parity!
+    {
+        const uint32_t R_max = 64u, D = kHiddenSize;
+        std::vector<uint16_t> h_xq = random_bf16(rng, R_max * D, -0.4f, 0.4f);
+        std::vector<uint16_t> h_xk = random_bf16(rng, R_max * D, -0.4f, 0.4f);
+        std::vector<uint16_t> h_xv = random_bf16(rng, R_max * D, -0.4f, 0.4f);
+        std::vector<uint16_t> h_ao = random_bf16(rng, R_max * kQDim, -0.4f, 0.4f);
+        std::vector<uint16_t> h_ag = random_bf16(rng, R_max * kQDim, -0.8f, 0.8f);
+        DeviceBuffer d_xq, d_xk, d_xv, d_ao, d_ag;
+        CHECK_STATUS(upload_vec(dev, s, h_xq, &d_xq), "p5b up xq");
+        CHECK_STATUS(upload_vec(dev, s, h_xk, &d_xk), "p5b up xk");
+        CHECK_STATUS(upload_vec(dev, s, h_xv, &d_xv), "p5b up xv");
+        CHECK_STATUS(upload_vec(dev, s, h_ao, &d_ao), "p5b up ao");
+        CHECK_STATUS(upload_vec(dev, s, h_ag, &d_ag), "p5b up ag");
+
+        // Build split-sensitive weights: w_main (NVFP4 [8192, D]), w_r (FP8 [384, D]), w_sink (FP8 [24, D]), w_kv_taps (FP8 [64, D])
+        std::uniform_int_distribution<int> nib_d(0, 15), nv_sc(12, 48), fp8_d(0, 92);
+        std::vector<uint8_t> h_wm_nv(static_cast<size_t>(kInProjMainRows) * (D / 2u));
+        std::vector<uint8_t> h_sm_nv(static_cast<size_t>(kInProjMainRows) * (D / 16u));
+        std::vector<float>   h_am_nv = {3.5f, 4.0f, 3.25f, 3.75f};
+        for (uint8_t& b : h_wm_nv) b = static_cast<uint8_t>(nib_d(rng) | (nib_d(rng) << 4));
+        for (uint8_t& b : h_sm_nv) b = static_cast<uint8_t>(nv_sc(rng));
+
+        std::vector<uint8_t> h_wr_fp8(static_cast<size_t>(kRDim) * D);
+        std::vector<float>   h_sr_fp8(kRDim, 0.012f);
+        std::vector<uint8_t> h_ws_fp8(static_cast<size_t>(kNumQHeads) * D);
+        std::vector<float>   h_ss_fp8(kNumQHeads, 0.015f);
+        std::vector<uint8_t> h_wt_fp8(64u * D);
+        std::vector<float>   h_st_fp8(64u, 0.014f);
+        for (uint8_t& b : h_wr_fp8) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+        for (uint8_t& b : h_ws_fp8) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+        for (uint8_t& b : h_wt_fp8) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+
+        // w_o (FP8 [2304, 3072] -> hits NWAVES=2 BN=32 BM=32/64 coalesced FP8 WMMA with fused gate!)
+        std::vector<uint8_t> h_wo_fp8(static_cast<size_t>(D) * kQDim);
+        std::vector<float>   h_so_fp8(D, 0.011f);
+        for (uint8_t& b : h_wo_fp8) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+
+        // Small lm_head (P12 [4352, D] -> hits NWAVES=8 BN=128 F32 out!)
+        const uint32_t V_sub = 4352u;
+        std::vector<uint16_t> h_wlm = random_bf16(rng, static_cast<size_t>(V_sub) * D, -0.2f, 0.2f);
+        P12HostPacked pk_lm = pack_p12_cpu(h_wlm, V_sub, D);
+
+        DeviceBuffer d_wm, d_sm, d_am, d_wr, d_sr, d_ws, d_ss, d_wt, d_st, d_wo, d_so, d_lmc, d_lma;
+        CHECK_STATUS(upload_vec(dev, s, h_wm_nv, &d_wm), "p5b wm");
+        CHECK_STATUS(upload_vec(dev, s, h_sm_nv, &d_sm), "p5b sm");
+        CHECK_STATUS(upload_vec(dev, s, h_am_nv, &d_am), "p5b am");
+        CHECK_STATUS(upload_vec(dev, s, h_wr_fp8, &d_wr), "p5b wr");
+        CHECK_STATUS(upload_vec(dev, s, h_sr_fp8, &d_sr), "p5b sr");
+        CHECK_STATUS(upload_vec(dev, s, h_ws_fp8, &d_ws), "p5b ws");
+        CHECK_STATUS(upload_vec(dev, s, h_ss_fp8, &d_ss), "p5b ss");
+        CHECK_STATUS(upload_vec(dev, s, h_wt_fp8, &d_wt), "p5b wt");
+        CHECK_STATUS(upload_vec(dev, s, h_st_fp8, &d_st), "p5b st");
+        CHECK_STATUS(upload_vec(dev, s, h_wo_fp8, &d_wo), "p5b wo");
+        CHECK_STATUS(upload_vec(dev, s, h_so_fp8, &d_so), "p5b so");
+        CHECK_STATUS(upload_vec(dev, s, pk_lm.codes, &d_lmc), "p5b lmc");
+        CHECK_STATUS(upload_vec(dev, s, pk_lm.aux, &d_lma), "p5b lma");
+
+        QuantWeightView q_wm{}, q_wr{}, q_ws{}, q_wt{}, q_wo{}, q_lm{};
+        q_wm.data = d_wm.view(); q_wm.scales = d_sm.view(); q_wm.amax = d_am.view();
+        q_wm.quant_kind = QuantKind::NVFP4_AWQ_GPTQ; q_wm.rows = kInProjMainRows; q_wm.cols = D; q_wm.group_size = 16; q_wm.outer_denom = kNvfp4OuterDenom;
+        q_wr.data = d_wr.view(); q_wr.scales = d_sr.view(); q_wr.quant_kind = QuantKind::FP8_PerRow; q_wr.rows = kRDim; q_wr.cols = D;
+        q_ws.data = d_ws.view(); q_ws.scales = d_ss.view(); q_ws.quant_kind = QuantKind::FP8_PerRow; q_ws.rows = kNumQHeads; q_ws.cols = D;
+        q_wt.data = d_wt.view(); q_wt.scales = d_st.view(); q_wt.quant_kind = QuantKind::FP8_PerRow; q_wt.rows = 64u; q_wt.cols = D;
+        q_wo.data = d_wo.view(); q_wo.scales = d_so.view(); q_wo.quant_kind = QuantKind::FP8_PerRow; q_wo.rows = D; q_wo.cols = kQDim;
+        q_lm.data = d_lmc.view(); q_lm.scales = d_lma.view(); q_lm.quant_kind = QuantKind::P12_Lossless; q_lm.rows = V_sub; q_lm.cols = D;
+
+        DeviceBuffer oq_r, or_r, og_r, os_r, ok_r, ov_r, okt_r, ovt_r, owo_r, olm_r;
+        DeviceBuffer oq_g, or_g, og_g, os_g, ok_g, ov_g, okt_g, ovt_g, owo_g, olm_g;
+        auto alloc_set = [&](DeviceBuffer& q, DeviceBuffer& r, DeviceBuffer& g, DeviceBuffer& sn,
+                             DeviceBuffer& k, DeviceBuffer& v, DeviceBuffer& kt, DeviceBuffer& vt,
+                             DeviceBuffer& wo, DeviceBuffer& lm) -> Status {
+            Status st = dev.alloc_device(R_max * kQDim * 2ULL, &q); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * kRDim * 2ULL, &r); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * kQDim * 2ULL, &g); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * kNumQHeads * 2ULL, &sn); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * kKVDim * 2ULL, &k); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * kKVDim * 2ULL, &v); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * kDynTapDim * 2ULL, &kt); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * kDynTapDim * 2ULL, &vt); if (!st.ok()) return st;
+            st = dev.alloc_device(R_max * D * 2ULL, &wo); if (!st.ok()) return st;
+            return dev.alloc_device(static_cast<uint64_t>(R_max) * V_sub * sizeof(float), &lm);
+        };
+        CHECK_STATUS(alloc_set(oq_r, or_r, og_r, os_r, ok_r, ov_r, okt_r, ovt_r, owo_r, olm_r), "p5b alloc ref");
+        CHECK_STATUS(alloc_set(oq_g, or_g, og_g, os_g, ok_g, ov_g, okt_g, ovt_g, owo_g, olm_g), "p5b alloc got");
+
+        // Verify R = 24, 64 coalesced WMMA vs exact_rows = true reference
+        for (uint32_t R : {24u, 64u}) {
+            InProjDispatch ip{};
+            ip.x_q = d_xq.view(); ip.x_k = d_xk.view(); ip.x_v = d_xv.view();
+            ip.w_main = q_wm; ip.w_r = q_wr; ip.w_sink = q_ws; ip.w_kv_taps = q_wt;
+            ip.num_rows = R; ip.is_full_layer = true; ip.split_sensitive = true;
+
+            ip.out_q = oq_r.view(); ip.out_r = or_r.view(); ip.out_gate = og_r.view(); ip.out_sink = os_r.view();
+            ip.out_k = ok_r.view(); ip.out_v = ov_r.view(); ip.out_k_taps = okt_r.view(); ip.out_v_taps = ovt_r.view();
+            ip.exact_rows = true;
+            disp.launch_in_proj(s, ip);
+
+            ip.out_q = oq_g.view(); ip.out_r = or_g.view(); ip.out_gate = og_g.view(); ip.out_sink = os_g.view();
+            ip.out_k = ok_g.view(); ip.out_v = ov_g.view(); ip.out_k_taps = okt_g.view(); ip.out_v_taps = ovt_g.view();
+            ip.exact_rows = false;
+            disp.launch_in_proj(s, ip);
+
+            WoProjDispatch wp{};
+            wp.attn_out = d_ao.view(); wp.gate = d_ag.view(); wp.w_o = q_wo;
+            wp.num_rows = R; wp.fuse_gate = true;
+            wp.out_proj = owo_r.view(); wp.exact_rows = true;
+            disp.launch_wo_proj(s, wp);
+            wp.out_proj = owo_g.view(); wp.exact_rows = false;
+            disp.launch_wo_proj(s, wp);
+
+            LmHeadFullDispatch lp{};
+            lp.hidden = d_xq.view(); lp.unembed = q_lm; lp.num_rows = R;
+            lp.out_logits = olm_r.view(); lp.exact_rows = true;
+            disp.launch_lm_head_full(s, lp);
+            lp.out_logits = olm_g.view(); lp.exact_rows = false;
+            disp.launch_lm_head_full(s, lp);
+
+            CHECK_STATUS(s.synchronize(), "p5b sync");
+
+            auto cmp_bf = [&](const DeviceBuffer& br, const DeviceBuffer& bg, size_t cnt, const char* tag) -> bool {
+                std::vector<uint16_t> hr, hg;
+                CHECK_STATUS(download_vec(s, br.view(), cnt, &hr), tag);
+                CHECK_STATUS(download_vec(s, bg.view(), cnt, &hg), tag);
+                for (size_t i = 0; i < cnt; ++i) {
+                    CHECK(bf16_close(hg[i], double(bf2f_cpu(hr[i])), 4e-2, 2e-2),
+                          "P5 dense WMMA %s mismatch (R=%u idx=%zu): got %g ref %g",
+                          tag, R, i, double(bf2f_cpu(hg[i])), double(bf2f_cpu(hr[i])));
+                }
+                return true;
+            };
+            if (!cmp_bf(oq_r, oq_g, R * kQDim, "Q")) return false;
+            if (!cmp_bf(or_r, or_g, R * kRDim, "R-fused")) return false;
+            if (!cmp_bf(os_r, os_g, R * kNumQHeads, "sink-fused")) return false;
+            if (!cmp_bf(ok_r, ok_g, R * kKVDim, "K")) return false;
+            if (!cmp_bf(ov_r, ov_g, R * kKVDim, "V")) return false;
+            if (!cmp_bf(okt_r, okt_g, R * kDynTapDim, "Kt")) return false;
+            if (!cmp_bf(ovt_r, ovt_g, R * kDynTapDim, "Vt")) return false;
+            if (!cmp_bf(owo_r, owo_g, R * D, "wo_proj")) return false;
+
+            std::vector<float> lmr, lmg;
+            CHECK_STATUS(download_vec(s, olm_r.view(), static_cast<size_t>(R) * V_sub, &lmr), "dl lm r");
+            CHECK_STATUS(download_vec(s, olm_g.view(), static_cast<size_t>(R) * V_sub, &lmg), "dl lm g");
+            for (size_t i = 0; i < lmr.size(); ++i) {
+                CHECK(f32_close(lmg[i], double(lmr[i]), 3e-2, 2e-2),
+                      "P5 lm_head P12 WMMA mismatch (R=%u idx=%zu): got %g ref %g",
+                      R, i, double(lmg[i]), double(lmr[i]));
+            }
+        }
+
+        // HIP Graph Capture + Replay at R = 48 (!exact_rows): in_proj + wo_proj + grouped WMMA MoE (BM=16)
+        {
+            const uint32_t R_g = 48u, E_g = 8u, K_g = kTopKExperts, H_g = 256u, I_g = 128u;
+            std::vector<uint16_t> h_mx = random_bf16(rng, R_g * H_g, -0.5f, 0.5f);
+            std::vector<int32_t>  h_mids(R_g * K_g);
+            std::vector<float>    h_mwts(R_g * K_g, 0.75f);
+            for (uint32_t r = 0u; r < R_g; ++r) {
+                for (uint32_t k = 0u; k < K_g; ++k) h_mids[r * K_g + k] = static_cast<int32_t>((r + k) % E_g);
+            }
+            std::vector<uint8_t> h_mw13(E_g * 2u * I_g * (H_g / 2u), 0x35u);
+            std::vector<uint8_t> h_ms13(E_g * 2u * I_g * (H_g / 16u), 0x2Cu);
+            std::vector<float>   h_ma13(E_g * 2u, 3.0f);
+            std::vector<uint8_t> h_mw2(E_g * H_g * (I_g / 2u), 0x53u);
+            std::vector<uint8_t> h_ms2(E_g * H_g * (I_g / 16u), 0x2Cu);
+            std::vector<float>   h_ma2(E_g, 3.0f);
+
+            DeviceBuffer d_mx, d_mids, d_mwts, d_mw13, d_ms13, d_ma13, d_mw2, d_ms2, d_ma2, d_mmid, d_mout;
+            CHECK_STATUS(upload_vec(dev, s, h_mx, &d_mx), "grp mx");
+            CHECK_STATUS(upload_vec(dev, s, h_mids, &d_mids), "grp mids");
+            CHECK_STATUS(upload_vec(dev, s, h_mwts, &d_mwts), "grp mwts");
+            CHECK_STATUS(upload_vec(dev, s, h_mw13, &d_mw13), "grp mw13");
+            CHECK_STATUS(upload_vec(dev, s, h_ms13, &d_ms13), "grp ms13");
+            CHECK_STATUS(upload_vec(dev, s, h_ma13, &d_ma13), "grp ma13");
+            CHECK_STATUS(upload_vec(dev, s, h_mw2, &d_mw2), "grp mw2");
+            CHECK_STATUS(upload_vec(dev, s, h_ms2, &d_ms2), "grp ms2");
+            CHECK_STATUS(upload_vec(dev, s, h_ma2, &d_ma2), "grp ma2");
+            CHECK_STATUS(dev.alloc_device(R_g * K_g * I_g * 2ULL, &d_mmid), "grp mmid");
+            CHECK_STATUS(dev.alloc_device(R_g * H_g * 2ULL, &d_mout), "grp mout");
+
+            QuantWeightView q_mw13{}, q_mw2{};
+            q_mw13.data = d_mw13.view(); q_mw13.scales = d_ms13.view(); q_mw13.amax = d_ma13.view();
+            q_mw13.quant_kind = QuantKind::NVFP4_G16; q_mw13.rows = 2u * I_g; q_mw13.cols = H_g; q_mw13.group_size = 16; q_mw13.outer_denom = kNvfp4OuterDenom;
+            q_mw2.data = d_mw2.view(); q_mw2.scales = d_ms2.view(); q_mw2.amax = d_ma2.view();
+            q_mw2.quant_kind = QuantKind::NVFP4_G16; q_mw2.rows = H_g; q_mw2.cols = I_g; q_mw2.group_size = 16; q_mw2.outer_denom = kNvfp4OuterDenom;
+
+            auto launch_step = [&]() {
+                InProjDispatch ip{};
+                ip.x_q = d_xq.view(); ip.x_k = d_xk.view(); ip.x_v = d_xv.view();
+                ip.w_main = q_wm; ip.w_r = q_wr; ip.w_sink = q_ws; ip.w_kv_taps = q_wt;
+                ip.out_q = oq_g.view(); ip.out_r = or_g.view(); ip.out_gate = og_g.view(); ip.out_sink = os_g.view();
+                ip.out_k = ok_g.view(); ip.out_v = ov_g.view(); ip.out_k_taps = okt_g.view(); ip.out_v_taps = ovt_g.view();
+                ip.num_rows = R_g; ip.is_full_layer = true; ip.split_sensitive = true; ip.exact_rows = false;
+                disp.launch_in_proj(s, ip);
+
+                WoProjDispatch wp{};
+                wp.attn_out = d_ao.view(); wp.gate = d_ag.view(); wp.w_o = q_wo; wp.out_proj = owo_g.view();
+                wp.num_rows = R_g; wp.fuse_gate = true; wp.exact_rows = false;
+                disp.launch_wo_proj(s, wp);
+
+                MoeExpertDispatch mp{};
+                mp.mlp_in = d_mx.view(); mp.expert_ids = d_mids.view(); mp.expert_wts = d_mwts.view();
+                mp.w13 = q_mw13; mp.w2 = q_mw2; mp.scratch_mid = d_mmid.view(); mp.out_moe = d_mout.view();
+                mp.num_rows = R_g; mp.exact_rows = false; mp.use_wmma_bf16 = true;
+                disp.launch_moe(s, mp);
+            };
+
+            // Eager reference
+            launch_step();
+            CHECK_STATUS(s.synchronize(), "grp eager sync");
+            std::vector<uint16_t> e_r, e_wo, e_moe;
+            CHECK_STATUS(download_vec(s, or_g.view(), R_g * kRDim, &e_r), "grp dl eager r");
+            CHECK_STATUS(download_vec(s, owo_g.view(), R_g * D, &e_wo), "grp dl eager wo");
+            CHECK_STATUS(download_vec(s, d_mout.view(), R_g * H_g, &e_moe), "grp dl eager moe");
+
+            // Zero outputs, capture graph, replay graph, verify bit-exact match!
+            CHECK_STATUS(s.memset_async(or_g.view(), 0u, R_g * kRDim * 2ULL), "grp zero r");
+            CHECK_STATUS(s.memset_async(owo_g.view(), 0u, R_g * D * 2ULL), "grp zero wo");
+            CHECK_STATUS(s.memset_async(d_mout.view(), 0u, R_g * H_g * 2ULL), "grp zero moe");
+            CHECK_STATUS(s.synchronize(), "grp zero sync");
+
+            std::unique_ptr<HipGraphExec> graph;
+            CHECK_STATUS(s.begin_capture(), "grp begin capture");
+            launch_step();
+            CHECK_STATUS(s.end_capture(&graph), "grp end capture");
+            CHECK(graph && graph->valid() && graph->node_count() >= 5u, "grp invalid graph");
+            CHECK_STATUS(s.launch_graph(*graph), "grp replay");
+            CHECK_STATUS(s.synchronize(), "grp replay sync");
+
+            std::vector<uint16_t> g_r, g_wo, g_moe;
+            CHECK_STATUS(download_vec(s, or_g.view(), R_g * kRDim, &g_r), "grp dl graph r");
+            CHECK_STATUS(download_vec(s, owo_g.view(), R_g * D, &g_wo), "grp dl graph wo");
+            CHECK_STATUS(download_vec(s, d_mout.view(), R_g * H_g, &g_moe), "grp dl graph moe");
+            CHECK(g_r == e_r && g_wo == e_wo && g_moe == e_moe,
+                  "P5 HIP Graph replay mismatch vs eager at R=%u!", R_g);
+        }
+    }
+
+    std::printf("  PASS\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2459,6 +2850,7 @@ int main() {
     ok &= test_moe_exl3_via_dispatcher(*dev, s, disp);
     ok &= test_phase4_batched_decode_wmma(*dev, s, disp);
     ok &= test_phase4_single_pass_t2048_moe(*dev, s, disp);
+    ok &= test_phase5_coalesced_wmma_t4224_and_graph(*dev, s, disp);
 
     if (!ok || g_failures > 0) {
         std::fprintf(stderr, "\n[FAILED] G0 Dense & MoE suite completed with %d failure(s).\n", g_failures);

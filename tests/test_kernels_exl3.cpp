@@ -1000,15 +1000,15 @@ bool test_exl3_moe_all_modes(HipDevice& dev, HipStream& s) {
 }
 
 // ============================================================================
-// Test 6c: Phase 4 EXL3 Single-Pass `T = 2048` (126 MiB scratch) & `R = 8, 16` (`BM=16`) via MoeDispatcher
+// Test 6c: Phase 4/5 EXL3 Single-Pass `T = 4224` (260 MiB scratch) & Batched DFlash2 (`R = 8..64`, HipGraph)
 // ============================================================================
 bool test_exl3_phase4_t2048_and_batched(HipDevice& dev, HipStream& s) {
-    std::printf("[TEST 6c] Phase 4 EXL3 single-pass T=2048 (H=2304, I=1152) & B=8,16 BM=16 via MoeDispatcher...\n");
+    std::printf("[TEST 6c] Phase 5 EXL3 single-pass T=4224 (H=2304, I=1152), B=8..64 BM=16, & HIP Graph via MoeDispatcher...\n");
 
     MoeDispatcher disp;
     CHECK_STATUS(disp.init(dev), "p4 exl3 disp init");
 
-    const uint32_t E = 8u, K = kTopKExperts, H = kHiddenSize, I = kIntermediateSize, T_max = 2048u;
+    const uint32_t E = 8u, K = kTopKExperts, H = kHiddenSize, I = kIntermediateSize, T_max = 4224u;
     const uint32_t k_w13 = 2u, k_w2 = 3u;
     std::mt19937 rng(204803);
 
@@ -1052,8 +1052,8 @@ bool test_exl3_phase4_t2048_and_batched(HipDevice& dev, HipStream& s) {
     qw2.data = d_w2.view(); qw2.scales = d_svhdn.view(); qw2.amax = d_suhdn.view();
     qw2.quant_kind = QuantKind::EXL3_MCG_K3; qw2.rows = E; qw2.cols = H >> 7;
 
-    const std::array<uint32_t, 6> probe_rows = {0u, 7u, 15u, 1023u, 1024u, 2047u};
-    std::array<std::vector<uint16_t>, 6> r1_gold;
+    const std::array<uint32_t, 7> probe_rows = {0u, 7u, 23u, 63u, 135u, 2048u, 4223u};
+    std::array<std::vector<uint16_t>, 7> r1_gold;
     for (size_t pi = 0; pi < probe_rows.size(); ++pi) {
         const uint32_t r = probe_rows[pi];
         MoeExpertDispatch mp{};
@@ -1067,8 +1067,8 @@ bool test_exl3_phase4_t2048_and_batched(HipDevice& dev, HipStream& s) {
         CHECK_STATUS(download_vec(s, d_out_r1.view(), H, &r1_gold[pi]), "p4 exl3 dl r1");
     }
 
-    // Verify B=8, 16 (BM=16) AND T=2048 single-pass (BM=64, 126 MiB scratch!)
-    for (uint32_t T : {8u, 16u, 2048u}) {
+    // Verify B=8, 24, 64 (BM=16), T=136 (BM=64), AND T=4224 single-pass (BM=64, 260 MiB scratch!)
+    for (uint32_t T : {8u, 24u, 64u, 136u, 4224u}) {
         MoeExpertDispatch mp{};
         mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
         mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_t.view();
@@ -1084,13 +1084,42 @@ bool test_exl3_phase4_t2048_and_batched(HipDevice& dev, HipStream& s) {
             double num = 0.0, den = 0.0;
             for (uint32_t h = 0u; h < H; ++h) {
                 const double g = double(bf2f_cpu(got[h])), ref = double(bf2f_cpu(r1_gold[pi][h]));
-                CHECK(std::isfinite(g), "EXL3 P4 T=%u non-finite at r=%u h=%u", T, r, h);
+                CHECK(std::isfinite(g), "EXL3 P5 T=%u non-finite at r=%u h=%u", T, r, h);
                 num += (g - ref) * (g - ref);
                 den += ref * ref;
             }
             const double rel_l2 = std::sqrt(num / std::max(den, 1e-12));
-            CHECK(rel_l2 < 1.5e-2, "EXL3 P4 T=%u r=%u rel_l2 too high: %.4e", T, r, rel_l2);
+            CHECK(rel_l2 < 1.5e-2, "EXL3 P5 T=%u r=%u rel_l2 too high: %.4e", T, r, rel_l2);
         }
+    }
+
+    // Verify HIP Graph capture + replay at R = 48 (BM=16) matches eager bit-for-bit
+    {
+        const uint32_t R_g = 48u;
+        MoeExpertDispatch mp{};
+        mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
+        mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_t.view();
+        mp.num_rows = R_g; mp.exact_rows = false; mp.use_wmma_bf16 = true;
+
+        disp.launch_moe(s, mp);
+        CHECK_STATUS(s.synchronize(), "p5 exl3 eager sync");
+        std::vector<uint16_t> eager;
+        CHECK_STATUS(download_vec(s, d_out_t.view(), R_g * H, &eager), "p5 exl3 dl eager");
+
+        CHECK_STATUS(s.memset_async(d_out_t.view(), 0u, static_cast<uint64_t>(R_g) * H * 2ULL), "p5 exl3 zero");
+        CHECK_STATUS(s.synchronize(), "p5 exl3 zero sync");
+
+        std::unique_ptr<HipGraphExec> graph;
+        CHECK_STATUS(s.begin_capture(), "p5 exl3 begin cap");
+        disp.launch_moe(s, mp);
+        CHECK_STATUS(s.end_capture(&graph), "p5 exl3 end cap");
+        CHECK(graph && graph->valid() && graph->node_count() >= 4u, "p5 exl3 graph invalid");
+        CHECK_STATUS(s.launch_graph(*graph), "p5 exl3 launch graph");
+        CHECK_STATUS(s.synchronize(), "p5 exl3 replay sync");
+
+        std::vector<uint16_t> replayed;
+        CHECK_STATUS(download_vec(s, d_out_t.view(), R_g * H, &replayed), "p5 exl3 dl graph");
+        CHECK(replayed == eager, "EXL3 P5 HIP Graph replay mismatch at R=%u!", R_g);
     }
 
     std::printf("  PASS\n");

@@ -20,11 +20,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -37,6 +39,207 @@ namespace magneto::server {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// Zero-malloc thread-local padded buffer for simdjson::padded_string_view.
+inline simdjson::padded_string_view make_tls_padded_view(std::string_view src) {
+    thread_local std::string buf;
+    const size_t n = src.size();
+    const size_t need = n + simdjson::SIMDJSON_PADDING;
+    if (buf.size() < need) {
+        buf.resize(need);
+    }
+    if (n > 0) {
+        std::memcpy(buf.data(), src.data(), n);
+    }
+    std::memset(buf.data() + n, 0, simdjson::SIMDJSON_PADDING);
+    return simdjson::padded_string_view(buf.data(), n, buf.size());
+}
+
+inline void append_i64_dec(int64_t v, std::string* out) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        out->append(buf, static_cast<size_t>(ptr - buf));
+    }
+}
+
+inline void append_u64_dec(uint64_t v, std::string* out) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        out->append(buf, static_cast<size_t>(ptr - buf));
+    }
+}
+
+inline void append_logprob_f64(double v, std::string* out) {
+    char buf[48];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 7);
+    if (ec == std::errc{}) {
+        out->append(buf, static_cast<size_t>(ptr - buf));
+    } else {
+        fmt::format_to(std::back_inserter(*out), "{:.7g}", v);
+    }
+}
+
+// Zero-copy fast path for encoding standard `messages[]` straight from simdjson's DOM string views
+// into `out_ids` (avoids copying 16K..32K prompt content into temporary `std::string`s).
+// Returns true if handled via fast path; returns false to fall back to `parse_chat_messages` + `encode_chat_messages`.
+bool try_encode_chat_messages_fast(simdjson::dom::object root,
+                                   const ChatRenderOptions& opts,
+                                   const Tokenizer& tokenizer,
+                                   std::vector<int32_t>* out_ids,
+                                   Status* out_err) {
+    if (!opts.tools.empty()) return false;
+
+    // Resolve standard named/default reasoning effort strings directly; fall back for arbitrary floats/errors.
+    std::string_view effort_str = "0.9";
+    if (opts.reasoning_effort_str.has_value()) {
+        std::string_view sv = *opts.reasoning_effort_str;
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' || sv.front() == '\r')) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' || sv.back() == '\r')) {
+            sv.remove_suffix(1);
+        }
+        if (sv == "none")         effort_str = "0";
+        else if (sv == "minimal") effort_str = "0.1";
+        else if (sv == "low")     effort_str = "0.2";
+        else if (sv == "medium")  effort_str = "0.7";
+        else if (sv == "high")    effort_str = "0.9";
+        else if (sv == "xhigh" || sv == "max") effort_str = "0.99";
+        else return false;
+    } else if (opts.reasoning_effort_num.has_value()) {
+        const double v = *opts.reasoning_effort_num;
+        if (v == 0.0)       effort_str = "0";
+        else if (v == 0.1)  effort_str = "0.1";
+        else if (v == 0.2)  effort_str = "0.2";
+        else if (v == 0.7)  effort_str = "0.7";
+        else if (v == 0.9)  effort_str = "0.9";
+        else if (v == 0.99) effort_str = "0.99";
+        else return false;
+    }
+
+    simdjson::dom::array arr;
+    if (root["messages"].get_array().get(arr) != simdjson::SUCCESS || arr.size() == 0) {
+        return false;
+    }
+
+    struct FastMsgView {
+        int32_t          role_id   = -1;
+        bool             is_system = false;
+        bool             is_asst   = false;
+        std::string_view name;
+        std::string_view content;
+    };
+
+    thread_local std::vector<FastMsgView> views;
+    views.clear();
+    views.reserve(arr.size());
+    size_t total_text_bytes = 32u;
+
+    for (simdjson::dom::element m_el : arr) {
+        simdjson::dom::object m;
+        if (m_el.get_object().get(m) != simdjson::SUCCESS) return false;
+        std::string_view role_sv;
+        if (m["role"].get_string().get(role_sv) != simdjson::SUCCESS) return false;
+
+        FastMsgView fv{};
+        if (role_sv == "user") {
+            fv.role_id = kTokMsgUser;
+        } else if (role_sv == "system" || role_sv == "developer") {
+            fv.role_id = kTokMsgSystem;
+            fv.is_system = true;
+        } else if (role_sv == "assistant") {
+            fv.role_id = kTokMsgModel;
+            fv.is_asst = true;
+        } else {
+            return false; // "tool" or unknown -> fallback
+        }
+
+        simdjson::dom::element el;
+        if (m["content"].get(el) == simdjson::SUCCESS &&
+            el.type() != simdjson::dom::element_type::NULL_VALUE) {
+            if (el.type() != simdjson::dom::element_type::STRING) return false;
+            fv.content = el.get_string().value();
+        }
+        if (m["reasoning_content"].get(el) == simdjson::SUCCESS &&
+            el.type() == simdjson::dom::element_type::STRING &&
+            !el.get_string().value().empty()) {
+            return false;
+        }
+        if (m["reasoning"].get(el) == simdjson::SUCCESS &&
+            el.type() == simdjson::dom::element_type::STRING &&
+            !el.get_string().value().empty()) {
+            return false;
+        }
+        simdjson::dom::array tc_arr;
+        if (m["tool_calls"].get_array().get(tc_arr) == simdjson::SUCCESS && tc_arr.size() > 0) {
+            return false;
+        }
+        std::string_view nsv;
+        if (fv.is_asst && m["name"].get_string().get(nsv) == simdjson::SUCCESS) {
+            fv.name = nsv;
+        }
+        total_text_bytes += fv.content.size() + fv.name.size();
+        views.push_back(fv);
+    }
+
+    out_ids->clear();
+    out_ids->reserve(total_text_bytes / 3u + views.size() * 6u + 32u);
+    thread_local std::vector<int32_t> tmp;
+
+    auto append_text = [&](std::string_view text) -> Status {
+        if (text.empty()) return Status::Ok();
+        Status s = tokenizer.encode(text, /*allow_special=*/false, &tmp);
+        if (!s.ok()) return s;
+        out_ids->insert(out_ids->end(), tmp.begin(), tmp.end());
+        return Status::Ok();
+    };
+
+    char effort_buf[64];
+    constexpr std::string_view kEffPrefix = "Thinking effort level: ";
+    std::memcpy(effort_buf, kEffPrefix.data(), kEffPrefix.size());
+    std::memcpy(effort_buf + kEffPrefix.size(), effort_str.data(), effort_str.size());
+    const std::string_view effort_body(effort_buf, kEffPrefix.size() + effort_str.size());
+
+    auto emit_effort = [&]() -> Status {
+        out_ids->push_back(kTokMsgSystem);
+        out_ids->push_back(kTokContentText);
+        Status s = append_text(effort_body);
+        if (!s.ok()) return s;
+        out_ids->push_back(kTokEndMessage);
+        return Status::Ok();
+    };
+
+    bool effort_emitted = false;
+    for (const auto& fv : views) {
+        if (!effort_emitted && !fv.is_system) {
+            Status s = emit_effort();
+            if (!s.ok()) { *out_err = std::move(s); return true; }
+            effort_emitted = true;
+        }
+        out_ids->push_back(fv.role_id);
+        if (!fv.name.empty()) {
+            Status s = append_text(fv.name);
+            if (!s.ok()) { *out_err = std::move(s); return true; }
+        }
+        out_ids->push_back(kTokContentText);
+        if (!fv.content.empty()) {
+            Status s = append_text(fv.content);
+            if (!s.ok()) { *out_err = std::move(s); return true; }
+        }
+        out_ids->push_back(kTokEndMessage);
+        if (fv.is_asst) {
+            out_ids->push_back(kTokEos);
+        }
+    }
+    if (!effort_emitted) {
+        Status s = emit_effort();
+        if (!s.ok()) { *out_err = std::move(s); return true; }
+    }
+    *out_err = Status::Ok();
+    return true;
+}
 
 int64_t current_unix_seconds() noexcept {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -405,6 +608,7 @@ Status parse_chat_messages(simdjson::dom::object root, std::vector<ChatMessage>*
         return Status::Err(ErrorCode::InvalidArgument, "messages must be a JSON array");
     }
     out_msgs->clear();
+    out_msgs->reserve(arr.size());
     for (simdjson::dom::element m_el : arr) {
         simdjson::dom::object m;
         if (m_el.get_object().get(m) != simdjson::SUCCESS) {
@@ -910,13 +1114,16 @@ struct OpenAiApiHandler::BurstScopeGuard {
         const uint32_t act_now = self->active_generations_.load(std::memory_order_acquire);
         const uint32_t tok_now = self->tokenizing_requests_.load(std::memory_order_acquire);
 
-        // Zero-latency fast path for solo c=1 requests.
-        if (open_conns <= 1u && act_now <= 1u && tok_now == 0u) {
+        // Zero-latency fast path for solo c=1 requests (including when 1..2 idle keep-alive
+        // monitoring sockets like `/metrics` or `/slots` remain open!). Only enter speculative
+        // burst coalescing when >= 2 generation requests are concurrently active/tokenizing OR
+        // >= 4 keep-alive sockets are open (e.g. reused c=4/c=16 benchmark connection pools).
+        if (act_now <= 1u && tok_now == 0u && open_conns < 4u) {
             std::unique_lock<std::mutex> lk(self->admit_mu_);
             if (self->coalesced_queue_.empty() &&
                 self->active_generations_.load(std::memory_order_acquire) <= 1u &&
                 self->tokenizing_requests_.load(std::memory_order_acquire) == 0u &&
-                (!self->active_conns_fn_ || self->active_conns_fn_() <= 1u)) {
+                (!self->active_conns_fn_ || self->active_conns_fn_() < 4u)) {
                 lk.unlock();
                 return self->engine_.submit(std::move(req), std::move(cb));
             }
@@ -929,7 +1136,7 @@ struct OpenAiApiHandler::BurstScopeGuard {
         self->coalesced_queue_.push_back(&item);
         self->admit_cv_.notify_all();
 
-        const auto deadline = entry_tp + std::chrono::microseconds(2500);
+        const auto deadline = entry_tp + std::chrono::microseconds(2000);
         while (!item.submitted) {
             const uint32_t cur_open = self->active_conns_fn_ ? self->active_conns_fn_() : 0u;
             const uint32_t target_wave = std::min<uint32_t>(std::max<uint32_t>(cur_open, 2u), 16u);
@@ -943,20 +1150,26 @@ struct OpenAiApiHandler::BurstScopeGuard {
             const int64_t quiet_us = (now_ns > last_ns) ? ((now_ns - last_ns) / 1000) : 0;
 
             const bool wave_ready = (cur_tok == 0u) && (cur_act >= target_wave);
-            const bool quiet_ready = (cur_tok == 0u) && (quiet_us >= 550);
+            const bool quiet_ready = (cur_tok == 0u) && (quiet_us >= 350);
             const bool timed_out = (now >= deadline);
 
-            if (wave_ready || quiet_ready || timed_out) {
+            if (!self->coalesced_queue_.empty() && (wave_ready || quiet_ready || timed_out)) {
                 std::vector<CoalescedSubmitItem*> batch;
                 batch.swap(self->coalesced_queue_);
+                lk.unlock();
                 for (CoalescedSubmitItem* it : batch) {
                     it->status = self->engine_.submit(std::move(*it->req), std::move(*it->cb));
+                }
+                lk.lock();
+                for (CoalescedSubmitItem* it : batch) {
                     it->submitted = true;
                 }
                 self->admit_cv_.notify_all();
-                break;
+                // Loop back to `while (!item.submitted)`: if another thread already claimed our
+                // `item` into an earlier batch, we MUST wait until `item.submitted == true`.
+                continue;
             }
-            self->admit_cv_.wait_for(lk, std::chrono::microseconds(200));
+            self->admit_cv_.wait_for(lk, std::chrono::microseconds(150));
         }
         return item.status;
     }
@@ -987,7 +1200,7 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     BurstScopeGuard burst_guard(this);
 
     thread_local simdjson::dom::parser parser;
-    simdjson::padded_string padded(req.body.data(), req.body.size());
+    simdjson::padded_string_view padded = make_tls_padded_view(req.body);
     simdjson::dom::element root_el;
     auto perr = parser.parse(padded).get(root_el);
     if (perr) {
@@ -1003,15 +1216,8 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
 
     ServerInfo info = engine_.server_info();
 
-    std::vector<ChatMessage> messages;
-    Status st = parse_chat_messages(root, &messages);
-    if (!st.ok()) {
-        set_error(resp, 400, "invalid_request_error", st.message);
-        return;
-    }
-
     ChatRenderOptions render_opts;
-    st = parse_thinking_options(root, &render_opts);
+    Status st = parse_thinking_options(root, &render_opts);
     if (!st.ok()) {
         set_error(resp, 400, "invalid_request_error", st.message);
         return;
@@ -1055,8 +1261,17 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     }
     gen_req.stream = stream;
 
-    // Encode chat messages using injection-safe Inkling framing (matches HF AutoTokenizer 100% on normal text).
-    st = detail::encode_chat_messages(tokenizer_, messages, render_opts, &gen_req.prompt_tokens);
+    // Encode chat messages using injection-safe Inkling framing (zero-copy fast path for standard
+    // string messages, with exact fallback to `parse_chat_messages` + `encode_chat_messages`).
+    if (!try_encode_chat_messages_fast(root, render_opts, tokenizer_, &gen_req.prompt_tokens, &st)) {
+        std::vector<ChatMessage> messages;
+        st = parse_chat_messages(root, &messages);
+        if (!st.ok()) {
+            set_error(resp, 400, "invalid_request_error", st.message);
+            return;
+        }
+        st = detail::encode_chat_messages(tokenizer_, messages, render_opts, &gen_req.prompt_tokens);
+    }
     if (!st.ok()) {
         set_error(resp, 400, "invalid_request_error", st.message);
         return;
@@ -1069,10 +1284,28 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     }
 
     const uint32_t prompt_len = static_cast<uint32_t>(gen_req.prompt_tokens.size());
-    const std::string cmpl_id = fmt::format("chatcmpl-magneto-{}", gen_req.request_id);
+    std::string cmpl_id;
+    cmpl_id.reserve(40);
+    cmpl_id.append("chatcmpl-magneto-");
+    append_u64_dec(gen_req.request_id, &cmpl_id);
     const int64_t created_ts = current_unix_seconds();
     const std::string model_name = info.model_id;
     const std::string fingerprint = info.system_fingerprint;
+
+    // Pre-build static SSE JSON chunk prefix ONCE per request (eliminates repeated JSON escaping
+    // and integer formatting on every streamed token!).
+    std::string chunk_prefix;
+    if (stream) {
+        chunk_prefix.reserve(cmpl_id.size() + model_name.size() + fingerprint.size() + 128u);
+        chunk_prefix.append("{\"id\":");
+        detail::append_json_string(cmpl_id, &chunk_prefix);
+        chunk_prefix.append(",\"object\":\"chat.completion.chunk\",\"created\":");
+        append_i64_dec(created_ts, &chunk_prefix);
+        chunk_prefix.append(",\"model\":");
+        detail::append_json_string(model_name, &chunk_prefix);
+        chunk_prefix.append(",\"system_fingerprint\":");
+        detail::append_json_string(fingerprint, &chunk_prefix);
+    }
 
     struct SharedState {
         std::mutex              mu;
@@ -1114,62 +1347,52 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
 
     auto state = std::make_shared<SharedState>(tokenizer_, std::move(stop_strings));
 
-    auto build_chunk_prefix = [cmpl_id, created_ts, model_name, fingerprint](std::string* out) {
-        out->append("{\"id\":");
-        detail::append_json_string(cmpl_id, out);
-        out->append(",\"object\":\"chat.completion.chunk\",\"created\":");
-        out->append(std::to_string(created_ts));
-        out->append(",\"model\":");
-        detail::append_json_string(model_name, out);
-        out->append(",\"system_fingerprint\":");
-        detail::append_json_string(fingerprint, out);
-    };
+    // Reusable per-stream JSON payload scratch buffer (zero per-token heap allocations!).
+    std::string payload_buf;
+    if (stream) payload_buf.reserve(chunk_prefix.size() + 256u);
 
-    auto append_sse_text_delta = [&state, &build_chunk_prefix](DeltaChannel ch,
-                                                               std::string_view text,
-                                                               std::string* out_wire) {
+    auto append_sse_text_delta = [&state, &chunk_prefix, &payload_buf](DeltaChannel ch,
+                                                                       std::string_view text,
+                                                                       std::string* out_wire) {
         if (text.empty()) return;
-        std::string payload;
-        payload.reserve(text.size() + 200);
-        build_chunk_prefix(&payload);
-        payload.append(",\"choices\":[{\"index\":0,\"delta\":{");
-        bool first_field = true;
+        payload_buf.clear();
+        payload_buf.append(chunk_prefix);
         if (!state->role_emitted) {
-            payload.append("\"role\":\"assistant\"");
             state->role_emitted = true;
-            first_field = false;
-        }
-        if (!first_field) payload.push_back(',');
-        if (ch == DeltaChannel::Reasoning) {
-            payload.append("\"reasoning_content\":");
+            if (ch == DeltaChannel::Reasoning) {
+                payload_buf.append(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":");
+            } else {
+                payload_buf.append(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":");
+            }
+        } else if (ch == DeltaChannel::Reasoning) {
+            payload_buf.append(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":");
         } else {
-            payload.append("\"content\":");
+            payload_buf.append(",\"choices\":[{\"index\":0,\"delta\":{\"content\":");
         }
-        detail::append_json_string(text, &payload);
-        payload.append("},\"finish_reason\":null}]}");
-        SseWriter::append_sse_chunk(payload, out_wire);
+        detail::append_json_string(text, &payload_buf);
+        payload_buf.append("},\"finish_reason\":null}]}");
+        SseWriter::append_sse_chunk(payload_buf, out_wire);
     };
 
-    auto append_sse_tool_delta = [&state, &build_chunk_prefix](const ToolCallSpec& tc,
-                                                               std::string* out_wire) {
-        std::string payload;
-        payload.reserve(tc.name.size() + tc.arguments_json.size() + 256);
-        build_chunk_prefix(&payload);
-        payload.append(",\"choices\":[{\"index\":0,\"delta\":{");
+    auto append_sse_tool_delta = [&state, &chunk_prefix, &payload_buf](const ToolCallSpec& tc,
+                                                                       std::string* out_wire) {
+        payload_buf.clear();
+        payload_buf.append(chunk_prefix);
+        payload_buf.append(",\"choices\":[{\"index\":0,\"delta\":{");
         if (!state->role_emitted) {
-            payload.append("\"role\":\"assistant\",");
+            payload_buf.append("\"role\":\"assistant\",");
             state->role_emitted = true;
         }
-        payload.append("\"tool_calls\":[{\"index\":");
-        payload.append(std::to_string(state->tool_call_index++));
-        payload.append(",\"id\":");
-        detail::append_json_string(tc.id, &payload);
-        payload.append(",\"type\":\"function\",\"function\":{\"name\":");
-        detail::append_json_string(tc.name, &payload);
-        payload.append(",\"arguments\":");
-        detail::append_json_string(tc.arguments_json, &payload);
-        payload.append("}}]},\"finish_reason\":null}]}");
-        SseWriter::append_sse_chunk(payload, out_wire);
+        payload_buf.append("\"tool_calls\":[{\"index\":");
+        append_u64_dec(state->tool_call_index++, &payload_buf);
+        payload_buf.append(",\"id\":");
+        detail::append_json_string(tc.id, &payload_buf);
+        payload_buf.append(",\"type\":\"function\",\"function\":{\"name\":");
+        detail::append_json_string(tc.name, &payload_buf);
+        payload_buf.append(",\"arguments\":");
+        detail::append_json_string(tc.arguments_json, &payload_buf);
+        payload_buf.append("}}]},\"finish_reason\":null}]}");
+        SseWriter::append_sse_chunk(payload_buf, out_wire);
     };
 
     auto cancel_flag = gen_req.cancel_flag;
@@ -1220,6 +1443,8 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     deltas.reserve(64);
     std::string wire_batch;
     if (stream) wire_batch.reserve(1024);
+    std::string cur_buf;
+    cur_buf.reserve(256);
 
     while (true) {
         bool is_finished = false;
@@ -1272,7 +1497,7 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
         };
 
         DeltaChannel cur_ch = DeltaChannel::None;
-        std::string cur_buf;
+        cur_buf.clear();
         for (const auto& d : deltas) {
             if (d.is_reasoning_token) {
                 state->reasoning_tokens++;
@@ -1311,20 +1536,19 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
 
             if (stream) {
                 if (state->finish_reason == FinishReason::Error && !state->error_message.empty()) {
-                    std::string err_ev;
-                    err_ev.append("{\"error\":{\"message\":");
-                    detail::append_json_string(state->error_message, &err_ev);
-                    err_ev.append(",\"type\":\"server_error\"}}");
-                    SseWriter::append_sse_chunk(err_ev, &wire_batch);
+                    payload_buf.clear();
+                    payload_buf.append("{\"error\":{\"message\":");
+                    detail::append_json_string(state->error_message, &payload_buf);
+                    payload_buf.append(",\"type\":\"server_error\"}}");
+                    SseWriter::append_sse_chunk(payload_buf, &wire_batch);
                 } else {
-                    std::string fin;
-                    fin.reserve(200);
-                    build_chunk_prefix(&fin);
-                    fin.append(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
+                    payload_buf.clear();
+                    payload_buf.append(chunk_prefix);
+                    payload_buf.append(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
                     detail::append_json_string(
-                        finish_reason_str(state->finish_reason, state->had_tool_calls), &fin);
-                    fin.append("}]}");
-                    SseWriter::append_sse_chunk(fin, &wire_batch);
+                        finish_reason_str(state->finish_reason, state->had_tool_calls), &payload_buf);
+                    payload_buf.append("}]}");
+                    SseWriter::append_sse_chunk(payload_buf, &wire_batch);
 
                     if (include_usage) {
                         const uint32_t pt = state->final_metrics.prompt_tokens > 0
@@ -1346,15 +1570,14 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
                                                        ? elapsed_ms(state->t_first_tok, state->t_end)
                                                        : 0.0);
 
-                        std::string usage_chunk;
-                        usage_chunk.reserve(512);
-                        build_chunk_prefix(&usage_chunk);
-                        usage_chunk.append(",\"choices\":[]");
-                        append_usage_and_timings_fields(&usage_chunk, pt,
+                        payload_buf.clear();
+                        payload_buf.append(chunk_prefix);
+                        payload_buf.append(",\"choices\":[]");
+                        append_usage_and_timings_fields(&payload_buf, pt,
                                                         state->final_metrics.cached_tokens,
                                                         ct, rt, p_ms, d_ms);
-                        usage_chunk.push_back('}');
-                        SseWriter::append_sse_chunk(usage_chunk, &wire_batch);
+                        payload_buf.push_back('}');
+                        SseWriter::append_sse_chunk(payload_buf, &wire_batch);
                     }
                 }
                 SseWriter::append_done_chunk(&wire_batch);
@@ -1452,7 +1675,7 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
     BurstScopeGuard burst_guard(this);
 
     thread_local simdjson::dom::parser parser;
-    simdjson::padded_string padded(req.body.data(), req.body.size());
+    simdjson::padded_string_view padded = make_tls_padded_view(req.body);
     simdjson::dom::element root_el;
     auto perr = parser.parse(padded).get(root_el);
     if (perr) {
@@ -1592,11 +1815,11 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
         const double eval_ms = plp.eval_ms > 0.0 ? plp.eval_ms : elapsed_ms(t0, t1);
 
         std::string out;
-        out.reserve(plp.rows.size() * prompt_logprobs_k * 56u + 512u);
+        out.reserve(plp.rows.size() * prompt_logprobs_k * 64u + plp.prompt_token_ids.size() * 7u + 512u);
         out.append("{\"id\":");
         detail::append_json_string(cmpl_id, &out);
         out.append(",\"object\":\"text_completion\",\"created\":");
-        out.append(std::to_string(created_ts));
+        append_i64_dec(created_ts, &out);
         out.append(",\"model\":");
         detail::append_json_string(info.model_id, &out);
         out.append(",\"system_fingerprint\":");
@@ -1608,16 +1831,20 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
         out.append(",\"prompt_token_ids\":[");
         for (size_t i = 0; i < plp.prompt_token_ids.size(); ++i) {
             if (i > 0) out.push_back(',');
-            out.append(std::to_string(plp.prompt_token_ids[i]));
+            append_i64_dec(plp.prompt_token_ids[i], &out);
         }
         out.append("],\"prompt_logprobs\":[");
+
+        // Zero-allocation fast vocab view: `append_json_string` already replaces invalid UTF-8 with U+FFFD!
+        const auto* fast_vocab = dynamic_cast<const detail::VocabFastView*>(&tokenizer_);
+        std::string tmp_piece;
 
         // Index 0 is `null`; index j >= 1 maps stringified token_id -> {logprob, rank, decoded_token}.
         for (size_t j = 0; j < plp.rows.size(); ++j) {
             if (j > 0) out.push_back(',');
             const auto& row = plp.rows[j];
             if (j == 0 || row.empty()) {
-                out.append("null");
+                out.append("null", 4);
                 continue;
             }
             out.push_back('{');
@@ -1625,11 +1852,21 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
                 if (k > 0) out.push_back(',');
                 const auto& entry = row[k];
                 const double lp = std::isfinite(entry.logprob) ? static_cast<double>(entry.logprob) : -1e9;
-                std::string piece = detail::sanitize_utf8(tokenizer_.token_piece(entry.token_id));
-                fmt::format_to(std::back_inserter(out),
-                               "\"{}\":{{\"logprob\":{:.7g},\"rank\":{},\"decoded_token\":",
-                               entry.token_id, lp, entry.rank);
-                detail::append_json_string(piece, &out);
+                std::string_view raw_piece;
+                if (fast_vocab != nullptr) {
+                    raw_piece = fast_vocab->raw_token_bytes(entry.token_id);
+                } else {
+                    tmp_piece = tokenizer_.token_piece(entry.token_id);
+                    raw_piece = tmp_piece;
+                }
+                out.push_back('"');
+                append_i64_dec(entry.token_id, &out);
+                out.append("\":{\"logprob\":", 13);
+                append_logprob_f64(lp, &out);
+                out.append(",\"rank\":", 8);
+                append_i64_dec(entry.rank, &out);
+                out.append(",\"decoded_token\":", 17);
+                detail::append_json_string(raw_piece, &out);
                 out.push_back('}');
             }
             out.push_back('}');
@@ -1737,7 +1974,21 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
     std::vector<int32_t> batch_tokens;
     batch_tokens.reserve(64);
     std::string wire_batch;
-    if (stream) wire_batch.reserve(1024);
+    std::string cmpl_chunk_prefix;
+    std::string cmpl_payload_buf;
+    if (stream) {
+        wire_batch.reserve(1024);
+        cmpl_chunk_prefix.reserve(cmpl_id.size() + info.model_id.size() + info.system_fingerprint.size() + 128u);
+        cmpl_chunk_prefix.append("{\"id\":");
+        detail::append_json_string(cmpl_id, &cmpl_chunk_prefix);
+        cmpl_chunk_prefix.append(",\"object\":\"text_completion\",\"created\":");
+        append_i64_dec(created_ts, &cmpl_chunk_prefix);
+        cmpl_chunk_prefix.append(",\"model\":");
+        detail::append_json_string(info.model_id, &cmpl_chunk_prefix);
+        cmpl_chunk_prefix.append(",\"system_fingerprint\":");
+        detail::append_json_string(info.system_fingerprint, &cmpl_chunk_prefix);
+        cmpl_payload_buf.reserve(cmpl_chunk_prefix.size() + 256u);
+    }
 
     while (true) {
         bool is_finished = false;
@@ -1771,19 +2022,12 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
             }
             if (!emit.empty()) {
                 if (stream) {
-                    std::string chunk;
-                    chunk.append("{\"id\":");
-                    detail::append_json_string(cmpl_id, &chunk);
-                    chunk.append(",\"object\":\"text_completion\",\"created\":");
-                    chunk.append(std::to_string(created_ts));
-                    chunk.append(",\"model\":");
-                    detail::append_json_string(info.model_id, &chunk);
-                    chunk.append(",\"system_fingerprint\":");
-                    detail::append_json_string(info.system_fingerprint, &chunk);
-                    chunk.append(",\"choices\":[{\"index\":0,\"text\":");
-                    detail::append_json_string(emit, &chunk);
-                    chunk.append(",\"logprobs\":null,\"finish_reason\":null}]}");
-                    SseWriter::append_sse_chunk(chunk, &wire_batch);
+                    cmpl_payload_buf.clear();
+                    cmpl_payload_buf.append(cmpl_chunk_prefix);
+                    cmpl_payload_buf.append(",\"choices\":[{\"index\":0,\"text\":");
+                    detail::append_json_string(emit, &cmpl_payload_buf);
+                    cmpl_payload_buf.append(",\"logprobs\":null,\"finish_reason\":null}]}");
+                    SseWriter::append_sse_chunk(cmpl_payload_buf, &wire_batch);
                 } else {
                     state->acc_text.append(emit);
                 }
@@ -1795,17 +2039,12 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
                 std::string rem = state->stop_filter.flush();
                 if (!rem.empty()) {
                     if (stream) {
-                        std::string chunk;
-                        chunk.append("{\"id\":");
-                        detail::append_json_string(cmpl_id, &chunk);
-                        chunk.append(",\"object\":\"text_completion\",\"created\":");
-                        chunk.append(std::to_string(created_ts));
-                        chunk.append(",\"model\":");
-                        detail::append_json_string(info.model_id, &chunk);
-                        chunk.append(",\"choices\":[{\"index\":0,\"text\":");
-                        detail::append_json_string(rem, &chunk);
-                        chunk.append(",\"logprobs\":null,\"finish_reason\":null}]}");
-                        SseWriter::append_sse_chunk(chunk, &wire_batch);
+                        cmpl_payload_buf.clear();
+                        cmpl_payload_buf.append(cmpl_chunk_prefix);
+                        cmpl_payload_buf.append(",\"choices\":[{\"index\":0,\"text\":");
+                        detail::append_json_string(rem, &cmpl_payload_buf);
+                        cmpl_payload_buf.append(",\"logprobs\":null,\"finish_reason\":null}]}");
+                        SseWriter::append_sse_chunk(cmpl_payload_buf, &wire_batch);
                     } else {
                         state->acc_text.append(rem);
                     }
@@ -1816,18 +2055,11 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
             }
 
             if (stream) {
-                std::string fin;
-                fin.append("{\"id\":");
-                detail::append_json_string(cmpl_id, &fin);
-                fin.append(",\"object\":\"text_completion\",\"created\":");
-                fin.append(std::to_string(created_ts));
-                fin.append(",\"model\":");
-                detail::append_json_string(info.model_id, &fin);
-                fin.append(",\"system_fingerprint\":");
-                detail::append_json_string(info.system_fingerprint, &fin);
-                fin.append(",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":");
-                detail::append_json_string(finish_reason_str(state->finish_reason, false), &fin);
-                fin.append("}]");
+                cmpl_payload_buf.clear();
+                cmpl_payload_buf.append(cmpl_chunk_prefix);
+                cmpl_payload_buf.append(",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":");
+                detail::append_json_string(finish_reason_str(state->finish_reason, false), &cmpl_payload_buf);
+                cmpl_payload_buf.append("}]");
                 if (include_usage) {
                     const uint32_t pt = state->final_metrics.prompt_tokens > 0
                                             ? state->final_metrics.prompt_tokens
@@ -1841,11 +2073,11 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
                     const double d_ms = state->final_metrics.decode_ms > 0.0
                                             ? state->final_metrics.decode_ms
                                             : elapsed_ms(state->t_first_tok, state->t_end);
-                    append_usage_and_timings_fields(&fin, pt, state->final_metrics.cached_tokens,
+                    append_usage_and_timings_fields(&cmpl_payload_buf, pt, state->final_metrics.cached_tokens,
                                                     ct, 0u, p_ms, d_ms);
                 }
-                fin.push_back('}');
-                SseWriter::append_sse_chunk(fin, &wire_batch);
+                cmpl_payload_buf.push_back('}');
+                SseWriter::append_sse_chunk(cmpl_payload_buf, &wire_batch);
                 SseWriter::append_done_chunk(&wire_batch);
                 writer->write_raw_chunks(wire_batch, /*marks_finished=*/true);
             }

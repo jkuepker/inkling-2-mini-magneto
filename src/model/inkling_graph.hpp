@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace magneto {
@@ -66,11 +67,13 @@ struct SConvStaticBatchDispatch {
     DeviceView            slots_dev;       // Optional fixed-address BatchSlotDescAbi[B] in VRAM (HIP Graph)
     const SConvBatchSlot* slots          = nullptr;
     uint32_t              batch_size     = 0;
+    uint32_t              rows_per_slot  = 1u;   // 1 for plain batched decode; K+1 (2..8) for batched DFlash2 verify
     uint32_t              hidden_size    = kHiddenSize;
     uint32_t              num_blocks     = 0;
     bool                  is_block_first = false;
     bool                  update_residual = false;
     bool                  use_mlp_ring    = false; // When slots_dev.valid(): false=attn ring, true=mlp ring
+    bool                  open_verify     = false;
 };
 
 // Single-sequence causal K=4 short-conv (+ optional residual update) for packed multi-request prefill.
@@ -180,12 +183,16 @@ public:
                                               const AttnDecodeFusedDispatch& shared_tmpl,
                                               const DeviceView& slots_dev,
                                               uint32_t batch_size,
-                                              uint32_t max_pos_bucket) {
+                                              uint32_t max_pos_bucket,
+                                              uint32_t rows_per_slot = 1u,
+                                              bool open_verify = false) {
         (void)s;
         (void)shared_tmpl;
         (void)slots_dev;
         (void)batch_size;
         (void)max_pos_bucket;
+        (void)rows_per_slot;
+        (void)open_verify;
     }
 
     // Crisp seam for packed multi-request prefill attention (`N <= 16` heterogeneous prompts in one batch).
@@ -233,6 +240,9 @@ public:
 
 // Factory implemented in `src/kernels/registry.cpp` composing `MoeDispatcher` + `AttnDispatcher`.
 Status create_kernel_registry(HipDevice& device, std::unique_ptr<KernelRegistry>* out);
+Status create_kernel_registry(HipDevice& device,
+                              uint32_t max_chunk_rows,
+                              std::unique_ptr<KernelRegistry>* out);
 
 // Wire `KernelRegistry::launch_kv_ring_unroll` / `launch_kv_ring_reroll` into `KVCacheManager`.
 void wire_kv_ring_transfer_hooks(KVCacheManager& kv_mgr, KernelRegistry& kernels);
@@ -287,6 +297,8 @@ struct ForwardTraceStats {
     uint32_t packed_prefill_tokens     = 0;
     uint32_t dflash_draft_calls        = 0;
     uint32_t dflash_ingest_calls       = 0;
+    uint32_t dflash_batch_calls        = 0;
+    uint32_t dflash_batch_slots        = 0;
     uint32_t tree_compact_calls        = 0;
     std::array<uint32_t, 4> tap_visit_ids = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
 };
@@ -325,13 +337,14 @@ struct PackedPrefillOutcome {
 // Result of a speculative K+1 (or tree R) verify step.
 struct SpecStepOutcome {
     std::vector<int32_t> emitted_tokens;
-    uint32_t             draft_proposed = 0;
-    uint32_t             draft_accepted = 0;
-    bool                 used_suffix    = false;
-    bool                 used_dflash    = false;
-    bool                 used_tree      = false;
-    bool                 eos_hit        = false;
-    double               step_ms        = 0.0;
+    uint32_t             draft_proposed    = 0;
+    uint32_t             draft_accepted    = 0;
+    uint32_t             ring_rows_written = 0; // Exact GPU ring rows written (R_exec / plan.R)
+    bool                 used_suffix       = false;
+    bool                 used_dflash       = false;
+    bool                 used_tree         = false;
+    bool                 eos_hit           = false;
+    double               step_ms           = 0.0;
 };
 
 // Per-sequence descriptor for continuous batched multi-slot decode (`B = 1..16`).
@@ -352,10 +365,36 @@ struct DecodeBatchOutcome {
     double               step_ms = 0.0;
 };
 
+// Per-slot descriptor for continuous batched multi-slot QAT DFlash2 (`B = 2..16`) speculative decode.
+struct DFlashBatchItem {
+    SequenceKVState* slot               = nullptr;
+    int32_t          anchor_token       = 0;
+    uint32_t         pos0               = 0;
+    SamplingParams   sampling{};
+    const uint32_t*  grammar_mask_host  = nullptr;
+    size_t           grammar_mask_words = 0;
+    uint32_t         generated_so_far   = 0;
+};
+
+struct DFlashBatchOutcome {
+    std::vector<std::vector<int32_t>> emitted_tokens;
+    std::vector<uint32_t>             draft_proposed;
+    std::vector<uint32_t>             draft_accepted;
+    std::vector<bool>                 eos_hits;
+    uint32_t                          uniform_draft_k   = 0;
+    uint32_t                          ring_rows_written = 0; // Exact GPU ring rows written per slot (R_s)
+    double                            step_ms           = 0.0;
+};
+
 // Exact 48-visit `inkling2_loop` discrete-VRAM graph executor.
 class InklingGraph {
 public:
-    static constexpr uint32_t kMaxBatchDecode = 16u;
+    static constexpr uint32_t kMaxBatchDecode         = 16u;
+    static constexpr uint32_t kDefaultBatchDFlashMaxB = 1u;         // Default max B for batched DFlash2 (MAGNETO_BATCH_DFLASH_MAX_B; 1 = plain HipGraph for B>=2, 4/8/16 opt-in)
+    static constexpr uint32_t kDefaultMaxChunkRows    = 4224u;
+    static constexpr uint32_t kFallbackMaxChunkRows   = 2304u;
+    static constexpr uint64_t kMinKvHeadroomBytes     = 4ULL << 30; // Keep >= 4 GiB VRAM for KV slabs
+    static constexpr uint32_t kMaxBatchedDFlashRows   = 64u;        // B=16 x R_s=4 (K=3) or B=8 x R_s=6 (K=5)
 
     InklingGraph(const EngineConfig& cfg,
                  const DynamoWeightsVram& weights,
@@ -369,11 +408,28 @@ public:
     InklingGraph(const InklingGraph&) = delete;
     InklingGraph& operator=(const InklingGraph&) = delete;
 
-    // Exact pre-allocation byte budget for `DeviceArena` (auto-scales cleanly for prefill_chunk <= 2048).
-    static uint64_t required_arena_bytes(const ModelConfig& mcfg, const EngineConfig& cfg) noexcept;
+    // Exact pre-allocation byte budget for `DeviceArena` (auto-scales cleanly for prefill_chunk <= 4224).
+    static uint64_t required_arena_bytes(const ModelConfig& mcfg,
+                                         const EngineConfig& cfg,
+                                         uint32_t chunk_rows_override = 0u) noexcept;
 
     // Effective per-forward max chunk rows chosen from `cfg` / `MAGNETO_MAX_CHUNK_ROWS`.
     static uint32_t resolve_max_chunk_rows(const EngineConfig& cfg) noexcept;
+
+    // VRAM-aware chunk sizing: prefers `4224` when `>= 4 GiB` remains for KV slabs, falling back to `2304`.
+    static uint32_t resolve_max_chunk_rows_for_vram(const ModelConfig& mcfg,
+                                                    const EngineConfig& cfg,
+                                                    uint64_t free_vram_bytes,
+                                                    uint64_t reserved_extra_bytes = 0ULL) noexcept;
+
+    // Adaptive uniform draft length K for batched multi-slot DFlash2:
+    //   B = 2..4 (`R <= 16` zero-waste SIMT union): B=2->K=5, B=3->K=4, B=4->K=3
+    //   B = 5..16 (opt-in via MAGNETO_BATCH_DFLASH_MAX_B): B=5..8->K=5, B=9..12->K=4, B=13..16->K=3
+    static uint32_t choose_batch_dflash_k(uint32_t batch_size, uint32_t max_k_cap) noexcept;
+
+    // Max active batch size `B` routed to batched DFlash2 (`MAGNETO_BATCH_DFLASH_MAX_B`, default 1:
+    // 0 or 1 routes all B >= 2 to plain HipGraph `run_decode_batch`; set 4/8/16 to opt into batched DFlash2).
+    static uint32_t resolve_batch_dflash_max_b() noexcept;
 
     // Pre-allocates all activation views in `arena_` and small pinned staging rings in `device_`.
     Status init();
@@ -505,6 +561,17 @@ public:
                            SpecStepOutcome* out_outcome,
                            ForwardTraceStats* out_trace = nullptr);
 
+    // (c3) Multi-slot batched QAT `DFlash2` (`B = 2..16`) speculative step:
+    //      draft_batch -> ONE 48-visit batched target verify (`exact_rows = false`, `open_verify = true`) ->
+    //      batched lm_head -> per-slot verify/sample -> ONE feedback D2H -> commit_open ->
+    //      compact committed taps -> ingest_batch!
+    Status run_dflash_batch(const std::vector<DFlashBatchItem>& items,
+                            uint32_t max_k_cap,
+                            float step_tau,
+                            float cum_cut,
+                            DFlashBatchOutcome* out_outcome,
+                            ForwardTraceStats* out_trace = nullptr);
+
     // (d) Teacher-forced `prompt_logprobs` extraction (top-K + actual token after softcap-30).
     Status eval_prompt_logprobs(SequenceKVState& slot,
                                 const std::vector<int32_t>& prompt_tokens,
@@ -532,6 +599,7 @@ public:
     }
     void invalidate_graph_cache() {
         if (graph_cache_) graph_cache_->clear();
+        tree_graph_records_.clear();
     }
 
     uint32_t max_chunk_rows() const noexcept { return max_chunk_rows_; }
@@ -633,8 +701,9 @@ private:
     std::atomic<uint64_t>          rng_counter_{1};
     bool                           dflash_use_embed_norm_ = true;
 
-    uint32_t max_chunk_rows_         = 2048;
+    uint32_t max_chunk_rows_         = kDefaultMaxChunkRows;
     uint32_t max_plp_rows_           = 32;
+    uint32_t max_logits_rows_        = kMaxBatchedDFlashRows;
     uint64_t split_kv_bytes_         = 0;
     uint64_t scratch_deq_cap_        = 0;
     uint64_t step_ring_idx_          = 0;
@@ -643,6 +712,15 @@ private:
     uint64_t batch_slots_ring_idx_   = 0;
     uint32_t batch_slots_visits_     = 48;
     bool     initialized_            = false;
+
+    struct TreeGraphRecord {
+        uint32_t slot_index      = 0u;
+        uint32_t num_rows        = 0u;
+        uint32_t ignore_eos_mask = 0u;
+        int8_t   parent[16]{};
+        bool operator==(const TreeGraphRecord&) const noexcept = default;
+    };
+    std::unordered_map<HipGraphKey, TreeGraphRecord, HipGraphKeyHash> tree_graph_records_;
 
     // Static discrete-VRAM activation views carved from `arena_` (ZERO host_ptr!)
     DeviceView blocks_buf_;          // [4, T, D] BF16
@@ -661,10 +739,12 @@ private:
 
     // QAT DFlash2 device staging buffers (in `arena_`, zero runtime hipMalloc)
     DeviceView d_dflash_mask_embed_;   // [1, D] BF16 (precomputed at attach_dflash)
-    DeviceView d_dflash_anchor_embed_; // [1, D] BF16
-    DeviceView d_dflash_tok_tmp_;      // [1] I32
-    DeviceView d_draft_k_;             // [1] U32
+    DeviceView d_dflash_anchor_embed_; // [kMaxBatchDecode, D] BF16 (supports B=1..16 draft_batch)
+    DeviceView d_dflash_tok_tmp_;      // [16] I32
+    DeviceView d_draft_k_;             // [16] U32
     DeviceView d_win_lanes_;           // [16] U32
+    DeviceView d_batch_cand_ids_;      // [kMaxBatchDecode * kDFlashMaxDraft * 16] I32 (Mode B T>0)
+    DeviceView d_batch_cand_probs_;    // [kMaxBatchDecode * kDFlashMaxDraft * 16] F32 (Mode B T>0)
 
     DeviceView scratch_x_q_;         // [T, D] BF16
     DeviceView scratch_x_k_;         // [T, D] BF16

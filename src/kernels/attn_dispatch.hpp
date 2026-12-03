@@ -71,6 +71,8 @@ struct AttnDecodeBatchArgs {
     KVDtype              kv_dtype      = KVDtype::BF16;
     bool                 is_full_visit = false;
     bool                 exact_rows    = true;
+    uint32_t             rows_per_slot = 1u;    // 1..8 (stacked [B * rows_per_slot, ...], causal within each slot)
+    bool                 open_verify   = false; // Non-mutating open verify into KV ring margin / paged tail
 };
 
 struct SconvStaticBatchArgs {
@@ -92,6 +94,8 @@ struct SconvStaticBatchArgs {
     bool                 update_residual          = false;
     bool                 is_block_first           = false;
     float                cscale                   = 0.44721359549995793f; // 5^-0.5
+    uint32_t             rows_per_slot            = 1u;    // 1..8 (stacked [B * rows_per_slot, C])
+    bool                 open_verify              = false; // Non-mutating open verify write into conv ring margin
 };
 
 // ============================================================================

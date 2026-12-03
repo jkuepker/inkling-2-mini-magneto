@@ -631,6 +631,7 @@ struct BatchOutcome {
     double        agg_decode_tok_s     = 0.0;
     double        e2e_tok_s            = 0.0;
     SpecTelemetry spec{};
+    std::vector<std::vector<int32_t>> slot_token_ids;
     bool          ok                   = true;
     std::string   error;
 };
@@ -680,13 +681,16 @@ BatchOutcome run_batch_requests(magneto::Engine& engine,
         auto ttft_ms   = std::make_shared<std::atomic<double>>(0.0);
         auto gen_cnt   = std::make_shared<std::atomic<uint32_t>>(0);
         auto completed = std::make_shared<std::atomic<bool>>(false);
+        auto tok_buf   = std::make_shared<std::vector<int32_t>>();
+        tok_buf->reserve(sampling.max_tokens);
 
         const magneto::Status st = engine.submit(
             std::move(req),
-            [sync, prom, saw_first, ttft_ms, gen_cnt, completed](const magneto::TokenStreamEvent& ev) {
+            [sync, prom, saw_first, ttft_ms, gen_cnt, completed, tok_buf](const magneto::TokenStreamEvent& ev) {
                 const auto now = Clock::now();
                 if (!ev.token_ids.empty()) {
                     const uint32_t n_toks = static_cast<uint32_t>(ev.token_ids.size());
+                    tok_buf->insert(tok_buf->end(), ev.token_ids.begin(), ev.token_ids.end());
                     bool expected = false;
                     if (saw_first->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                         const double ms = std::chrono::duration<double, std::milli>(now - sync->t_submit).count();
@@ -714,6 +718,7 @@ BatchOutcome run_batch_requests(magneto::Engine& engine,
                         }
                         RunOutcome out;
                         out.metrics          = ev.metrics;
+                        out.token_ids        = std::move(*tok_buf);
                         out.total_ms         = std::chrono::duration<double, std::milli>(now - sync->t_submit).count();
                         out.ttft_ms          = saw_first->load(std::memory_order_relaxed)
                                                    ? ttft_ms->load(std::memory_order_relaxed)
@@ -744,11 +749,13 @@ BatchOutcome run_batch_requests(magneto::Engine& engine,
 
     double sum_ttft = 0.0, max_ttft = 0.0, sum_stream_dec = 0.0;
     uint64_t total_gen = 0, total_prop = 0, total_acc = 0, total_steps = 0;
+    bout.slot_token_ids.reserve(slots.size());
     for (auto& sl : slots) {
-        const RunOutcome r = sl.fut.get();
+        RunOutcome r = sl.fut.get();
         if (r.finish == magneto::FinishReason::Error) {
             bout.ok    = false;
             bout.error = r.error;
+            bout.slot_token_ids.emplace_back();
             continue;
         }
         sum_ttft       += r.ttft_ms;
@@ -758,6 +765,7 @@ BatchOutcome run_batch_requests(magneto::Engine& engine,
         total_prop     += r.metrics.spec_proposed;
         total_acc      += r.metrics.spec_accepted;
         total_steps    += r.metrics.spec_steps;
+        bout.slot_token_ids.push_back(std::move(r.token_ids));
     }
 
     const auto t_end = Clock::now();
@@ -1492,6 +1500,7 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                     return 5;
                 }
                 const bool is_warmup = (rep == 0u);
+                const auto bsnap = engine.metrics_snapshot();
                 std::cout << "batch=" << batch << " size=" << sz << " rep=" << rep
                           << (is_warmup ? " (warmup)" : "")
                           << " mean_ttft=" << std::fixed << std::setprecision(2) << bo.mean_ttft_ms << "ms"
@@ -1500,6 +1509,9 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                           << " stream_decode=" << std::setprecision(1) << bo.mean_stream_dec << "tok/s"
                           << " agg_decode=" << bo.agg_decode_tok_s << "tok/s"
                           << " e2e=" << bo.e2e_tok_s << "tok/s"
+                          << " accept_len=" << std::setprecision(2) << bo.spec.effective_tok_per_step
+                          << " hip_graph=" << bsnap.hip_graph_hits_total << "/"
+                          << (bsnap.hip_graph_hits_total + bsnap.hip_graph_misses_total)
                           << " spec_acc=" << bo.spec.spec_accepted << "/" << bo.spec.spec_proposed << "\n";
 
                 if (!is_warmup) {
@@ -1517,6 +1529,10 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                               << ",\"agg_decode_tok_s\":" << bo.agg_decode_tok_s
                               << ",\"e2e_tok_s\":" << bo.e2e_tok_s
                               << ",\"total_generated_tokens\":" << bo.total_gen
+                              << ",\"hip_graph_hits\":" << bsnap.hip_graph_hits_total
+                              << ",\"hip_graph_misses\":" << bsnap.hip_graph_misses_total
+                              << ",\"spec_proposed\":" << bo.spec.spec_proposed
+                              << ",\"spec_accepted\":" << bo.spec.spec_accepted
                               << ",\"effective_tok_per_step\":" << bo.spec.effective_tok_per_step << "}";
                 }
             }
@@ -1567,84 +1583,181 @@ int run_parity_check(magneto::Engine& engine, const BenchCli& cli, const PromptB
          << "  \"contexts\": [\n";
 
     bool first = true;
-    for (const uint32_t sz : cli.sizes) {
-        if (sz >= cli.engine_cfg.max_model_len) continue;
-        const auto prompt = pb.make_prompt(sz, cli.seed + static_cast<uint64_t>(sz) * 31ULL);
+    for (const uint32_t batch : cli.batches) {
+        for (const uint32_t sz : cli.sizes) {
+            if (sz >= cli.engine_cfg.max_model_len) continue;
 
-        // Pass A: T=0 plain decode (`spec=off`)
-        magneto::Status fst = engine.set_runtime_ab_flags(/*spec_enabled=*/false, use_hs, -1.0f);
-        if (!fst.ok()) {
-            std::cerr << "parity-check: set_runtime_ab_flags(off) failed: " << fst.message << "\n";
-            return 4;
-        }
-        const RunOutcome plain = run_sync_request(engine, req_id++, prompt, sp);
-        if (plain.finish == magneto::FinishReason::Error) {
-            std::cerr << "parity-check plain request failed (ctx=" << sz << "): " << plain.error << "\n";
-            return 5;
-        }
+            if (batch <= 1u) {
+                const auto prompt = pb.make_prompt(sz, cli.seed + static_cast<uint64_t>(sz) * 31ULL);
 
-        // Pass B: T=0 speculative decode (`spec=dflash` / `dflash-tree` / `cascade`)
-        fst = engine.set_runtime_ab_flags(/*spec_enabled=*/true, use_hs, -1.0f);
-        if (!fst.ok()) {
-            std::cerr << "parity-check: set_runtime_ab_flags(on) failed: " << fst.message << "\n";
-            return 4;
-        }
-        const RunOutcome spec = run_sync_request(engine, req_id++, prompt, sp);
-        if (spec.finish == magneto::FinishReason::Error) {
-            std::cerr << "parity-check spec request failed (ctx=" << sz << "): " << spec.error << "\n";
-            return 5;
-        }
+                // Pass A: T=0 plain decode (`spec=off`)
+                magneto::Status fst = engine.set_runtime_ab_flags(/*spec_enabled=*/false, use_hs, -1.0f);
+                if (!fst.ok()) {
+                    std::cerr << "parity-check: set_runtime_ab_flags(off) failed: " << fst.message << "\n";
+                    return 4;
+                }
+                const RunOutcome plain = run_sync_request(engine, req_id++, prompt, sp);
+                if (plain.finish == magneto::FinishReason::Error) {
+                    std::cerr << "parity-check plain request failed (ctx=" << sz << "): " << plain.error << "\n";
+                    return 5;
+                }
 
-        const size_t n_cmp = std::min(plain.token_ids.size(), spec.token_ids.size());
-        size_t matches = 0;
-        int64_t first_mismatch = -1;
-        for (size_t i = 0; i < n_cmp; ++i) {
-            if (plain.token_ids[i] == spec.token_ids[i]) {
-                ++matches;
-            } else if (first_mismatch < 0) {
-                first_mismatch = static_cast<int64_t>(i);
+                // Pass B: T=0 speculative decode (`spec=dflash` / `dflash-tree` / `cascade`)
+                fst = engine.set_runtime_ab_flags(/*spec_enabled=*/true, use_hs, -1.0f);
+                if (!fst.ok()) {
+                    std::cerr << "parity-check: set_runtime_ab_flags(on) failed: " << fst.message << "\n";
+                    return 4;
+                }
+                const RunOutcome spec = run_sync_request(engine, req_id++, prompt, sp);
+                if (spec.finish == magneto::FinishReason::Error) {
+                    std::cerr << "parity-check spec request failed (ctx=" << sz << "): " << spec.error << "\n";
+                    return 5;
+                }
+
+                const size_t n_cmp = std::min(plain.token_ids.size(), spec.token_ids.size());
+                size_t matches = 0;
+                int64_t first_mismatch = -1;
+                for (size_t i = 0; i < n_cmp; ++i) {
+                    if (plain.token_ids[i] == spec.token_ids[i]) {
+                        ++matches;
+                    } else if (first_mismatch < 0) {
+                        first_mismatch = static_cast<int64_t>(i);
+                    }
+                }
+                const bool ok = (plain.token_ids.size() == cli.gen_tokens) &&
+                                (spec.token_ids.size() == plain.token_ids.size()) &&
+                                (matches == plain.token_ids.size());
+                if (!ok) all_passed = false;
+
+                const SpecTelemetry st = compute_spec_telemetry(
+                    spec.metrics.spec_proposed, spec.metrics.spec_accepted, spec.metrics.spec_steps);
+                const double speedup = (plain.decode_tok_s > 0.0) ? (spec.decode_tok_s / plain.decode_tok_s) : 0.0;
+
+                std::cout << "PARITY batch=1 ctx=" << sz
+                          << " [" << (ok ? "PASS" : "FAIL") << "]"
+                          << " match=" << matches << "/" << plain.token_ids.size()
+                          << " plain=" << std::fixed << std::setprecision(1) << plain.decode_tok_s << "tok/s"
+                          << " spec=" << spec.decode_tok_s << "tok/s"
+                          << " speedup=" << std::setprecision(2) << speedup << "x"
+                          << " accept_len=" << st.effective_tok_per_step
+                          << " spec_acc=" << st.spec_accepted << "/" << st.spec_proposed;
+                if (!ok) {
+                    std::cout << " first_mismatch=" << first_mismatch;
+                    if (first_mismatch >= 0 && static_cast<size_t>(first_mismatch) < n_cmp) {
+                        std::cout << " (plain=" << plain.token_ids[static_cast<size_t>(first_mismatch)]
+                                  << " vs spec=" << spec.token_ids[static_cast<size_t>(first_mismatch)] << ")";
+                    }
+                }
+                std::cout << "\n";
+
+                if (!first) json << ",\n";
+                first = false;
+                json << "    {\"batch\":1,\"context\":" << sz
+                     << ",\"passed\":" << (ok ? "true" : "false")
+                     << ",\"matches\":" << matches
+                     << ",\"total\":" << plain.token_ids.size()
+                     << ",\"first_mismatch\":" << first_mismatch
+                     << ",\"plain_decode_tok_s\":" << plain.decode_tok_s
+                     << ",\"spec_decode_tok_s\":" << spec.decode_tok_s
+                     << ",\"speedup\":" << speedup
+                     << ",\"accept_len\":" << st.effective_tok_per_step
+                     << ",\"spec_proposed\":" << st.spec_proposed
+                     << ",\"spec_accepted\":" << st.spec_accepted
+                     << ",\"spec_steps\":" << st.spec_steps << "}";
+            } else {
+                // Multi-slot batched parity check (`c = 4 / 16`: batched `spec=off` vs batched `spec=dflash` at T=0)
+                std::vector<std::vector<int32_t>> prompts_a;
+                prompts_a.reserve(batch);
+                for (uint32_t s = 0u; s < batch; ++s) {
+                    prompts_a.push_back(pb.make_prompt(sz, cli.seed + static_cast<uint64_t>(sz) * 31ULL + s * 131ULL));
+                }
+                auto prompts_b = prompts_a;
+
+                magneto::Status fst = engine.set_runtime_ab_flags(/*spec_enabled=*/false, use_hs, -1.0f);
+                if (!fst.ok()) {
+                    std::cerr << "parity-check: set_runtime_ab_flags(off) failed: " << fst.message << "\n";
+                    return 4;
+                }
+                const BatchOutcome plain_b = run_batch_requests(engine, req_id, std::move(prompts_a), sp);
+                if (!plain_b.ok) {
+                    std::cerr << "parity-check plain batch failed (batch=" << batch << " ctx=" << sz
+                              << "): " << plain_b.error << "\n";
+                    return 5;
+                }
+
+                fst = engine.set_runtime_ab_flags(/*spec_enabled=*/true, use_hs, -1.0f);
+                if (!fst.ok()) {
+                    std::cerr << "parity-check: set_runtime_ab_flags(on) failed: " << fst.message << "\n";
+                    return 4;
+                }
+                const BatchOutcome spec_b = run_batch_requests(engine, req_id, std::move(prompts_b), sp);
+                if (!spec_b.ok) {
+                    std::cerr << "parity-check spec batch failed (batch=" << batch << " ctx=" << sz
+                              << "): " << spec_b.error << "\n";
+                    return 5;
+                }
+
+                size_t total_toks = 0u, total_matches = 0u, exact_slots = 0u;
+                int64_t first_mismatch_slot = -1;
+                int64_t first_mismatch_pos  = -1;
+                for (uint32_t s = 0u; s < batch; ++s) {
+                    const auto& pt = plain_b.slot_token_ids[s];
+                    const auto& st_toks = spec_b.slot_token_ids[s];
+                    const size_t n_cmp = std::min(pt.size(), st_toks.size());
+                    size_t sm = 0u;
+                    for (size_t i = 0u; i < n_cmp; ++i) {
+                        if (pt[i] == st_toks[i]) {
+                            ++sm;
+                        } else if (first_mismatch_slot < 0) {
+                            first_mismatch_slot = static_cast<int64_t>(s);
+                            first_mismatch_pos  = static_cast<int64_t>(i);
+                        }
+                    }
+                    total_toks    += pt.size();
+                    total_matches += sm;
+                    if (pt.size() == cli.gen_tokens && st_toks.size() == pt.size() && sm == pt.size()) {
+                        ++exact_slots;
+                    }
+                }
+                const bool ok = (exact_slots == batch);
+                if (!ok) all_passed = false;
+
+                const double speedup = (plain_b.agg_decode_tok_s > 0.0)
+                                           ? (spec_b.agg_decode_tok_s / plain_b.agg_decode_tok_s)
+                                           : 0.0;
+                std::cout << "PARITY batch=" << batch << " ctx=" << sz
+                          << " [" << (ok ? "PASS" : "FAIL") << "]"
+                          << " slots=" << exact_slots << "/" << batch
+                          << " match=" << total_matches << "/" << total_toks
+                          << " plain_agg=" << std::fixed << std::setprecision(1) << plain_b.agg_decode_tok_s << "tok/s"
+                          << " spec_agg=" << spec_b.agg_decode_tok_s << "tok/s"
+                          << " speedup=" << std::setprecision(2) << speedup << "x"
+                          << " accept_len=" << spec_b.spec.effective_tok_per_step
+                          << " spec_acc=" << spec_b.spec.spec_accepted << "/" << spec_b.spec.spec_proposed;
+                if (!ok && first_mismatch_slot >= 0) {
+                    std::cout << " first_mismatch=(slot=" << first_mismatch_slot
+                              << ",pos=" << first_mismatch_pos << ")";
+                }
+                std::cout << "\n";
+
+                if (!first) json << ",\n";
+                first = false;
+                json << "    {\"batch\":" << batch << ",\"context\":" << sz
+                     << ",\"passed\":" << (ok ? "true" : "false")
+                     << ",\"exact_slots\":" << exact_slots
+                     << ",\"matches\":" << total_matches
+                     << ",\"total\":" << total_toks
+                     << ",\"first_mismatch_slot\":" << first_mismatch_slot
+                     << ",\"first_mismatch\":" << first_mismatch_pos
+                     << ",\"plain_agg_decode_tok_s\":" << plain_b.agg_decode_tok_s
+                     << ",\"spec_agg_decode_tok_s\":" << spec_b.agg_decode_tok_s
+                     << ",\"speedup\":" << speedup
+                     << ",\"accept_len\":" << spec_b.spec.effective_tok_per_step
+                     << ",\"spec_proposed\":" << spec_b.spec.spec_proposed
+                     << ",\"spec_accepted\":" << spec_b.spec.spec_accepted
+                     << ",\"spec_steps\":" << spec_b.spec.spec_steps << "}";
             }
         }
-        const bool ok = (plain.token_ids.size() == cli.gen_tokens) &&
-                        (spec.token_ids.size() == plain.token_ids.size()) &&
-                        (matches == plain.token_ids.size());
-        if (!ok) all_passed = false;
-
-        const SpecTelemetry st = compute_spec_telemetry(
-            spec.metrics.spec_proposed, spec.metrics.spec_accepted, spec.metrics.spec_steps);
-        const double speedup = (plain.decode_tok_s > 0.0) ? (spec.decode_tok_s / plain.decode_tok_s) : 0.0;
-
-        std::cout << "PARITY ctx=" << sz
-                  << " [" << (ok ? "PASS" : "FAIL") << "]"
-                  << " match=" << matches << "/" << plain.token_ids.size()
-                  << " plain=" << std::fixed << std::setprecision(1) << plain.decode_tok_s << "tok/s"
-                  << " spec=" << spec.decode_tok_s << "tok/s"
-                  << " speedup=" << std::setprecision(2) << speedup << "x"
-                  << " accept_len=" << st.effective_tok_per_step
-                  << " spec_acc=" << st.spec_accepted << "/" << st.spec_proposed;
-        if (!ok) {
-            std::cout << " first_mismatch=" << first_mismatch;
-            if (first_mismatch >= 0 && static_cast<size_t>(first_mismatch) < n_cmp) {
-                std::cout << " (plain=" << plain.token_ids[static_cast<size_t>(first_mismatch)]
-                          << " vs spec=" << spec.token_ids[static_cast<size_t>(first_mismatch)] << ")";
-            }
-        }
-        std::cout << "\n";
-
-        if (!first) json << ",\n";
-        first = false;
-        json << "    {\"context\":" << sz
-             << ",\"passed\":" << (ok ? "true" : "false")
-             << ",\"matches\":" << matches
-             << ",\"total\":" << plain.token_ids.size()
-             << ",\"first_mismatch\":" << first_mismatch
-             << ",\"plain_decode_tok_s\":" << plain.decode_tok_s
-             << ",\"spec_decode_tok_s\":" << spec.decode_tok_s
-             << ",\"speedup\":" << speedup
-             << ",\"accept_len\":" << st.effective_tok_per_step
-             << ",\"spec_proposed\":" << st.spec_proposed
-             << ",\"spec_accepted\":" << st.spec_accepted
-             << ",\"spec_steps\":" << st.spec_steps << "}";
     }
 
     json << "\n  ],\n  \"passed\": " << (all_passed ? "true" : "false") << "\n}\n";

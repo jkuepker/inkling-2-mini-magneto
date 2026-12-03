@@ -14,6 +14,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -29,6 +30,30 @@ namespace {
 
 constexpr double kDefaultEffort = 0.9;
 constexpr double kMaxEffort     = 0.99;
+
+// Reusable thread-local padded buffer for simdjson::padded_string_view (zero heap allocs after warmup).
+inline simdjson::padded_string_view make_tls_padded_view(std::string_view src) {
+    thread_local std::string buf;
+    const size_t n = src.size();
+    const size_t total = n + simdjson::SIMDJSON_PADDING;
+    if (buf.size() < total) {
+        buf.resize(total);
+    }
+    if (n > 0) {
+        std::memcpy(buf.data(), src.data(), n);
+    }
+    std::memset(buf.data() + n, 0, simdjson::SIMDJSON_PADDING);
+    return simdjson::padded_string_view(buf.data(), n, buf.size());
+}
+
+// Lookup table: 1 iff byte is printable ASCII that needs no JSON escaping (0x20..0x7F except '"' and '\\').
+constexpr std::array<uint8_t, 256> kJsonSafeAscii = []() {
+    std::array<uint8_t, 256> t{};
+    for (size_t c = 0x20u; c < 0x80u; ++c) {
+        t[c] = (c == '"' || c == '\\') ? 0u : 1u;
+    }
+    return t;
+}();
 
 std::string_view trim_ascii(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
@@ -274,54 +299,95 @@ std::string format_python_float(double val) {
 }
 
 std::string sanitize_utf8(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
+    const size_t n = s.size();
+    if (n == 0) return {};
+    const char* const ptr = s.data();
+
+    // Fast path: 8-byte SWAR scan for pure ASCII (covers >99% of token pieces and prompts).
     size_t i = 0;
-    while (i < s.size()) {
-        size_t len = valid_utf8_len(s, i);
+    while (i + 8 <= n) {
+        uint64_t w = 0;
+        std::memcpy(&w, ptr + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0ULL) break;
+        i += 8;
+    }
+    while (i < n && static_cast<uint8_t>(ptr[i]) < 0x80u) {
+        ++i;
+    }
+    if (i == n) {
+        return std::string(ptr, n);
+    }
+
+    std::string out;
+    out.reserve(n + 8);
+    if (i > 0) {
+        out.append(ptr, i);
+    }
+    size_t run_start = i;
+    while (i < n) {
+        const size_t len = valid_utf8_len(s, i);
         if (len > 0) {
-            out.append(s.data() + i, len);
             i += len;
         } else {
+            if (i > run_start) {
+                out.append(ptr + run_start, i - run_start);
+            }
             out.append("\xEF\xBF\xBD", 3);
             ++i;
+            run_start = i;
         }
+    }
+    if (i > run_start) {
+        out.append(ptr + run_start, i - run_start);
     }
     return out;
 }
 
 void append_json_string(std::string_view s, std::string* out) {
     static constexpr char kHex[] = "0123456789abcdef";
+    const size_t n = s.size();
+    const char* const ptr = s.data();
+    out->reserve(out->size() + n + 2);
     out->push_back('"');
     size_t i = 0;
-    const size_t n = s.size();
     while (i < n) {
-        const uint8_t b = static_cast<uint8_t>(s[i]);
+        // Bulk-copy contiguous runs of safe ASCII characters in one memcpy.
+        const size_t run_start = i;
+        while (i < n && kJsonSafeAscii[static_cast<uint8_t>(ptr[i])]) {
+            ++i;
+        }
+        if (i > run_start) {
+            out->append(ptr + run_start, i - run_start);
+            if (i == n) break;
+        }
+        const uint8_t b = static_cast<uint8_t>(ptr[i]);
         if (b < 0x80u) {
             switch (b) {
-                case '"':  out->append("\\\""); break;
-                case '\\': out->append("\\\\"); break;
-                case '\b': out->append("\\b");  break;
-                case '\f': out->append("\\f");  break;
-                case '\n': out->append("\\n");  break;
-                case '\r': out->append("\\r");  break;
-                case '\t': out->append("\\t");  break;
-                default:
-                    if (b < 0x20u) {
-                        out->append("\\u00");
-                        out->push_back(kHex[(b >> 4) & 0xFu]);
-                        out->push_back(kHex[b & 0xFu]);
-                    } else {
-                        out->push_back(static_cast<char>(b));
-                    }
+                case '"':  out->append("\\\"", 2); break;
+                case '\\': out->append("\\\\", 2); break;
+                case '\b': out->append("\\b", 2);  break;
+                case '\f': out->append("\\f", 2);  break;
+                case '\n': out->append("\\n", 2);  break;
+                case '\r': out->append("\\r", 2);  break;
+                case '\t': out->append("\\t", 2);  break;
+                default: {
+                    char esc[6] = {'\\', 'u', '0', '0', kHex[(b >> 4) & 0xFu], kHex[b & 0xFu]};
+                    out->append(esc, 6);
                     break;
+                }
             }
             ++i;
         } else {
+            const size_t u_start = i;
             size_t len = valid_utf8_len(s, i);
             if (len > 0) {
-                out->append(s.data() + i, len);
                 i += len;
+                while (i < n && static_cast<uint8_t>(ptr[i]) >= 0x80u) {
+                    const size_t nl = valid_utf8_len(s, i);
+                    if (nl == 0) break;
+                    i += nl;
+                }
+                out->append(ptr + u_start, i - u_start);
             } else {
                 out->append("\xEF\xBF\xBD", 3);
                 ++i;
@@ -338,7 +404,7 @@ Status canonicalize_json(std::string_view raw_json,
         return Status::Err(ErrorCode::InvalidArgument, "out_json is null");
     }
     thread_local simdjson::dom::parser parser;
-    simdjson::padded_string padded(raw_json.data(), raw_json.size());
+    simdjson::padded_string_view padded = make_tls_padded_view(raw_json);
     simdjson::dom::element el;
     auto err = parser.parse(padded).get(el);
     if (err) {
@@ -346,6 +412,7 @@ Status canonicalize_json(std::string_view raw_json,
                            "Invalid JSON: " + std::string(simdjson::error_message(err)));
     }
     out_json->clear();
+    out_json->reserve(raw_json.size());
     serialize_dom_element(el, sort_keys_recursive, out_json);
     return Status::Ok();
 }
@@ -361,7 +428,7 @@ Status canonicalize_tool_args_json(std::string_view raw_json,
         return Status::Ok();
     }
     thread_local simdjson::dom::parser parser;
-    simdjson::padded_string padded(trimmed.data(), trimmed.size());
+    simdjson::padded_string_view padded = make_tls_padded_view(trimmed);
     simdjson::dom::element el;
     auto err = parser.parse(padded).get(el);
     if (err) {
@@ -382,6 +449,7 @@ Status canonicalize_tool_args_json(std::string_view raw_json,
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
     out_json->clear();
+    out_json->reserve(trimmed.size());
     out_json->push_back('{');
     for (size_t i = 0; i < entries.size(); ++i) {
         if (i > 0) out_json->push_back(',');
@@ -408,8 +476,18 @@ Status render_chat_template_impl(const std::vector<ChatMessage>& messages,
         "<|message_system|><|content_text|>Thinking effort level: " +
         format_effort_string(effort_num) + "<|end_message|>";
 
+    size_t est_bytes = effort_block.size() + 64u;
+    for (const auto& t : opts.tools) {
+        est_bytes += t.name.size() + t.description.size() + t.parameters_json.size() + 64u;
+    }
+    for (const auto& m : messages) {
+        est_bytes += m.content.size() + m.reasoning_content.size() + m.name.size() + 96u;
+        for (const auto& tc : m.tool_calls) {
+            est_bytes += tc.name.size() + tc.arguments_json.size() + 96u;
+        }
+    }
     std::string out;
-    out.reserve(512);
+    out.reserve(est_bytes);
 
     // 1. Optional tool declarations block (always first).
     if (!opts.tools.empty()) {
@@ -506,8 +584,19 @@ Status encode_chat_messages(const Tokenizer& tokenizer,
     Status st = resolve_effort_value(opts, &effort_num);
     if (!st.ok()) return st;
 
+    size_t est_bytes = 64u;
+    for (const auto& t : opts.tools) {
+        est_bytes += t.name.size() + t.description.size() + t.parameters_json.size() + 32u;
+    }
+    for (const auto& m : messages) {
+        est_bytes += m.content.size() + m.reasoning_content.size() + m.name.size();
+        for (const auto& tc : m.tool_calls) {
+            est_bytes += tc.name.size() + tc.arguments_json.size() + 32u;
+        }
+    }
     out_ids->clear();
-    std::vector<int32_t> tmp;
+    out_ids->reserve(est_bytes / 3u + messages.size() * 6u + 32u);
+    thread_local std::vector<int32_t> tmp;
 
     auto append_text = [&](std::string_view text) -> Status {
         if (text.empty()) return Status::Ok();

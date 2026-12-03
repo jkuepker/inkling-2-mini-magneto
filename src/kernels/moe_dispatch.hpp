@@ -106,7 +106,7 @@ private:
     // Pre-allocated discrete VRAM scratch slabs (allocated once in `init()`, zero runtime hipMalloc):
     DeviceBuffer screen_logits_buf_; // [200058] F32 (~0.76 MiB) for HeadScreen
     DeviceBuffer aux_buf_;           // 6 MiB: union ring + HeadScreen ws + SIMT y_pair/x_rot + prefill meta + EXL3 Split-K
-    DeviceBuffer deq_scratch_buf_;   // 144 MiB: single-pass T=2048 grouped WMMA prefill (NVFP4/MXFP8/EXL3) / dequant scratch
+    DeviceBuffer deq_scratch_buf_;   // 264 MiB: single-pass T<=4224 grouped WMMA prefill (NVFP4/MXFP8/EXL3) / dequant scratch
     DeviceBuffer dummy_buf_;         // 256 B zeroed device buffer for optional bindings
 };
 

@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -255,7 +256,9 @@ const std::vector<std::string>& roundtrip_samples() {
         "A\xE3\x81\x82""B A\xCC\x81""B !\xCC\x81""B \xCC\x81!",
         "   \n\n\t   foo   bar   \r\n  ",
         " !!\n/!foo  \r\n\r\n  ",
-        std::string(200, 'a') + " " + std::string(150, '9'),
+        " 's 't 're 've 'm 'll 'd  123\xD9\xA1  hello\xC3\xA9  !\xC3\xA9  \xC2\xA0  \r\n\t ",
+        "template <typename T> bool lt(T a, T b) { return a < b && b <= 1024; } <|not_a_special|> <",
+        std::string(33, 'a') + " " + std::string(64, 'b') + " " + std::string(200, 'a') + " " + std::string(150, '9'),
     };
     return kSamples;
 }
@@ -298,6 +301,18 @@ void test_bpe_roundtrip_and_specials(const magneto::Tokenizer& tok,
         CHECK_EQ(tok.decode(enc.data(), enc.size(), false), s);
     }
 
+    // Special-token scanning with dense '<' / '<|' false positives in C++/math + real specials
+    {
+        const std::string mixed_special =
+            "for (int i = 0; i < n && x <| 42; ++i) <|message_user|><|content_text|>a < b < c<|end_message|><|bad|>";
+        std::vector<int32_t> sp_ids;
+        CHECK(tok.encode(mixed_special, true, &sp_ids).ok());
+        CHECK_EQ(static_cast<size_t>(std::count(sp_ids.begin(), sp_ids.end(), magneto::kTokMsgUser)), 1u);
+        CHECK_EQ(static_cast<size_t>(std::count(sp_ids.begin(), sp_ids.end(), magneto::kTokContentText)), 1u);
+        CHECK_EQ(static_cast<size_t>(std::count(sp_ids.begin(), sp_ids.end(), magneto::kTokEndMessage)), 1u);
+        CHECK_EQ(tok.decode(sp_ids.data(), sp_ids.size(), false), mixed_special);
+    }
+
     // Fallback tokenizer.json loader must match tiktoken/tokenizer.model IDs 100%
     if (!json_fallback_path.empty() && std::filesystem::exists(json_fallback_path)) {
         std::unique_ptr<magneto::Tokenizer> jtok;
@@ -310,6 +325,90 @@ void test_bpe_roundtrip_and_specials(const magneto::Tokenizer& tok,
             CHECK(jtok->encode(s, false, &b).ok());
             CHECK(a == b);
         }
+    }
+}
+
+void test_concurrent_and_speed_regression(const magneto::Tokenizer& tok,
+                                          const char* label,
+                                          bool is_real_vocab) {
+    fmt::print("[TEST] Concurrent bit-exactness (c=16) & 4K/16K encode speed ({})...\n", label);
+
+    // Build varied 4K- and 16K-token-equivalent English + code + math + long-piece prompts.
+    static const char* kBlocks[] = {
+        "Discrete-VRAM inference cleanly separates host tokenization from GPU compute across long contexts. ",
+        "template <typename T> inline uint64_t mix(T x) { return (x < 1024) ? (x * 31u + 7u) : (x ^ 0x55aa); }\n",
+        "Theorem 42: For 0 < eps < 1/2, |S_n - pi^2/6| < 1/n; I'm sure you're testing we've/they'll/it's!\n",
+        "supercalifragilisticexpialidocious_0123456789abcdef_ABCDEFGHIJKLMNOPQRSTUVWXYZ_long_bpe_piece_test ",
+    };
+
+    auto make_prompt = [](size_t approx_bytes) {
+        std::string s;
+        s.reserve(approx_bytes + 256);
+        size_t i = 0;
+        while (s.size() < approx_bytes) {
+            s.append(kBlocks[i % 4]);
+            s.append(fmt::format(" [id={} val={}] ", i, (i * 97) % 10000));
+            ++i;
+        }
+        return s;
+    };
+
+    const std::string text_4k  = make_prompt(16000);
+    const std::string text_16k = make_prompt(64000);
+
+    std::vector<int32_t> golden_4k, golden_16k;
+    CHECK(tok.encode(text_4k, false, &golden_4k).ok());
+    CHECK(tok.encode(text_16k, false, &golden_16k).ok());
+    CHECK_EQ(tok.decode(golden_4k.data(), golden_4k.size(), false), text_4k);
+    CHECK_EQ(tok.decode(golden_16k.data(), golden_16k.size(), false), text_16k);
+
+    // Verify 16 concurrent threads produce 100% bit-identical token IDs (tests TLS piece cache & scratch).
+    std::vector<std::thread> threads;
+    threads.reserve(16);
+    std::vector<int> thread_ok(16, 0);
+    for (int t = 0; t < 16; ++t) {
+        threads.emplace_back([&, t]() {
+            std::vector<int32_t> out4, out16;
+            const bool ok4  = tok.encode(text_4k, false, &out4).ok() && (out4 == golden_4k);
+            const bool ok16 = tok.encode(text_16k, false, &out16).ok() && (out16 == golden_16k);
+            thread_ok[static_cast<size_t>(t)] = (ok4 && ok16) ? 1 : 0;
+        });
+    }
+    for (auto& th : threads) th.join();
+    for (int t = 0; t < 16; ++t) {
+        CHECK_EQ(thread_ok[static_cast<size_t>(t)], 1);
+    }
+
+    // Timing regression check on 4K and 16K prompts (median of 5 runs).
+    auto measure_ms = [&](std::string_view txt, bool allow_sp) {
+        std::vector<double> samples;
+        std::vector<int32_t> out;
+        for (int r = 0; r < 5; ++r) {
+            auto t0 = std::chrono::steady_clock::now();
+            (void)tok.encode(txt, allow_sp, &out);
+            samples.push_back(std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count());
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double ms_4k       = measure_ms(text_4k, false);
+    const double ms_16k      = measure_ms(text_16k, false);
+    const double ms_16k_spec = measure_ms(text_16k, true);
+    fmt::print("  [perf:{}] 4K ({} B -> {} tok): {:.3f} ms | 16K ({} B -> {} tok): {:.3f} ms (allow_special={:.3f} ms)\n",
+               label, text_4k.size(), golden_4k.size(), ms_4k,
+               text_16k.size(), golden_16k.size(), ms_16k, ms_16k_spec);
+
+    // Generous regression guardrails (actual Release latency is ~0.05-0.35 ms) to catch O(N^2) regressions.
+    if (is_real_vocab) {
+        CHECK(ms_4k < 5.0);
+        CHECK(ms_16k < 20.0);
+        CHECK(ms_16k_spec < 25.0);
+    } else {
+        CHECK(ms_4k < 25.0);
+        CHECK(ms_16k < 100.0);
     }
 }
 
@@ -638,6 +737,7 @@ int main() {
             return 1;
         }
         test_bpe_roundtrip_and_specials(*tok, (synth.dir / "tokenizer.json").string(), "synthetic");
+        test_concurrent_and_speed_regression(*tok, "synthetic", /*is_real_vocab=*/false);
         test_chat_template(*tok);
         test_reasoning_parser(*tok);
         test_json_grammar(*tok);
@@ -654,6 +754,7 @@ int main() {
             return 1;
         }
         test_bpe_roundtrip_and_specials(*real_tok, real_dir + "/tokenizer.json", "real-inkling-2-mini");
+        test_concurrent_and_speed_regression(*real_tok, "real-inkling-2-mini", /*is_real_vocab=*/true);
         test_chat_template(*real_tok);
         test_reasoning_parser(*real_tok);
         test_json_grammar(*real_tok);

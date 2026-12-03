@@ -7,6 +7,30 @@
 
 namespace magneto::cache {
 
+namespace {
+
+// Guard against snapshotting uninitialized/stale `dflash_kv_rings` (e.g., when spec=off,
+// desynced, or resumed from a non-DFlash prefix): temporarily masks `dflash_kv_rings` so
+// `capture_leaf_ring_snapshot` skips the 41 MiB DFlash2 copy and leaves `kDraftStateDFlash2` unset.
+Status capture_prompt_snapshot_guarded(KVCacheManager& kv_mgr,
+                                       SequenceKVState& slot,
+                                       HipStream& stream,
+                                       const int32_t* token_ids,
+                                       uint32_t prompt_len,
+                                       bool dflash_state_valid) {
+    const DeviceView saved_df = slot.dflash_kv_rings;
+    if (!dflash_state_valid) {
+        slot.dflash_kv_rings = DeviceView{};
+    }
+    Status st = kv_mgr.capture_prompt_snapshot(slot, stream, token_ids, prompt_len);
+    if (!dflash_state_valid) {
+        slot.dflash_kv_rings = saved_df;
+    }
+    return st;
+}
+
+} // namespace
+
 ContinuousBatchScheduler::ContinuousBatchScheduler(const EngineConfig& cfg,
                                                    KVCacheManager& kv_mgr,
                                                    HipStream& stream)
@@ -16,6 +40,16 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(const EngineConfig& cfg,
     for (uint32_t i = 0; i < max_seqs; ++i) {
         slots_[i].slot_id = i;
     }
+}
+
+void ContinuousBatchScheduler::set_max_chunk_rows(uint32_t max_chunk_rows) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    max_chunk_rows_override_ = max_chunk_rows;
+}
+
+uint32_t ContinuousBatchScheduler::max_chunk_rows() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    return (max_chunk_rows_override_ > 0u) ? max_chunk_rows_override_ : cfg_.prefill_chunk;
 }
 
 Status ContinuousBatchScheduler::enqueue(GenerationRequest req, TokenCallback on_event) {
@@ -106,9 +140,14 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
                 s.seq_id         = seq_id;
                 s.req            = std::move(we.req);
                 s.on_event       = std::move(we.on_event);
-                s.kv_slot        = kv_slot;
-                s.prefill_cursor = match.matched_tokens;
-                s.last_token     = s.req.prompt_tokens.back();
+                s.kv_slot                    = kv_slot;
+                s.prefill_cursor             = match.matched_tokens;
+                s.last_token                 = s.req.prompt_tokens.back();
+                s.has_restored_dflash_state  = match.has_draft_state;
+                s.dflash_state_valid         = false;
+                s.pending_snapshot           = false;
+                s.decode_steps_since_prefill = 0u;
+                s.max_ring_offset            = 0u;
                 s.generated_tokens.clear();
                 s.metrics                   = RequestMetrics{};
                 s.metrics.prompt_tokens     = prompt_len;
@@ -166,9 +205,15 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
             out_plan->decode_tasks.push_back(dt);
         }
 
-        // 4. Schedule chunked prefill tasks
-        const bool     is_busy = !out_plan->decode_tasks.empty();
-        const uint32_t max_chunk_per_slot = std::max<uint32_t>(1u, is_busy ? cfg_.busy_chunk : cfg_.prefill_chunk);
+        // 4. Schedule chunked prefill tasks (with small-tail absorption & balanced even splitting).
+        // Under `--strict-rows-exact`, keep chunk sizes invariant to peer decode state so concurrent
+        // parity checks never split the same prompt differently between `plain` and `spec` passes.
+        const bool     is_busy = !out_plan->decode_tasks.empty() && !cfg_.strict_rows_exact;
+        const uint32_t eff_prefill_chunk =
+            std::max<uint32_t>(1u, (max_chunk_rows_override_ > 0u) ? max_chunk_rows_override_ : cfg_.prefill_chunk);
+        const uint32_t eff_busy_chunk =
+            std::max<uint32_t>(1u, std::min<uint32_t>(cfg_.busy_chunk, eff_prefill_chunk));
+        const uint32_t max_chunk_per_slot = is_busy ? eff_busy_chunk : eff_prefill_chunk;
         uint32_t       remaining_busy_budget = is_busy ? max_chunk_per_slot : UINT32_MAX;
 
         for (auto& s : slots_) {
@@ -179,7 +224,18 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
             uint32_t rem = (prompt_len > s.prefill_cursor) ? (prompt_len - s.prefill_cursor) : 0u;
             if (rem == 0) continue;
 
-            uint32_t chunk = std::min({rem, max_chunk_per_slot, remaining_busy_budget});
+            const uint32_t cap = std::min<uint32_t>(max_chunk_per_slot, remaining_busy_budget);
+            uint32_t chunk = rem;
+            if (rem > cap) {
+                if (!is_busy && cap >= 256u) {
+                    // Evenly balance multi-chunk prefills across the minimal number of passes
+                    // (e.g., 16426 @ 4224 -> 4 even passes of 4107/4107/4106/4106; zero tiny-tail cliff!).
+                    const uint32_t n_chunks = (rem + cap - 1u) / cap;
+                    chunk = (rem + n_chunks - 1u) / n_chunks;
+                } else {
+                    chunk = cap;
+                }
+            }
             // Ensure we don't leave a remainder in [1, kMinPrefillPassRows - 1] on non-final chunk
             if (rem > chunk && (rem - chunk) < kMinPrefillPassRows) {
                 if (chunk > kMinPrefillPassRows) {
@@ -204,15 +260,16 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
             }
 
             PrefillTask pt{};
-            pt.slot_id        = s.slot_id;
-            pt.seq_id         = s.seq_id;
-            pt.request_id     = s.req.request_id;
-            pt.kv_slot        = s.kv_slot;
-            pt.token_ids      = s.req.prompt_tokens.data();
-            pt.prompt_len     = prompt_len;
-            pt.chunk_start    = s.prefill_cursor;
-            pt.chunk_tokens   = chunk;
-            pt.is_final_chunk = ((s.prefill_cursor + chunk) == prompt_len);
+            pt.slot_id                   = s.slot_id;
+            pt.seq_id                    = s.seq_id;
+            pt.request_id                = s.req.request_id;
+            pt.kv_slot                   = s.kv_slot;
+            pt.token_ids                 = s.req.prompt_tokens.data();
+            pt.prompt_len                = prompt_len;
+            pt.chunk_start               = s.prefill_cursor;
+            pt.chunk_tokens              = chunk;
+            pt.is_final_chunk            = ((s.prefill_cursor + chunk) == prompt_len);
+            pt.has_restored_dflash_state = s.has_restored_dflash_state;
             out_plan->prefill_tasks.push_back(pt);
 
             if (is_busy) {
@@ -231,7 +288,8 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
 
 Status ContinuousBatchScheduler::complete_prefill_chunk(uint32_t slot_id,
                                                         uint32_t chunk_tokens,
-                                                        int32_t first_sampled_token) {
+                                                        int32_t first_sampled_token,
+                                                        bool dflash_state_valid) {
     bool finished_prefill = false;
     TokenCallback zero_max_cb;
     TokenStreamEvent zero_max_ev{};
@@ -253,10 +311,13 @@ Status ContinuousBatchScheduler::complete_prefill_chunk(uint32_t slot_id,
             s.metrics.prompt_ms = std::chrono::duration<double, std::milli>(
                 s.t_prefill_done - s.t_admit).count();
 
-            if (cfg_.enable_prefix_cache) {
-                (void)kv_mgr_.capture_prompt_snapshot(
-                    *s.kv_slot, stream_, s.req.prompt_tokens.data(), prompt_len);
-            }
+            // Defer prompt-boundary Ring Snapshot past Decode Step 1+ (removing +21..31 ms from
+            // chat TTFT while `kRingMargin = 16` keeps `[prompt_len - 1024 .. prompt_len)` intact;
+            // short `max_tokens <= 2` / early-EOS requests still capture before `release_slot`!).
+            s.dflash_state_valid         = dflash_state_valid;
+            s.pending_snapshot           = cfg_.enable_prefix_cache;
+            s.decode_steps_since_prefill = 0u;
+            s.max_ring_offset            = 0u;
 
             s.phase = SeqPhase::Decoding;
             finished_prefill = true;
@@ -286,13 +347,18 @@ Status ContinuousBatchScheduler::commit_decode_tokens(uint32_t slot_id,
                                                       uint32_t num_tokens,
                                                       uint32_t spec_proposed,
                                                       uint32_t spec_accepted,
-                                                      bool from_suffix_automaton) {
+                                                      bool from_suffix_automaton,
+                                                      uint32_t ring_rows_written) {
     if (accepted_tokens == nullptr || num_tokens == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "commit_decode_tokens: empty token burst");
     }
 
     TokenCallback cb_to_call;
     TokenStreamEvent ev{};
+    SequenceKVState* deferred_snap_slot         = nullptr;
+    const int32_t*   deferred_snap_tokens       = nullptr;
+    uint32_t         deferred_snap_len          = 0u;
+    bool             deferred_snap_dflash_valid = false;
 
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -302,6 +368,7 @@ Status ContinuousBatchScheduler::commit_decode_tokens(uint32_t slot_id,
         }
 
         ActiveSlot& s = slots_[slot_id];
+        const uint32_t prev_completion_tokens = s.metrics.completion_tokens;
 
         if (spec_proposed > 0) {
             s.metrics.spec_proposed += spec_proposed;
@@ -348,6 +415,22 @@ Status ContinuousBatchScheduler::commit_decode_tokens(uint32_t slot_id,
             }
         }
 
+        // Track KV ring margin consumption across decode/verify steps so deferred prompt snapshot
+        // ALWAYS runs strictly within `kRingMargin = 16` after visible tokens are emitted.
+        if (prev_completion_tokens >= 1u) {
+            const uint32_t prev_kv_len = s.metrics.prompt_tokens + (prev_completion_tokens - 1u);
+            s.decode_steps_since_prefill += 1u;
+            uint32_t step_ring_rows = num_tokens;
+            if (ring_rows_written > 0u) {
+                step_ring_rows = std::max<uint32_t>(ring_rows_written, num_tokens);
+            } else if (spec_proposed > 0u) {
+                step_ring_rows = spec_proposed + 1u;
+            }
+            const uint32_t prev_off =
+                (prev_kv_len >= s.metrics.prompt_tokens) ? (prev_kv_len - s.metrics.prompt_tokens) : 0u;
+            s.max_ring_offset = std::max<uint32_t>(s.max_ring_offset, prev_off + step_ring_rows);
+        }
+
         // The most recently sampled completion token (`s.last_token`) has been emitted to the
         // client but NOT forwarded into KV yet; tokens `[0 .. P + completion_tokens - 2]` are in KV.
         uint32_t expected_kv_len = s.metrics.prompt_tokens +
@@ -367,11 +450,40 @@ Status ContinuousBatchScheduler::commit_decode_tokens(uint32_t slot_id,
             ev.metrics = s.metrics;
             cb_to_call = std::move(s.on_event);
             finish_slot_locked(s, finish);
+        } else if (s.pending_snapshot && prev_completion_tokens >= 1u &&
+                   s.kv_slot != nullptr && !s.req.prompt_tokens.empty()) {
+            const uint32_t committed_after_prompt =
+                (expected_kv_len > s.metrics.prompt_tokens)
+                    ? (expected_kv_len - s.metrics.prompt_tokens)
+                    : 0u;
+            const uint32_t next_max_r =
+                (cfg_.spec.mode == SpecMode::DFlash2Tree)
+                    ? std::clamp<uint32_t>(cfg_.spec.max_tree_rows, 8u, 16u)
+                    : ((cfg_.spec.mode == SpecMode::Off) ? 1u : 8u);
+            const bool trigger_deferred =
+                (s.decode_steps_since_prefill >= 3u) ||
+                (s.max_ring_offset >= 8u) ||
+                ((committed_after_prompt + next_max_r) > kRingMargin);
+            if (trigger_deferred) {
+                s.pending_snapshot = false;
+                if (s.max_ring_offset <= kRingMargin) {
+                    deferred_snap_slot         = s.kv_slot;
+                    deferred_snap_tokens       = s.req.prompt_tokens.data();
+                    deferred_snap_len          = s.metrics.prompt_tokens;
+                    deferred_snap_dflash_valid = s.dflash_state_valid;
+                }
+            }
         }
     }
 
+    // Deliver tokens to client FIRST (zero snapshot stall on TTFT!), then run deferred capture.
     if (cb_to_call) {
         cb_to_call(ev);
+    }
+    if (deferred_snap_slot != nullptr && deferred_snap_tokens != nullptr && deferred_snap_len > 0u) {
+        (void)capture_prompt_snapshot_guarded(
+            kv_mgr_, *deferred_snap_slot, stream_, deferred_snap_tokens, deferred_snap_len,
+            deferred_snap_dflash_valid);
     }
     return Status::Ok();
 }
@@ -477,19 +589,36 @@ bool ContinuousBatchScheduler::is_stop_token(const SamplingParams& sp,
 void ContinuousBatchScheduler::finish_slot_locked(ActiveSlot& s,
                                                   FinishReason reason,
                                                   const std::string& err_msg) {
-    (void)reason;
     (void)err_msg;
+    // Preserve 100% prefix-cache integrity on short requests (`max_tokens = 0..2`, early EOS):
+    // capture deferred prompt snapshot BEFORE releasing the KV slot!
+    if (s.pending_snapshot &&
+        reason != FinishReason::Cancelled &&
+        reason != FinishReason::Error &&
+        s.kv_slot != nullptr &&
+        !s.req.prompt_tokens.empty() &&
+        s.max_ring_offset <= kRingMargin) {
+        (void)capture_prompt_snapshot_guarded(
+            kv_mgr_, *s.kv_slot, stream_, s.req.prompt_tokens.data(),
+            static_cast<uint32_t>(s.req.prompt_tokens.size()),
+            s.dflash_state_valid);
+    }
     if (s.seq_id != 0) {
         kv_mgr_.release_slot(s.seq_id);
     }
-    s.occupied       = false;
-    s.phase          = SeqPhase::Idle;
-    s.seq_id         = 0;
-    s.kv_slot        = nullptr;
-    s.prefill_cursor = 0;
-    s.last_token     = 0;
+    s.occupied                   = false;
+    s.phase                      = SeqPhase::Idle;
+    s.seq_id                     = 0;
+    s.kv_slot                    = nullptr;
+    s.prefill_cursor             = 0;
+    s.last_token                 = 0;
+    s.has_restored_dflash_state  = false;
+    s.dflash_state_valid         = false;
+    s.pending_snapshot           = false;
+    s.decode_steps_since_prefill = 0u;
+    s.max_ring_offset            = 0u;
     s.generated_tokens.clear();
-    s.on_event       = nullptr;
+    s.on_event                   = nullptr;
 }
 
 } // namespace magneto::cache

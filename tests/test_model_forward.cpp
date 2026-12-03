@@ -309,9 +309,12 @@ public:
                                       const AttnDecodeFusedDispatch&,
                                       const DeviceView&,
                                       uint32_t batch_size,
-                                      uint32_t) override {
+                                      uint32_t,
+                                      uint32_t rows_per_slot,
+                                      bool) override {
         ++attn_decode_batch_dev_calls;
-        max_attn_batch_dev = std::max(max_attn_batch_dev, batch_size);
+        max_attn_batch_dev     = std::max(max_attn_batch_dev, batch_size);
+        max_attn_rows_per_slot = std::max(max_attn_rows_per_slot, rows_per_slot);
     }
 
     void launch_attn_prefill_packed(HipStream& s,
@@ -517,6 +520,7 @@ public:
     uint32_t attn_decode_batch_calls    = 0;
     uint32_t attn_decode_batch_dev_calls = 0;
     uint32_t max_attn_batch_dev         = 0;
+    uint32_t max_attn_rows_per_slot     = 0;
     uint32_t attn_prefill_packed_calls  = 0;
     uint32_t attn_prefill_packed_seqs   = 0;
     uint32_t sconv_batch_calls          = 0;
@@ -583,20 +587,107 @@ int test_adaptive_spec_and_budget() {
     scfg.adaptive_cut = false;
     CHECK(std::fabs(st.recommended_cut(scfg) - 0.55f) < 1e-6f);
 
-    // Arena budget sanity checks: default prefill_chunk=2048 (~1.22 GiB) & 1024 (~655 MiB)
+    // Arena budget sanity checks: Phase 5 default 4224 (~2.5 GiB), VRAM-aware 2304 fallback, & explicit 1024
     ModelConfig mcfg{};
     mcfg.dims = ModelConfig::default_inkling2_dims();
     EngineConfig ecfg{};
-    CHECK(InklingGraph::resolve_max_chunk_rows(ecfg) == 2048u);
-    const uint64_t arena_b = InklingGraph::required_arena_bytes(mcfg, ecfg);
-    CHECK(arena_b >= (900ULL << 20) && arena_b <= (1400ULL << 20));
+    CHECK(InklingGraph::resolve_max_chunk_rows(ecfg) == 4224u);
+    const uint64_t arena_4224 = InklingGraph::required_arena_bytes(mcfg, ecfg);
+    CHECK(arena_4224 >= (2000ULL << 20) && arena_4224 <= (2900ULL << 20));
+
+    // VRAM-aware fallback with realistic reserved VRAM (16 slots + 1.5 GiB KV headroom + MoeDisp + DFlash2 ~ 6 GiB):
+    //   - 13.88 GiB free (`p12 + DFlash2 + c=16` after weights) -> stays 4224 (>= 4 GiB full KV pool!)
+    //   - 11.50 GiB free (tighter card / higher seqs, < 4 GiB full KV pool) -> falls back cleanly to 2304!
+    constexpr uint64_t kRealisticReserved = 6129ULL << 20;
+    CHECK(InklingGraph::resolve_max_chunk_rows_for_vram(mcfg, ecfg, 14213ULL << 20, kRealisticReserved) == 4224u);
+    CHECK(InklingGraph::resolve_max_chunk_rows_for_vram(mcfg, ecfg, 11776ULL << 20, kRealisticReserved) == 2304u);
+    const uint64_t arena_2304 = InklingGraph::required_arena_bytes(mcfg, ecfg, 2304u);
+    CHECK(arena_2304 >= (1100ULL << 20) && arena_2304 < arena_4224);
 
     EngineConfig ecfg_1024{};
     ecfg_1024.prefill_chunk = 1024;
     ecfg_1024.busy_chunk    = 1024;
     CHECK(InklingGraph::resolve_max_chunk_rows(ecfg_1024) == 1024u);
+    CHECK(InklingGraph::resolve_max_chunk_rows_for_vram(mcfg, ecfg_1024, 6ULL << 30, kRealisticReserved) == 1024u);
     const uint64_t arena_1024 = InklingGraph::required_arena_bytes(mcfg, ecfg_1024);
-    CHECK(arena_1024 >= (400ULL << 20) && arena_1024 <= (750ULL << 20));
+    CHECK(arena_1024 >= (400ULL << 20) && arena_1024 <= (800ULL << 20));
+
+    // Phase 5c Multi-Slot Batched DFlash2 adaptive K (`B=2..4 -> R<=16 SIMT union`; `B=5..16` fits 64-row cap)
+    CHECK(InklingGraph::choose_batch_dflash_k(1u, 7u)  == 7u);
+    CHECK(InklingGraph::choose_batch_dflash_k(2u, 7u)  == 5u); // 2 * 6 = 12 <= 16
+    CHECK(InklingGraph::choose_batch_dflash_k(3u, 7u)  == 4u); // 3 * 5 = 15 <= 16
+    CHECK(InklingGraph::choose_batch_dflash_k(4u, 7u)  == 3u); // 4 * 4 = 16 <= 16
+    CHECK(InklingGraph::choose_batch_dflash_k(5u, 7u)  == 5u); // 5 * 6 = 30 <= 64
+    CHECK(InklingGraph::choose_batch_dflash_k(8u, 7u)  == 5u); // 8 * 6 = 48 <= 64
+    CHECK(InklingGraph::choose_batch_dflash_k(9u, 7u)  == 4u); // 9 * 5 = 45 <= 64
+    CHECK(InklingGraph::choose_batch_dflash_k(12u, 7u) == 4u); // 12 * 5 = 60 <= 64
+    CHECK(InklingGraph::choose_batch_dflash_k(13u, 7u) == 3u); // 13 * 4 = 52 <= 64
+    CHECK(InklingGraph::choose_batch_dflash_k(16u, 7u) == 3u); // 16 * 4 = 64 <= 64
+    CHECK(InklingGraph::choose_batch_dflash_k(4u, 2u)  == 2u);
+    CHECK(InklingGraph::choose_batch_dflash_k(16u, 0u) == 0u);
+    {
+        const char* orig_env = std::getenv("MAGNETO_BATCH_DFLASH_MAX_B");
+        const std::string saved_env = (orig_env != nullptr) ? std::string(orig_env) : std::string{};
+        const bool had_env = (orig_env != nullptr);
+
+        ::unsetenv("MAGNETO_BATCH_DFLASH_MAX_B");
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == InklingGraph::kDefaultBatchDFlashMaxB);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == 1u);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "0", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == 1u);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "1", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == 1u);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "4", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == 4u);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "8", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == 8u);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "16", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == 16u);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "99", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == InklingGraph::kMaxBatchDecode);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "invalid", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == InklingGraph::kDefaultBatchDFlashMaxB);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "-1", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == InklingGraph::kDefaultBatchDFlashMaxB);
+        ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", "4abc", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_max_b() == InklingGraph::kDefaultBatchDFlashMaxB);
+
+        if (had_env) {
+            ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", saved_env.c_str(), 1);
+        } else {
+            ::unsetenv("MAGNETO_BATCH_DFLASH_MAX_B");
+        }
+    }
+    {
+        DFlashBatchItem dbi{};
+        CHECK(dbi.slot == nullptr && dbi.pos0 == 0u && dbi.generated_so_far == 0u);
+        DFlashBatchOutcome dbo{};
+        CHECK(dbo.emitted_tokens.empty() && dbo.uniform_draft_k == 0u && dbo.ring_rows_written == 0u);
+        SpecStepOutcome sso{};
+        CHECK(sso.ring_rows_written == 0u);
+        SConvStaticBatchDispatch scb{};
+        CHECK(scb.rows_per_slot == 1u && !scb.open_verify);
+        DFlashIngestBatchDispatch ibd{};
+        DFlashDraftBatchDispatch dbd{};
+        CHECK(ibd.batch_size == 0u && dbd.max_k == 5u);
+
+        // Verify heterogeneous 16-slot open_verify / commit_open / reset_slot cursor accounting!
+        DFlash2Drafter drafter;
+        CHECK(drafter.open_verify(15u, 1u).ok());
+        drafter.commit_open(15u, 0u);
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            const uint32_t base_pos = 100u + b * 37u;
+            drafter.reset_slot(b, base_pos);
+            CHECK(drafter.cursor(b).valid_pos_lo == base_pos);
+            CHECK(drafter.cursor(b).committed_len == base_pos);
+            CHECK(drafter.open_verify(b, 4u).ok());
+            CHECK(drafter.cursor(b).has_open && drafter.cursor(b).open_rows == 4u);
+            const uint32_t commit_b = 1u + (b % 4u); // heterogeneous accepts 1..4
+            drafter.commit_open(b, commit_b);
+            CHECK(!drafter.cursor(b).has_open);
+            CHECK(drafter.cursor(b).committed_len == base_pos + commit_b);
+        }
+    }
 
     // Verify Phase 4 ABI & POD invariants cleanly on CPU (BatchedDecode HipGraph + Packed Prefill)
     static_assert(sizeof(BatchSlotDescAbi) == 96u, "BatchSlotDescAbi must match 96 B GPU ABI");
@@ -644,7 +735,7 @@ int test_adaptive_spec_and_budget() {
     }
 
     std::cout << "[PASS] test_adaptive_spec_and_budget (arena="
-              << (static_cast<double>(arena_b) / static_cast<double>(1ULL << 20)) << " MiB)\n";
+              << (static_cast<double>(arena_4224) / static_cast<double>(1ULL << 20)) << " MiB)\n";
     return 0;
 }
 

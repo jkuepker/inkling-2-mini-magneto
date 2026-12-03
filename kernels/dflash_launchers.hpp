@@ -16,8 +16,9 @@ namespace magneto::k_dflash {
 
 inline constexpr uint32_t kDFlashTopK       = 16u;
 inline constexpr uint32_t kDFlashTopChunks  = 64u;
-inline constexpr uint32_t kDFlashMaxBlock   = 64u;
+inline constexpr uint32_t kDFlashMaxBlock   = 128u;
 inline constexpr uint32_t kDFlashMaxTree    = 16u;
+inline constexpr uint32_t kDFlashMaxBatch   = 16u;
 
 // Fixed-address device POD updated via 1 async 64 B H2D copy before `hipGraphLaunch` so
 // all ~85 DFlash2 drafter kernels replay in 1 graph launch with 0-bit-diff vs eager!
@@ -37,18 +38,16 @@ struct alignas(64) DFlashStepParamsDev {
 static_assert(sizeof(DFlashStepParamsDev) == 64u, "DFlashStepParamsDev fits in one 64 B cacheline");
 static_assert(std::is_trivially_copyable_v<DFlashStepParamsDev>, "DFlashStepParamsDev must be trivially copyable");
 
-// Deterministic 3-bucket Split-K selector shared by both eager and HipGraph DFlash2 paths
-// (guarantees 100% 0-bit-diff between graph replay and eager while avoiding 2048-wave stalls!).
+// Deterministic 3-bucket Split-K selector shared by both eager and HipGraph DFlash2 paths:
+//   <= 256  ->  1 split  (fused epilogue, zero combine launch for ctx=128 & short prompts!)
+//   <= 1024 ->  4 splits (32 WGs/layer, zero over-splitting on GSM8K & 1K!)
+//   >  1024 -> 16 splits (128 WGs/layer = full 64-CU saturation at 2K SWA!)
+// Keeps at most 3 tiny HipGraph cache entries (zero mid-decode recaptures) with 0-bit-diff vs eager!
 inline uint32_t dflash_choose_attn_splits(uint32_t tot_k,
                                           uint32_t T,
                                           uint32_t num_kv_heads) noexcept {
     if (T == 0u || num_kv_heads == 0u) return 1u;
-    uint32_t eff_splits = 1u;
-    if (tot_k > 256u) {
-        eff_splits = (T <= 8u) ? 24u : 16u;
-    } else if (tot_k > 32u) {
-        eff_splits = 16u;
-    }
+    uint32_t eff_splits = (tot_k <= 256u) ? 1u : ((tot_k <= 1024u) ? 4u : 16u);
     const uint32_t r_tiles = (T + 7u) / 8u;
     auto hits_stall = [](uint32_t waves) noexcept -> bool {
         if (waves < 1984u) return false;
@@ -167,7 +166,24 @@ struct DFlashTreeBuildLaunchArgs {
     float       tau_ext_path     = 0.08f;
     uint32_t    max_branch_s     = 3u;
     uint32_t    max_branch_depth = 2u;
+    const void* d_step_params    = nullptr; // Optional fixed-address device DFlashStepParamsDev (HipGraph)
 };
+
+// Per-layer multi-slot descriptor passed by value in kernargs for single-pass batched
+// `ingest_batch` & `draft_batch` (B = 1..16, zero extra H2D/VRAM slot table needed!).
+struct DFlashBatchLayerSlots {
+    void*    kv_k[kDFlashMaxBatch]         = {};
+    void*    kv_v[kDFlashMaxBatch]         = {};
+    uint32_t pos0[kDFlashMaxBatch]         = {};
+    uint32_t valid_pos_lo[kDFlashMaxBatch] = {};
+    uint32_t ring_cap[kDFlashMaxBatch]     = {};
+    uint32_t src_row_off[kDFlashMaxBatch]  = {};
+    uint32_t dst_row_off[kDFlashMaxBatch]  = {};
+    uint32_t num_rows[kDFlashMaxBatch]     = {};
+    uint32_t batch_size                    = 0u;
+};
+static_assert(std::is_trivially_copyable_v<DFlashBatchLayerSlots>,
+              "DFlashBatchLayerSlots must be trivially copyable");
 
 // ============================================================================
 // Pure-C++ Launch Declarations Implemented in `kernels/dflash_ops.hip`
@@ -188,6 +204,16 @@ void hip_launch_dflash_concat_taps(void* hip_stream,
                                    void* out_cat,
                                    uint32_t num_rows,
                                    uint32_t hidden_size);
+
+void hip_launch_dflash_concat_taps_batch(void* hip_stream,
+                                         const void* tap0,
+                                         const void* tap1,
+                                         const void* tap2,
+                                         const void* tap3,
+                                         void* out_cat,
+                                         const DFlashBatchLayerSlots& slots,
+                                         uint32_t max_rows_per_slot,
+                                         uint32_t hidden_size);
 
 void hip_launch_dflash_build_block_and_norm(void* hip_stream,
                                             const void* anchor_embeds,
@@ -328,6 +354,35 @@ void hip_launch_dflash_block_attn(void* hip_stream,
                                   uint32_t window,
                                   uint32_t num_splits,
                                   const void* d_step_params = nullptr);
+
+// Multi-slot batched QK-RMSNorm + NeoX RoPE + per-slot ring KV write (ingest_batch & draft_batch).
+void hip_launch_dflash_qk_rope_write_ring_batch(void* hip_stream,
+                                                const void* qkv_in_bf16,
+                                                const void* q_norm_w,
+                                                const void* k_norm_w,
+                                                void* q_out_bf16,
+                                                const DFlashBatchLayerSlots& slots,
+                                                uint32_t max_rows_per_slot,
+                                                uint32_t num_q_heads,
+                                                uint32_t num_kv_heads,
+                                                uint32_t head_dim,
+                                                bool has_q,
+                                                float eps,
+                                                float rope_theta);
+
+// Multi-slot batched GQA-4 Split-K non-causal SWA-2048 block attention across B = 1..16 slots.
+void hip_launch_dflash_block_attn_batch(void* hip_stream,
+                                        const void* q_rot_bf16,
+                                        const DFlashBatchLayerSlots& slots,
+                                        void* scratch_ml,
+                                        void* scratch_acc,
+                                        void* out_attn_bf16,
+                                        uint32_t seq_len,
+                                        uint32_t num_q_heads,
+                                        uint32_t num_kv_heads,
+                                        uint32_t head_dim,
+                                        uint32_t window,
+                                        uint32_t num_splits);
 
 // 32K shortlist (or full 200K) LM head projection supporting BF16, P12, FP8_PerRow & NVFP4 target heads.
 void hip_launch_dflash_lm_head(void* hip_stream,

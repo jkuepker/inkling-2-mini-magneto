@@ -28,12 +28,16 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <iterator>
 #include <list>
 #include <mutex>
@@ -45,6 +49,46 @@
 
 namespace magneto::server {
 namespace {
+
+constexpr std::string_view kSseHeaderKeepAlive =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/event-stream; charset=utf-8\r\n"
+    "Cache-Control: no-cache\r\n"
+    "X-Accel-Buffering: no\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "Connection: keep-alive\r\n"
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "\r\n";
+
+constexpr std::string_view kSseHeaderClose =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/event-stream; charset=utf-8\r\n"
+    "Cache-Control: no-cache\r\n"
+    "X-Accel-Buffering: no\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "Connection: close\r\n"
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "\r\n";
+
+inline void append_u64_dec(uint64_t v, std::string* out) {
+    char buf[24];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        out->append(buf, static_cast<size_t>(ptr - buf));
+    }
+}
+
+inline void append_u64_hex(uint64_t v, std::string* out) {
+    char buf[20];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, 16);
+    if (ec == std::errc{}) {
+        out->append(buf, static_cast<size_t>(ptr - buf));
+    }
+}
 
 const char* http_reason_phrase(int status) noexcept {
     switch (status) {
@@ -74,18 +118,29 @@ void set_socket_low_latency(int fd) noexcept {
     }
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
 #ifdef SO_NOSIGPIPE
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
 }
 
-std::string to_lower_ascii(std::string_view sv) {
-    std::string out;
-    out.reserve(sv.size());
-    for (char c : sv) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+inline void rearm_quickack(int fd) noexcept {
+#ifdef TCP_QUICKACK
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+void to_lower_ascii_inplace(std::string* s) noexcept {
+    for (char& c : *s) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c + ('a' - 'A'));
+        }
     }
-    return out;
 }
 
 bool send_all_raw(int fd, const char* data, size_t len) noexcept {
@@ -116,28 +171,96 @@ bool send_all_raw(int fd, const char* data, size_t len) noexcept {
     return true;
 }
 
-std::string serialize_http_response(const HttpResponse& resp, bool keep_alive) {
-    std::string out;
-    out.reserve(resp.body.size() + 256);
-    fmt::format_to(std::back_inserter(out),
-                   "HTTP/1.1 {} {}\r\n"
-                   "Content-Type: {}\r\n"
-                   "Content-Length: {}\r\n"
-                   "Connection: {}\r\n"
-                   "Access-Control-Allow-Origin: *\r\n"
-                   "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                   "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-                   resp.status,
-                   http_reason_phrase(resp.status),
-                   resp.content_type,
-                   resp.body.size(),
-                   keep_alive ? "keep-alive" : "close");
-    for (const auto& [k, v] : resp.extra_headers) {
-        fmt::format_to(std::back_inserter(out), "{}: {}\r\n", k, v);
+// Zero-copy vectored send for two disjoint buffers (e.g. HTTP header + large response body).
+bool send_all_two(int fd, const char* d0, size_t l0, const char* d1, size_t l1) noexcept {
+    if (l0 == 0) return send_all_raw(fd, d1, l1);
+    if (l1 == 0) return send_all_raw(fd, d0, l0);
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
+    size_t off0 = 0;
+    size_t off1 = 0;
+    while (off0 < l0 || off1 < l1) {
+        struct iovec iov[2];
+        int iovcnt = 0;
+        if (off0 < l0) {
+            iov[iovcnt].iov_base = const_cast<char*>(d0 + off0);
+            iov[iovcnt].iov_len  = l0 - off0;
+            ++iovcnt;
+        }
+        if (off1 < l1) {
+            iov[iovcnt].iov_base = const_cast<char*>(d1 + off1);
+            iov[iovcnt].iov_len  = l1 - off1;
+            ++iovcnt;
+        }
+        struct msghdr msg{};
+        msg.msg_iov    = iov;
+        msg.msg_iovlen = static_cast<size_t>(iovcnt);
+        ssize_t n = ::sendmsg(fd, &msg, kSendFlags);
+        if (n > 0) {
+            size_t adv = static_cast<size_t>(n);
+            if (off0 < l0) {
+                const size_t take0 = std::min(adv, l0 - off0);
+                off0 += take0;
+                adv  -= take0;
+            }
+            off1 += adv;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            int pr = ::poll(&pfd, 1, 30000);
+            if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) continue;
+            if (pr < 0 && errno == EINTR) continue;
+            return false;
+        } else {
+            return false;
+        }
     }
-    out.append("\r\n");
-    out.append(resp.body);
-    return out;
+    return true;
+}
+
+void build_http_response_header(const HttpResponse& resp, bool keep_alive, std::string* out) {
+    out->clear();
+    out->reserve(288 + resp.extra_headers.size() * 48);
+    out->append("HTTP/1.1 ", 9);
+    append_u64_dec(static_cast<uint64_t>(resp.status), out);
+    out->push_back(' ');
+    out->append(http_reason_phrase(resp.status));
+    out->append("\r\nContent-Type: ", 16);
+    out->append(resp.content_type);
+    out->append("\r\nContent-Length: ", 18);
+    append_u64_dec(resp.body.size(), out);
+    if (keep_alive) {
+        out->append(
+            "\r\nConnection: keep-alive\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+    } else {
+        out->append(
+            "\r\nConnection: close\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+    }
+    for (const auto& [k, v] : resp.extra_headers) {
+        out->append(k);
+        out->append(": ", 2);
+        out->append(v);
+        out->append("\r\n", 2);
+    }
+    out->append("\r\n", 2);
+}
+
+bool send_http_response_raw(int fd, const HttpResponse& resp, bool keep_alive) noexcept {
+    thread_local std::string hdr;
+    build_http_response_header(resp, keep_alive, &hdr);
+    return send_all_two(fd, hdr.data(), hdr.size(), resp.body.data(), resp.body.size());
 }
 
 // ============================================================================
@@ -155,12 +278,12 @@ struct ParserContext {
 
     void flush_header() {
         if (!cur_header_field.empty()) {
-            std::string k = to_lower_ascii(cur_header_field);
-            auto it = req.headers.find(k);
+            to_lower_ascii_inplace(&cur_header_field);
+            auto it = req.headers.find(cur_header_field);
             if (it == req.headers.end()) {
-                req.headers.emplace(std::move(k), std::move(cur_header_value));
+                req.headers.emplace(std::move(cur_header_field), std::move(cur_header_value));
             } else {
-                it->second.append(", ");
+                it->second.append(", ", 2);
                 it->second.append(cur_header_value);
             }
             cur_header_field.clear();
@@ -170,7 +293,17 @@ struct ParserContext {
     }
 
     void reset(size_t max_bytes) {
-        req = HttpRequest{};
+        req.method.clear();
+        req.path.clear();
+        req.query.clear();
+        req.headers.clear();
+        req.body.clear();
+        // Release unusually huge body allocations (>4 MiB) after giant prompts, while keeping
+        // normal 4K..32K prompt buffers warm across keep-alive requests (zero reallocs!).
+        if (req.body.capacity() > (4u << 20)) {
+            std::string().swap(req.body);
+        }
+        req.keep_alive = true;
         cur_header_field.clear();
         cur_header_value.clear();
         raw_url.clear();
@@ -211,10 +344,19 @@ int cb_on_headers_complete(llhttp_t* p) {
     if (qpos == std::string::npos) {
         ctx->req.path = ctx->raw_url;
     } else {
-        ctx->req.path = ctx->raw_url.substr(0, qpos);
-        ctx->req.query = ctx->raw_url.substr(qpos + 1);
+        ctx->req.path.assign(ctx->raw_url.data(), qpos);
+        ctx->req.query.assign(ctx->raw_url.data() + qpos + 1, ctx->raw_url.size() - qpos - 1);
     }
     ctx->req.keep_alive = (llhttp_should_keep_alive(p) != 0);
+    // Reject oversized Content-Length immediately and pre-reserve exact body capacity (+ SIMDJSON padding)
+    // to eliminate repeated reallocations on 16K..32K prompt JSON payloads!
+    if ((p->flags & F_CONTENT_LENGTH) != 0 && p->content_length > 0 && p->content_length != UINT64_MAX) {
+        if (p->content_length > ctx->max_body_bytes) {
+            ctx->body_too_large = true;
+            return HPE_USER;
+        }
+        ctx->req.body.reserve(static_cast<size_t>(p->content_length) + 64u);
+    }
     return 0;
 }
 
@@ -278,27 +420,18 @@ bool SseWriter::begin_sse() {
     if (headers_sent_.load(std::memory_order_relaxed)) {
         return !disconnected_.load(std::memory_order_relaxed);
     }
-    std::string hdr = fmt::format(
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "Transfer-Encoding: chunked\r\n"
-        "Connection: {}\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "\r\n",
-        keep_alive_ ? "keep-alive" : "close");
+    const std::string_view hdr = keep_alive_ ? kSseHeaderKeepAlive : kSseHeaderClose;
     headers_sent_.store(true, std::memory_order_release);
     return send_all_locked(hdr.data(), hdr.size());
 }
 
 void SseWriter::append_sse_chunk(std::string_view json_payload, std::string* out_wire) {
     const size_t body_len = 6u + json_payload.size() + 2u; // "data: " + payload + "\n\n"
-    fmt::format_to(std::back_inserter(*out_wire), "{:x}\r\ndata: ", body_len);
+    out_wire->reserve(out_wire->size() + body_len + 16u);
+    append_u64_hex(body_len, out_wire);
+    out_wire->append("\r\ndata: ", 8);
     out_wire->append(json_payload);
-    out_wire->append("\n\n\r\n");
+    out_wire->append("\n\n\r\n", 4);
 }
 
 void SseWriter::append_done_chunk(std::string* out_wire) {
@@ -319,24 +452,25 @@ bool SseWriter::write_raw_chunks(std::string_view raw_chunked_wire, bool marks_f
     if (finished_.load(std::memory_order_relaxed) || disconnected_.load(std::memory_order_relaxed)) {
         return false;
     }
-    if (!headers_sent_.load(std::memory_order_relaxed)) {
-        std::string hdr = fmt::format(
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "X-Accel-Buffering: no\r\n"
-            "Transfer-Encoding: chunked\r\n"
-            "Connection: {}\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "\r\n",
-            keep_alive_ ? "keep-alive" : "close");
-        headers_sent_.store(true, std::memory_order_release);
-        if (!send_all_locked(hdr.data(), hdr.size())) return false;
-    }
     if (marks_finished) {
         finished_.store(true, std::memory_order_release);
+    }
+    if (!headers_sent_.load(std::memory_order_relaxed)) {
+        const std::string_view hdr = keep_alive_ ? kSseHeaderKeepAlive : kSseHeaderClose;
+        headers_sent_.store(true, std::memory_order_release);
+        if (raw_chunked_wire.empty()) {
+            return send_all_locked(hdr.data(), hdr.size());
+        }
+        // Coalesce SSE response headers + first data chunk into a single vectored sendmsg() syscall!
+        if (!send_all_two(fd_, hdr.data(), hdr.size(),
+                          raw_chunked_wire.data(), raw_chunked_wire.size())) {
+            disconnected_.store(true, std::memory_order_release);
+            if (cancel_flag_) {
+                cancel_flag_->store(true, std::memory_order_release);
+            }
+            return false;
+        }
+        return true;
     }
     if (raw_chunked_wire.empty()) return true;
     return send_all_locked(raw_chunked_wire.data(), raw_chunked_wire.size());
@@ -361,19 +495,24 @@ bool SseWriter::send_plain_response(const HttpResponse& resp) {
         return false;
     }
     finished_.store(true, std::memory_order_release);
-    std::string wire = serialize_http_response(resp, keep_alive_);
-    return send_all_locked(wire.data(), wire.size());
+    if (disconnected_.load(std::memory_order_relaxed)) return false;
+    if (!send_http_response_raw(fd_, resp, keep_alive_)) {
+        disconnected_.store(true, std::memory_order_release);
+        if (cancel_flag_) {
+            cancel_flag_->store(true, std::memory_order_release);
+        }
+        return false;
+    }
+    return true;
 }
 
 // ============================================================================
-// HttpServer Implementation (Linux epoll + eventfd)
+// HttpServer Implementation (Linux epoll + eventfd + Warm Worker Pool)
 // ============================================================================
 struct HttpServer::Impl {
-    struct ConnEntry {
-        int fd = -1;
+    struct ActiveConn {
+        int                                fd = -1;
         std::shared_ptr<std::atomic<bool>> cancel_flag;
-        std::thread thread;
-        std::atomic<bool> finished{false};
     };
 
     HttpServerConfig cfg;
@@ -387,8 +526,15 @@ struct HttpServer::Impl {
     std::atomic<uint32_t> active_conns{0};
 
     std::thread accept_thread;
-    std::mutex  conns_mu;
-    std::list<std::unique_ptr<ConnEntry>> conns;
+
+    // Reusable warm worker thread pool: avoids per-connection pthread_create/join overhead
+    // and reuses per-worker 64 KiB recv/parser buffers across connections.
+    std::mutex              pool_mu;
+    std::condition_variable pool_cv;
+    std::deque<int>         pending_fds;
+    uint32_t                idle_workers = 0;
+    std::vector<std::thread> workers;
+    std::list<ActiveConn>   active_list;
 
     Impl(HttpServerConfig c, RequestHandler h)
         : cfg(std::move(c)), handler(std::move(h)) {}
@@ -430,7 +576,8 @@ struct HttpServer::Impl {
             if (lfd < 0) continue;
             int one = 1;
             ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            if (::bind(lfd, rp->ai_addr, rp->ai_addrlen) == 0 && ::listen(lfd, 256) == 0) {
+            ::setsockopt(lfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            if (::bind(lfd, rp->ai_addr, rp->ai_addrlen) == 0 && ::listen(lfd, 1024) == 0) {
                 break;
             }
             ::close(lfd);
@@ -486,6 +633,18 @@ struct HttpServer::Impl {
 
         stopping.store(false, std::memory_order_release);
         running.store(true, std::memory_order_release);
+
+        // Pre-warm a small pool of worker threads (up to 16 or max_connections) so incoming
+        // c=1..16 bursts experience ZERO pthread_create latency!
+        const uint32_t prewarm = std::min<uint32_t>(cfg.max_connections, 16u);
+        {
+            std::lock_guard<std::mutex> lock(pool_mu);
+            workers.reserve(std::max<uint32_t>(prewarm, 16u));
+            for (uint32_t i = 0; i < prewarm; ++i) {
+                workers.emplace_back([this]() { worker_loop(); });
+            }
+        }
+
         accept_thread = std::thread([this]() { accept_loop(); });
         return Status::Ok();
     }
@@ -509,18 +668,26 @@ struct HttpServer::Impl {
             accept_thread.join();
         }
 
-        // Cancel & shutdown all active client connections cleanly before joining.
-        std::list<std::unique_ptr<ConnEntry>> to_join;
+        // Cancel & shutdown all active/queued client connections and wake all pooled workers.
+        std::vector<std::thread> to_join;
         {
-            std::lock_guard<std::mutex> lock(conns_mu);
-            for (auto& c : conns) {
-                if (c->cancel_flag) c->cancel_flag->store(true, std::memory_order_release);
-                if (c->fd >= 0) ::shutdown(c->fd, SHUT_RDWR);
+            std::lock_guard<std::mutex> lock(pool_mu);
+            while (!pending_fds.empty()) {
+                int pfd = pending_fds.front();
+                pending_fds.pop_front();
+                if (pfd >= 0) ::close(pfd);
+                active_conns.fetch_sub(1, std::memory_order_relaxed);
             }
-            to_join.swap(conns);
+            for (auto& c : active_list) {
+                if (c.cancel_flag) c.cancel_flag->store(true, std::memory_order_release);
+                if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
+            }
+            to_join.swap(workers);
         }
-        for (auto& c : to_join) {
-            if (c->thread.joinable()) c->thread.join();
+        pool_cv.notify_all();
+
+        for (auto& th : to_join) {
+            if (th.joinable()) th.join();
         }
 
         cleanup_fds();
@@ -532,25 +699,11 @@ struct HttpServer::Impl {
         if (wake_efd >= 0)  { ::close(wake_efd);  wake_efd = -1; }
     }
 
-    void reap_finished_conns() {
-        std::list<std::unique_ptr<ConnEntry>> finished_list;
-        {
-            std::lock_guard<std::mutex> lock(conns_mu);
-            for (auto it = conns.begin(); it != conns.end();) {
-                if ((*it)->finished.load(std::memory_order_acquire)) {
-                    finished_list.splice(finished_list.end(), conns, it++);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        for (auto& c : finished_list) {
-            if (c->thread.joinable()) c->thread.join();
-        }
-    }
-
     void accept_loop() {
         struct epoll_event events[32];
+        std::vector<int> pending_cfds;
+        pending_cfds.reserve(32);
+
         while (!stopping.load(std::memory_order_acquire)) {
             int nev = ::epoll_wait(ep_fd, events, 32, -1);
             if (nev < 0) {
@@ -562,8 +715,7 @@ struct HttpServer::Impl {
                     return;
                 }
                 if (events[i].data.fd == listen_fd) {
-                    std::vector<int> pending_cfds;
-                    pending_cfds.reserve(16);
+                    pending_cfds.clear();
                     while (!stopping.load(std::memory_order_acquire)) {
                         struct sockaddr_storage addr{};
                         socklen_t alen = sizeof(addr);
@@ -579,37 +731,39 @@ struct HttpServer::Impl {
                         set_socket_low_latency(cfd);
 
                         if (active_conns.load(std::memory_order_relaxed) >= cfg.max_connections) {
-                            reap_finished_conns();
-                            if (active_conns.load(std::memory_order_relaxed) >= cfg.max_connections) {
-                                HttpResponse busy;
-                                busy.status = 503;
-                                busy.body = R"({"error":{"message":"Server connection limit reached","type":"server_error"}})";
-                                std::string wire = serialize_http_response(busy, false);
-                                send_all_raw(cfd, wire.data(), wire.size());
-                                ::close(cfd);
-                                continue;
-                            }
+                            HttpResponse busy;
+                            busy.status = 503;
+                            busy.body = R"({"error":{"message":"Server connection limit reached","type":"server_error"}})";
+                            send_http_response_raw(cfd, busy, false);
+                            ::close(cfd);
+                            continue;
                         }
 
                         active_conns.fetch_add(1, std::memory_order_relaxed);
                         pending_cfds.push_back(cfd);
                     }
                     if (!pending_cfds.empty()) {
-                        std::lock_guard<std::mutex> lock(conns_mu);
-                        for (int cfd : pending_cfds) {
-                            auto entry = std::make_unique<ConnEntry>();
-                            entry->fd = cfd;
-                            entry->cancel_flag = std::make_shared<std::atomic<bool>>(false);
-                            ConnEntry* raw = entry.get();
-                            entry->thread = std::thread([this, raw]() {
-                                handle_connection(raw);
-                                active_conns.fetch_sub(1, std::memory_order_relaxed);
-                                raw->finished.store(true, std::memory_order_release);
-                            });
-                            conns.push_back(std::move(entry));
+                        const size_t n_new = pending_cfds.size();
+                        {
+                            std::lock_guard<std::mutex> lock(pool_mu);
+                            for (int cfd : pending_cfds) {
+                                pending_fds.push_back(cfd);
+                            }
+                            // Grow worker pool lazily if more connections arrived than idle workers,
+                            // capped at cfg.max_connections.
+                            while (workers.size() < cfg.max_connections &&
+                                   pending_fds.size() > idle_workers) {
+                                workers.emplace_back([this]() { worker_loop(); });
+                                // New thread will pick up work on entry; count as soon-to-be-available.
+                                if (workers.size() >= pending_fds.size() + active_list.size()) break;
+                            }
+                        }
+                        if (n_new == 1u) {
+                            pool_cv.notify_one();
+                        } else {
+                            pool_cv.notify_all();
                         }
                     }
-                    reap_finished_conns();
                 }
             }
         }
@@ -656,9 +810,7 @@ struct HttpServer::Impl {
         return 0;
     }
 
-    void handle_connection(ConnEntry* entry) {
-        const int fd = entry->fd;
-
+    void worker_loop() {
         llhttp_settings_t settings;
         llhttp_settings_init(&settings);
         settings.on_url              = cb_on_url;
@@ -668,12 +820,56 @@ struct HttpServer::Impl {
         settings.on_body             = cb_on_body;
         settings.on_message_complete = cb_on_message_complete;
 
-        std::string recv_buf;
-        recv_buf.reserve(65536);
-        std::vector<char> tmp(65536);
-
-        llhttp_t parser;
+        // Per-worker persistent buffers reused across connections (zero malloc/zero-fill per conn).
+        std::unique_ptr<char[]> recv_chunk(new char[65536]);
+        std::string leftover_buf;
         ParserContext pctx;
+
+        while (true) {
+            int cfd = -1;
+            std::shared_ptr<std::atomic<bool>> cancel_flag;
+            std::list<ActiveConn>::iterator active_it;
+            {
+                std::unique_lock<std::mutex> lock(pool_mu);
+                ++idle_workers;
+                pool_cv.wait(lock, [this]() {
+                    return !pending_fds.empty() || stopping.load(std::memory_order_acquire);
+                });
+                --idle_workers;
+                if (pending_fds.empty() && stopping.load(std::memory_order_acquire)) {
+                    break;
+                }
+                cfd = pending_fds.front();
+                pending_fds.pop_front();
+                cancel_flag = std::make_shared<std::atomic<bool>>(false);
+                active_list.push_back(ActiveConn{cfd, cancel_flag});
+                active_it = std::prev(active_list.end());
+            }
+
+            handle_connection(cfd, cancel_flag, settings, recv_chunk.get(), 65536u, leftover_buf, pctx);
+
+            {
+                std::lock_guard<std::mutex> lock(pool_mu);
+                if (active_it->fd >= 0) {
+                    ::close(active_it->fd);
+                    active_it->fd = -1;
+                }
+                active_list.erase(active_it);
+            }
+            active_conns.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+    void handle_connection(int fd,
+                           const std::shared_ptr<std::atomic<bool>>& cancel_flag,
+                           const llhttp_settings_t& settings,
+                           char* recv_chunk,
+                           size_t recv_chunk_cap,
+                           std::string& leftover_buf,
+                           ParserContext& pctx) {
+        leftover_buf.clear();
+        llhttp_t parser;
+        HttpResponse resp;
 
         bool keep_alive = true;
         while (keep_alive && !stopping.load(std::memory_order_acquire)) {
@@ -685,16 +881,24 @@ struct HttpServer::Impl {
             bool eof = false;
 
             while (!pctx.message_done && !stopping.load(std::memory_order_acquire)) {
-                if (recv_buf.empty()) {
+                const char* parse_ptr = nullptr;
+                size_t      parse_len = 0;
+                bool        from_leftover = false;
+
+                if (!leftover_buf.empty()) {
+                    parse_ptr     = leftover_buf.data();
+                    parse_len     = leftover_buf.size();
+                    from_leftover = true;
+                } else {
                     // Opportunistic non-blocking recv avoids poll syscall when request bytes are already queued.
-                    ssize_t n = ::recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT);
+                    ssize_t n = ::recv(fd, recv_chunk, recv_chunk_cap, MSG_DONTWAIT);
                     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                         int ready = wait_readable(fd, static_cast<int>(cfg.keepalive_sec));
                         if (ready <= 0) {
                             eof = true;
                             break;
                         }
-                        n = ::recv(fd, tmp.data(), tmp.size(), 0);
+                        n = ::recv(fd, recv_chunk, recv_chunk_cap, 0);
                     }
                     if (n < 0) {
                         if (errno == EINTR) continue;
@@ -705,19 +909,29 @@ struct HttpServer::Impl {
                         eof = true;
                         break;
                     }
-                    recv_buf.append(tmp.data(), static_cast<size_t>(n));
+                    parse_ptr = recv_chunk;
+                    parse_len = static_cast<size_t>(n);
                 }
 
-                llhttp_errno_t err = llhttp_execute(&parser, recv_buf.data(), recv_buf.size());
+                llhttp_errno_t err = llhttp_execute(&parser, parse_ptr, parse_len);
                 if (err == HPE_OK) {
-                    recv_buf.clear();
+                    if (from_leftover) {
+                        leftover_buf.clear();
+                    } else if (!pctx.message_done) {
+                        // Multi-packet request (e.g. 16K..32K prompt): re-arm TCP_QUICKACK so
+                        // Linux never stalls the peer's next segment with a 40 ms delayed ACK!
+                        rearm_quickack(fd);
+                    }
                 } else if (err == HPE_PAUSED) {
                     const char* pos = llhttp_get_error_pos(&parser);
-                    size_t consumed = (pos && pos >= recv_buf.data() &&
-                                       pos <= recv_buf.data() + recv_buf.size())
-                                          ? static_cast<size_t>(pos - recv_buf.data())
-                                          : recv_buf.size();
-                    recv_buf.erase(0, consumed);
+                    const size_t consumed = (pos && pos >= parse_ptr && pos <= parse_ptr + parse_len)
+                                                ? static_cast<size_t>(pos - parse_ptr)
+                                                : parse_len;
+                    if (from_leftover) {
+                        leftover_buf.erase(0, consumed);
+                    } else if (consumed < parse_len) {
+                        leftover_buf.assign(parse_ptr + consumed, parse_len - consumed);
+                    }
                     llhttp_resume(&parser);
                     break;
                 } else {
@@ -734,8 +948,7 @@ struct HttpServer::Impl {
                 err_resp.body = pctx.body_too_large
                                     ? R"({"error":{"message":"Request body too large","type":"invalid_request_error"}})"
                                     : R"({"error":{"message":"Malformed HTTP request","type":"invalid_request_error"}})";
-                std::string wire = serialize_http_response(err_resp, false);
-                send_all_raw(fd, wire.data(), wire.size());
+                send_http_response_raw(fd, err_resp, false);
                 break;
             }
 
@@ -746,14 +959,16 @@ struct HttpServer::Impl {
                 HttpResponse opt;
                 opt.status = 204;
                 opt.content_type = "text/plain";
-                std::string wire = serialize_http_response(opt, keep_alive);
-                if (!send_all_raw(fd, wire.data(), wire.size())) break;
+                if (!send_http_response_raw(fd, opt, keep_alive)) break;
                 continue;
             }
 
-            entry->cancel_flag->store(false, std::memory_order_release);
-            SseWriter writer(fd, entry->cancel_flag, keep_alive);
-            HttpResponse resp;
+            cancel_flag->store(false, std::memory_order_release);
+            SseWriter writer(fd, cancel_flag, keep_alive);
+            resp.status = 200;
+            resp.content_type = "application/json; charset=utf-8";
+            resp.body.clear();
+            resp.extra_headers.clear();
             bool handled_via_writer = false;
 
             handler(pctx.req, &writer, &resp, &handled_via_writer);
@@ -762,14 +977,6 @@ struct HttpServer::Impl {
                 if (writer.disconnected()) break;
             } else {
                 if (!writer.send_plain_response(resp)) break;
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(conns_mu);
-            if (entry->fd >= 0) {
-                ::close(entry->fd);
-                entry->fd = -1;
             }
         }
     }

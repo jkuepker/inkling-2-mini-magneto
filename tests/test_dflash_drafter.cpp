@@ -401,7 +401,8 @@ bool build_synthetic_checkpoint(const std::filesystem::path& dir,
                                 bool nvfp4_weights,
                                 bool write_shortlist,
                                 uint64_t seed,
-                                RefModel* ref_out) {
+                                RefModel* ref_out,
+                                uint32_t sliding_window = 32u) {
     Rng rng(seed);
     DFlashConfig cfg{};
     cfg.hidden_size       = 256u;
@@ -415,7 +416,7 @@ bool build_synthetic_checkpoint(const std::filesystem::path& dir,
     cfg.block_size        = 8u;
     cfg.conv_group_size   = 16u;
     cfg.conv_kernel_size  = 2u;
-    cfg.sliding_window    = 32u;
+    cfg.sliding_window    = sliding_window;
     cfg.mask_token_id     = 478u;
     cfg.selector_rank     = 64u;
     cfg.selector_top_k    = 16u;
@@ -1434,7 +1435,7 @@ bool test_hip_graph_parity_and_parallel_top16(HipDevice& dev) {
                          ("magneto_test_dflash_graph_" + std::to_string(static_cast<long>(::getpid()))));
 
         RefModel ref{};
-        CHECK(build_synthetic_checkpoint(tmp.dir, /*nvfp4_weights=*/true, /*write_shortlist=*/true, 0xD1F40001ULL, &ref),
+        CHECK(build_synthetic_checkpoint(tmp.dir, /*nvfp4_weights=*/true, /*write_shortlist=*/true, 0xD1F40001ULL, &ref, /*sliding_window=*/512u),
               "build synthetic NVFP4 checkpoint for HipGraph test");
 
         DFlash2Drafter drafter;
@@ -1445,9 +1446,9 @@ bool test_hip_graph_parity_and_parallel_top16(HipDevice& dev) {
         const uint32_t H       = cfg.hidden_size;
         const uint32_t kv_dim  = cfg.num_kv_heads * cfg.head_dim;
         const uint32_t V_real  = cfg.vocab_size_real;
-        const uint32_t N_ctx   = 44u; // Crosses tot_k split bucket boundary 32 -> 33..256!
+        const uint32_t N_ctx   = 280u; // Crosses tot_k split bucket boundary 256 -> 257..1024!
         const uint32_t K_draft = 7u;
-        const uint32_t ring_cap = 128u;
+        const uint32_t ring_cap = 512u;
         Rng rng(0xD1F40002ULL);
 
         DeviceBuffer d_taps[4];
@@ -1525,11 +1526,11 @@ bool test_hip_graph_parity_and_parallel_top16(HipDevice& dev) {
             uint64_t seed;
         };
         const StepCfg steps[5] = {
-            {12u, static_cast<int32_t>(ref.shortlist[1]), 0.0f, 0ULL},                 // bucket 0 (tot_k=20) -> miss 1
-            {16u, static_cast<int32_t>(ref.shortlist[2]), 0.0f, 0ULL},                 // bucket 0 (tot_k=24) -> HIT 1
-            {20u, static_cast<int32_t>(ref.shortlist[3]), 0.8f, 0xCAFEBABE12345678ULL}, // bucket 0 (T>0!)     -> HIT 2
-            {40u, static_cast<int32_t>(ref.shortlist[4]), 0.0f, 0ULL},                 // bucket 1 (tot_k=48) -> miss 2
-            {44u, static_cast<int32_t>(ref.shortlist[5]), 0.0f, 0ULL},                 // bucket 1 (tot_k=52) -> HIT 3
+            {12u,  static_cast<int32_t>(ref.shortlist[1]), 0.0f, 0ULL},                 // bucket 0 (tot_k=20  <=256) -> miss 1
+            {16u,  static_cast<int32_t>(ref.shortlist[2]), 0.0f, 0ULL},                 // bucket 0 (tot_k=24  <=256) -> HIT 1
+            {20u,  static_cast<int32_t>(ref.shortlist[3]), 0.8f, 0xCAFEBABE12345678ULL}, // bucket 0 (T>0!)            -> HIT 2
+            {260u, static_cast<int32_t>(ref.shortlist[4]), 0.0f, 0ULL},                 // bucket 1 (tot_k=268 > 256) -> miss 2
+            {264u, static_cast<int32_t>(ref.shortlist[5]), 0.0f, 0ULL},                 // bucket 1 (tot_k=272 > 256) -> HIT 3
         };
 
         struct StepSnapshot {
@@ -1705,6 +1706,352 @@ bool test_hip_graph_parity_and_parallel_top16(HipDevice& dev) {
     return true;
 }
 
+// ============================================================================
+// Test 6: Phase 5 — Coalesced WMMA `ingest` (M=128), True Single-Pass Batched
+//         `ingest_batch` + `draft_batch` (B=4, T=0 & mixed T>0 Mode B), and
+//         `draft_tree` HipGraph Capture/Replay 0-Bit-Diff vs Eager!
+// ============================================================================
+bool test_phase5_wmma_ingest_batched_draft_and_tree_graph(HipDevice& dev) {
+    std::printf("[TEST] test_phase5_wmma_ingest_batched_draft_and_tree_graph...\n");
+    TempDirGuard tmp(std::filesystem::temp_directory_path() /
+                     ("magneto_test_dflash_p5_" + std::to_string(static_cast<long>(::getpid()))));
+
+    RefModel ref{};
+    CHECK(build_synthetic_checkpoint(tmp.dir, /*nvfp4_weights=*/true, /*write_shortlist=*/true, 0xD1F50001ULL, &ref),
+          "build synthetic NVFP4 checkpoint for Phase 5 test");
+
+    DFlash2Drafter drafter;
+    CHECK_STATUS(drafter.load_and_init(tmp.dir.string(), dev, /*max_seqs=*/4u), "load_and_init Phase 5 test");
+
+    const DFlashConfig& cfg = drafter.config();
+    const uint32_t H        = cfg.hidden_size;
+    const uint32_t kv_dim   = cfg.num_kv_heads * cfg.head_dim;
+    const uint32_t V_real   = cfg.vocab_size_real;
+    const uint32_t ring_cap = 256u;
+    HipStream&     stream   = dev.compute_stream();
+    Rng            rng(0xD1F50002ULL);
+
+    // FP8_PerRow target LM head
+    std::vector<uint8_t> h_head_fp8(static_cast<size_t>(V_real) * H);
+    std::vector<float>   h_head_sc(V_real);
+    for (uint32_t v = 0u; v < V_real; ++v) {
+        h_head_sc[v] = rng.uniform_f(0.05f, 0.25f);
+        for (uint32_t c = 0u; c < H; ++c) {
+            h_head_fp8[static_cast<size_t>(v) * H + c] = encode_fp8_e4m3(rng.uniform_f(-2.0f, 2.0f));
+        }
+    }
+    DeviceBuffer d_head_w, d_head_sc, d_mask;
+    CHECK_STATUS(dev.alloc_device(h_head_fp8.size(), &d_head_w), "alloc p5 head_w");
+    CHECK_STATUS(dev.alloc_device(h_head_sc.size() * sizeof(float), &d_head_sc), "alloc p5 head_sc");
+    CHECK_STATUS(dev.alloc_device(H * 2u, &d_mask), "alloc p5 mask");
+    CHECK_STATUS(stream.upload_sync(h_head_fp8.data(), d_head_w.view(), h_head_fp8.size()), "up p5 head_w");
+    CHECK_STATUS(stream.upload_sync(h_head_sc.data(), d_head_sc.view(), h_head_sc.size() * sizeof(float)), "up p5 head_sc");
+    std::vector<uint16_t> h_mask(H);
+    for (auto& x : h_mask) x = f32_to_bf16(rng.uniform_f(-0.4f, 0.4f));
+    CHECK_STATUS(stream.upload_sync(h_mask.data(), d_mask.view(), H * 2u), "up p5 mask");
+
+    QuantWeightView w_head{};
+    w_head.data       = d_head_w.view();
+    w_head.scales     = d_head_sc.view();
+    w_head.quant_kind = QuantKind::FP8_PerRow;
+    w_head.rows       = V_real;
+    w_head.cols       = H;
+    drafter.bind_target_head(w_head);
+    drafter.set_mask_embed(d_mask.view());
+    drafter.set_stopping_thresholds(0.0f, 0.0f, 7u);
+
+    const uint64_t kv_bytes = static_cast<uint64_t>(cfg.num_layers) * 2ULL * ring_cap * kv_dim * 2ULL;
+
+    // --- 6a. Fast Coalesced BF16 WMMA `ingest` (`M = 128` tokens) determinism & finiteness ---
+    {
+        const uint32_t M_ing = 128u;
+        DeviceBuffer d_taps[4], d_kv1, d_kv2;
+        for (int i = 0; i < 4; ++i) {
+            std::vector<uint16_t> t(static_cast<size_t>(M_ing) * H);
+            for (auto& x : t) x = f32_to_bf16(rng.uniform_f(-0.4f, 0.4f));
+            CHECK_STATUS(dev.alloc_device(t.size() * 2u, &d_taps[i]), "alloc p5 ing tap");
+            CHECK_STATUS(stream.upload_sync(t.data(), d_taps[i].view(), t.size() * 2u), "up p5 ing tap");
+        }
+        CHECK_STATUS(dev.alloc_device(kv_bytes, &d_kv1), "alloc p5 kv1");
+        CHECK_STATUS(dev.alloc_device(kv_bytes, &d_kv2), "alloc p5 kv2");
+        CHECK_STATUS(stream.memset_async(d_kv1.view(), 0u, kv_bytes), "zero p5 kv1");
+        CHECK_STATUS(stream.memset_async(d_kv2.view(), 0u, kv_bytes), "zero p5 kv2");
+
+        DFlashIngestDispatch ing{};
+        for (int i = 0; i < 4; ++i) ing.tap_bufs[i] = d_taps[i].view();
+        ing.slot_idx   = 0u;
+        ing.pos0       = 0u;
+        ing.num_commit = M_ing;
+
+        ing.dflash_kv_rings = d_kv1.view();
+        CHECK_STATUS(drafter.ingest(stream, ing), "WMMA ingest M=128 run 1");
+        ing.dflash_kv_rings = d_kv2.view();
+        CHECK_STATUS(drafter.ingest(stream, ing), "WMMA ingest M=128 run 2");
+
+        std::vector<uint16_t> kv1(kv_bytes / 2u), kv2(kv_bytes / 2u);
+        CHECK_STATUS(stream.download_sync(d_kv1.view(), kv1.data(), kv_bytes), "dn p5 kv1");
+        CHECK_STATUS(stream.download_sync(d_kv2.view(), kv2.data(), kv_bytes), "dn p5 kv2");
+        CHECK(kv1 == kv2, "WMMA ingest M=128 deterministic 0-bit-diff");
+        uint32_t nonzero = 0u;
+        for (uint16_t v : kv1) {
+            const float f = bf16_to_f32(v);
+            CHECK(std::isfinite(f), "WMMA ingest M=128 KV ring finite");
+            if (f != 0.0f) ++nonzero;
+        }
+        CHECK(nonzero > 0u, "WMMA ingest M=128 produced non-zero KV entries");
+    }
+
+        // --- 6b. True Single-Pass Batched `ingest_batch` + `draft_batch` (B=4, heterogeneous pos/T) ---
+    {
+        constexpr uint32_t B = 4u;
+        const uint32_t n_commit[B] = {12u, 20u, 8u, 16u};
+        const uint32_t total_rows  = n_commit[0] + n_commit[1] + n_commit[2] + n_commit[3];
+        const uint32_t K_dr        = 5u;
+        const float    temps[B]    = {0.0f, 0.7f, 0.0f, 1.1f};
+        const uint64_t seeds[B]    = {0ULL, 0x1111222233334444ULL, 0ULL, 0x5555666677778888ULL};
+
+        DeviceBuffer d_kv_seq[B], d_kv_bat[B];
+        DeviceBuffer d_taps_packed[4];
+        DeviceBuffer d_anc_stacked;
+        DeviceBuffer d_ids_seq[B], d_prb_seq[B], d_k_seq[B], d_cid_seq[B], d_cp_seq[B];
+        DeviceBuffer d_ids_bat, d_prb_bat, d_k_bat, d_cid_bat, d_cp_bat;
+
+        for (int t = 0; t < 4; ++t) {
+            std::vector<uint16_t> tb(static_cast<size_t>(total_rows) * H);
+            for (auto& x : tb) x = f32_to_bf16(rng.uniform_f(-0.4f, 0.4f));
+            CHECK_STATUS(dev.alloc_device(tb.size() * 2u, &d_taps_packed[t]), "alloc p5 packed tap");
+            CHECK_STATUS(stream.upload_sync(tb.data(), d_taps_packed[t].view(), tb.size() * 2u), "up p5 packed tap");
+        }
+        {
+            std::vector<uint16_t> ha(static_cast<size_t>(B) * H);
+            for (auto& x : ha) x = f32_to_bf16(rng.uniform_f(-0.5f, 0.5f));
+            CHECK_STATUS(dev.alloc_device(ha.size() * 2u, &d_anc_stacked), "alloc p5 stacked anc");
+            CHECK_STATUS(stream.upload_sync(ha.data(), d_anc_stacked.view(), ha.size() * 2u), "up p5 stacked anc");
+        }
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(B) * K_dr * 4u, &d_ids_bat), "alloc bat ids");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(B) * K_dr * 4u, &d_prb_bat), "alloc bat prb");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(B) * 4u, &d_k_bat), "alloc bat k");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(B) * K_dr * 16u * 4u, &d_cid_bat), "alloc bat cid");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(B) * K_dr * 16u * 4u, &d_cp_bat), "alloc bat cp");
+
+        uint32_t row_offs[B]{};
+        uint32_t cur_off = 0u;
+        for (uint32_t b = 0u; b < B; ++b) {
+            row_offs[b] = cur_off;
+            cur_off    += n_commit[b];
+            drafter.reset_slot(b, 0u);
+            CHECK_STATUS(dev.alloc_device(kv_bytes, &d_kv_seq[b]), "alloc p5 kv_seq");
+            CHECK_STATUS(dev.alloc_device(kv_bytes, &d_kv_bat[b]), "alloc p5 kv_bat");
+            CHECK_STATUS(stream.memset_async(d_kv_seq[b].view(), 0u, kv_bytes), "zero p5 kv_seq");
+            CHECK_STATUS(stream.memset_async(d_kv_bat[b].view(), 0u, kv_bytes), "zero p5 kv_bat");
+
+            CHECK_STATUS(dev.alloc_device(K_dr * 4u, &d_ids_seq[b]), "alloc seq ids");
+            CHECK_STATUS(dev.alloc_device(K_dr * 4u, &d_prb_seq[b]), "alloc seq prb");
+            CHECK_STATUS(dev.alloc_device(4u, &d_k_seq[b]), "alloc seq k");
+            CHECK_STATUS(dev.alloc_device(K_dr * 16u * 4u, &d_cid_seq[b]), "alloc seq cid");
+            CHECK_STATUS(dev.alloc_device(K_dr * 16u * 4u, &d_cp_seq[b]), "alloc seq cp");
+        }
+
+        // 1. Sequential reference across B=4 slots
+        drafter.set_use_hip_graphs(false);
+        for (uint32_t b = 0u; b < B; ++b) {
+            DFlashIngestDispatch ing{};
+            for (int t = 0; t < 4; ++t) {
+                ing.tap_bufs[t] = d_taps_packed[t].view().slice(
+                    static_cast<uint64_t>(row_offs[b]) * H * 2ULL,
+                    static_cast<uint64_t>(n_commit[b]) * H * 2ULL);
+            }
+            ing.dflash_kv_rings = d_kv_seq[b].view();
+            ing.slot_idx        = b;
+            ing.pos0            = 0u;
+            ing.num_commit      = n_commit[b];
+            CHECK_STATUS(drafter.ingest(stream, ing), "seq ingest slot");
+
+            DFlashDraftDispatch dr{};
+            dr.anchor_embed    = d_anc_stacked.view().slice(static_cast<uint64_t>(b) * H * 2ULL, H * 2ULL);
+            dr.dflash_kv_rings = d_kv_seq[b].view();
+            dr.out_draft_ids   = d_ids_seq[b].view();
+            dr.out_draft_probs = d_prb_seq[b].view();
+            dr.out_draft_k     = d_k_seq[b].view();
+            dr.out_cand_ids    = d_cid_seq[b].view();
+            dr.out_cand_probs  = d_cp_seq[b].view();
+            dr.slot_idx        = b;
+            dr.anchor_pos      = n_commit[b];
+            dr.anchor_tok      = static_cast<int32_t>(ref.shortlist[b + 1u]);
+            dr.max_k           = K_dr;
+            dr.temperature     = temps[b];
+            dr.rng_seed        = seeds[b];
+            dr.ignore_eos      = true;
+            CHECK_STATUS(drafter.draft_linear(stream, dr), "seq draft slot");
+        }
+
+        // 2. True single-pass batched `ingest_batch` + `draft_batch`!
+        DFlashIngestBatchDispatch ing_b{};
+        for (int t = 0; t < 4; ++t) ing_b.tap_bufs[t] = d_taps_packed[t].view();
+        ing_b.batch_size = B;
+        ing_b.total_rows = total_rows;
+
+        DFlashDraftBatchDispatch dr_b{};
+        dr_b.anchor_embeds   = d_anc_stacked.view();
+        dr_b.mask_embed      = d_mask.view();
+        dr_b.draft_unembed   = w_head;
+        dr_b.out_draft_ids   = d_ids_bat.view();
+        dr_b.out_draft_probs = d_prb_bat.view();
+        dr_b.out_draft_k     = d_k_bat.view();
+        dr_b.out_cand_ids    = d_cid_bat.view();
+        dr_b.out_cand_probs  = d_cp_bat.view();
+        dr_b.batch_size      = B;
+        dr_b.max_k           = K_dr;
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            drafter.reset_slot(b, 0u);
+            ing_b.slots[b].dflash_kv_rings = d_kv_bat[b].view();
+            ing_b.slots[b].slot_idx        = b;
+            ing_b.slots[b].pos0            = 0u;
+            ing_b.slots[b].row_offset      = row_offs[b];
+            ing_b.slots[b].num_commit      = n_commit[b];
+
+            dr_b.slots[b].dflash_kv_rings = d_kv_bat[b].view();
+            dr_b.slots[b].slot_idx        = b;
+            dr_b.slots[b].anchor_pos      = n_commit[b];
+            dr_b.slots[b].anchor_tok      = static_cast<int32_t>(ref.shortlist[b + 1u]);
+            dr_b.slots[b].temperature     = temps[b];
+            dr_b.slots[b].rng_seed        = seeds[b];
+            dr_b.slots[b].ignore_eos      = true;
+        }
+
+        CHECK_STATUS(drafter.ingest_batch(stream, ing_b), "batched ingest_batch B=4");
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            CHECK(drafter.cursor(b).committed_len == n_commit[b], "ingest_batch cursor advanced");
+        }
+
+        CHECK_STATUS(drafter.draft_batch(stream, dr_b), "batched draft_batch B=4");
+
+        std::vector<uint32_t> kb_all(B);
+        std::vector<int32_t>  id_b_all(static_cast<size_t>(B) * K_dr);
+        std::vector<float>    pr_b_all(static_cast<size_t>(B) * K_dr);
+        CHECK_STATUS(stream.download_sync(d_k_bat.view(), kb_all.data(), B * 4u), "dn kb_all");
+        CHECK_STATUS(stream.download_sync(d_ids_bat.view(), id_b_all.data(), id_b_all.size() * 4u), "dn id_b_all");
+        CHECK_STATUS(stream.download_sync(d_prb_bat.view(), pr_b_all.data(), pr_b_all.size() * 4u), "dn pr_b_all");
+
+        // Compare KV rings & drafted outputs per slot!
+        for (uint32_t b = 0u; b < B; ++b) {
+            std::vector<uint16_t> kvs(kv_bytes / 2u), kvb(kv_bytes / 2u);
+            CHECK_STATUS(stream.download_sync(d_kv_seq[b].view(), kvs.data(), kv_bytes), "dn seq kv");
+            CHECK_STATUS(stream.download_sync(d_kv_bat[b].view(), kvb.data(), kv_bytes), "dn bat kv");
+            double max_kv_diff = 0.0;
+            for (size_t i = 0u; i < kvs.size(); ++i) {
+                const float fb = bf16_to_f32(kvb[i]);
+                CHECK(std::isfinite(fb), "batched KV ring finite");
+                max_kv_diff = std::max(max_kv_diff, std::fabs(static_cast<double>(fb) - static_cast<double>(bf16_to_f32(kvs[i]))));
+            }
+            CHECK(max_kv_diff <= 2e-2, "ingest_batch KV ring matches sequential ingest!");
+
+            uint32_t ks = 0u;
+            std::vector<int32_t> id_s(K_dr);
+            std::vector<float>   pr_s(K_dr);
+            CHECK_STATUS(stream.download_sync(d_k_seq[b].view(), &ks, 4u), "dn ks");
+            CHECK_STATUS(stream.download_sync(d_ids_seq[b].view(), id_s.data(), K_dr * 4u), "dn ids_s");
+            CHECK_STATUS(stream.download_sync(d_prb_seq[b].view(), pr_s.data(), K_dr * 4u), "dn prb_s");
+
+            CHECK(kb_all[b] == ks && kb_all[b] == K_dr, "draft_batch draft_k matches sequential");
+            for (uint32_t k = 0u; k < K_dr; ++k) {
+                const int32_t id_b = id_b_all[static_cast<size_t>(b) * K_dr + k];
+                const float   pr_b = pr_b_all[static_cast<size_t>(b) * K_dr + k];
+                CHECK(id_b >= 0 && static_cast<uint32_t>(id_b) < V_real, "draft_batch valid token ID");
+                CHECK(std::isfinite(pr_b) && pr_b > 0.0f && pr_b <= 1.0001f, "draft_batch valid prob");
+                if (temps[b] == 0.0f) {
+                    CHECK(id_b == id_s[k], "draft_batch T=0 greedy IDs match sequential draft_linear!");
+                }
+            }
+        }
+    }
+
+    // --- 6c. `draft_tree` HipGraph Capture & Replay 0-Bit-Diff vs Eager! ---
+    {
+        DeviceBuffer d_kv, d_taps[4], d_anc, d_ids, d_prb, d_k;
+        CHECK_STATUS(dev.alloc_device(kv_bytes, &d_kv), "alloc tree kv");
+        CHECK_STATUS(stream.memset_async(d_kv.view(), 0u, kv_bytes), "zero tree kv");
+        const uint32_t N_ctx = 20u;
+        for (int t = 0; t < 4; ++t) {
+            std::vector<uint16_t> tb(static_cast<size_t>(N_ctx) * H);
+            for (auto& x : tb) x = f32_to_bf16(rng.uniform_f(-0.4f, 0.4f));
+            CHECK_STATUS(dev.alloc_device(tb.size() * 2u, &d_taps[t]), "alloc tree tap");
+            CHECK_STATUS(stream.upload_sync(tb.data(), d_taps[t].view(), tb.size() * 2u), "up tree tap");
+        }
+        std::vector<uint16_t> ha(H);
+        for (auto& x : ha) x = f32_to_bf16(rng.uniform_f(-0.5f, 0.5f));
+        CHECK_STATUS(dev.alloc_device(H * 2u, &d_anc), "alloc tree anc");
+        CHECK_STATUS(stream.upload_sync(ha.data(), d_anc.view(), H * 2u), "up tree anc");
+        CHECK_STATUS(dev.alloc_device(7u * 4u, &d_ids), "alloc tree ids");
+        CHECK_STATUS(dev.alloc_device(7u * 4u, &d_prb), "alloc tree prb");
+        CHECK_STATUS(dev.alloc_device(4u, &d_k), "alloc tree k");
+
+        drafter.reset_slot(0u, 0u);
+        DFlashIngestDispatch ing{};
+        for (int t = 0; t < 4; ++t) ing.tap_bufs[t] = d_taps[t].view();
+        ing.dflash_kv_rings = d_kv.view();
+        ing.slot_idx        = 0u;
+        ing.pos0            = 0u;
+        ing.num_commit      = N_ctx;
+        CHECK_STATUS(drafter.ingest(stream, ing), "tree ingest");
+
+        DFlashTreeConfig tcfg{};
+        tcfg.max_tree_rows = 8u;
+        const uint32_t apos_list[3] = {12u, 16u, 20u};
+
+        auto run_tree_steps = [&](bool use_graphs, std::vector<DFlashTreePlan>* plans, std::vector<uint32_t>* tks) -> bool {
+            drafter.set_use_hip_graphs(use_graphs);
+            plans->resize(3u);
+            tks->resize(3u);
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                DFlashDraftDispatch dr{};
+                dr.anchor_embed    = d_anc.view();
+                dr.dflash_kv_rings = d_kv.view();
+                dr.out_draft_ids   = d_ids.view();
+                dr.out_draft_probs = d_prb.view();
+                dr.out_draft_k     = d_k.view();
+                dr.slot_idx        = 0u;
+                dr.anchor_pos      = apos_list[i];
+                dr.anchor_tok      = static_cast<int32_t>(ref.shortlist[i + 1u]);
+                dr.max_k           = 7u;
+                dr.ignore_eos      = true;
+                CHECK_STATUS(drafter.draft_tree(stream, dr, tcfg), "draft_tree step");
+                CHECK_STATUS(stream.download_sync(d_k.view(), &(*tks)[i], sizeof(uint32_t)), "dn tree k");
+                CHECK_STATUS(drafter.download_tree_plan(stream, apos_list[i], (*tks)[i], &(*plans)[i]), "dn tree plan");
+            }
+            return true;
+        };
+
+        std::vector<DFlashTreePlan> eager_plans, graph_plans;
+        std::vector<uint32_t>       eager_tks, graph_tks;
+        CHECK(run_tree_steps(false, &eager_plans, &eager_tks), "run eager draft_tree");
+        drafter.clear_hip_graphs();
+        CHECK(run_tree_steps(true, &graph_plans, &graph_tks), "run graph draft_tree");
+
+        CHECK(drafter.hip_graph_misses() == 1u && drafter.hip_graph_hits() >= 2u,
+              "draft_tree HipGraph captured 1 graph and replayed >= 2 hits!");
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            CHECK(graph_tks[i] == eager_tks[i], "draft_tree HipGraph vs eager trunk_k 0-bit-diff");
+            CHECK(graph_plans[i].R == eager_plans[i].R && graph_plans[i].is_tree == eager_plans[i].is_tree,
+                  "draft_tree HipGraph vs eager tree R 0-bit-diff");
+            for (uint32_t r = 0u; r < graph_plans[i].R; ++r) {
+                CHECK(graph_plans[i].token_ids[r] == eager_plans[i].token_ids[r] &&
+                      graph_plans[i].parent[r] == eager_plans[i].parent[r] &&
+                      graph_plans[i].ancestor_mask[r] == eager_plans[i].ancestor_mask[r] &&
+                      graph_plans[i].pos_lane[r] == eager_plans[i].pos_lane[r],
+                      "draft_tree HipGraph vs eager tree topology 0-bit-diff!");
+            }
+        }
+        drafter.clear_hip_graphs();
+    }
+
+    ++g_stats.passed;
+    std::printf("[PASS] test_phase5_wmma_ingest_batched_draft_and_tree_graph\n");
+    return true;
+}
+
 } // namespace
 
 } // namespace magneto::test
@@ -1729,6 +2076,7 @@ int main() {
     ok &= magneto::test::test_commit_open_zero_rollback_cursor(*dev);
     ok &= magneto::test::test_real_dflash2_nvfp4_qat_checkpoint(*dev);
     ok &= magneto::test::test_hip_graph_parity_and_parallel_top16(*dev);
+    ok &= magneto::test::test_phase5_wmma_ingest_batched_draft_and_tree_graph(*dev);
 
     std::printf("\n=== test_dflash_drafter summary: %d passed, %d failed ===\n",
                 magneto::test::g_stats.passed, magneto::test::g_stats.failed);

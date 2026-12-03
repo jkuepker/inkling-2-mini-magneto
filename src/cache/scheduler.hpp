@@ -38,6 +38,7 @@ struct PrefillTask {
     uint32_t         chunk_start    = 0;       // Start token position (pos0)
     uint32_t         chunk_tokens   = 0;       // Number of tokens in this chunk (<= prefill_chunk / busy_chunk)
     bool             is_final_chunk = false;   // True when chunk_start + chunk_tokens == prompt_len
+    bool             has_restored_dflash_state = false; // True when prefix cache restored DFlash2 KV rings
 };
 
 // Describes one active sequence scheduled for decode (or speculative verify) in the current GPU step.
@@ -71,6 +72,10 @@ public:
     ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
     ContinuousBatchScheduler& operator=(const ContinuousBatchScheduler&) = delete;
 
+    // Override effective max prefill chunk rows (e.g., 4224 or VRAM-aware 2304 fallback from InklingGraph).
+    void set_max_chunk_rows(uint32_t max_chunk_rows) noexcept;
+    uint32_t max_chunk_rows() const noexcept;
+
     // Submit a new generation request into the waiting queue.
     Status enqueue(GenerationRequest req, TokenCallback on_event);
 
@@ -79,20 +84,24 @@ public:
     Status schedule_next_step(SchedulerStepPlan* out_plan);
 
     // Record completion of a prefill chunk (`chunk_tokens` processed).
-    // When `chunk_start + chunk_tokens == prompt_len`, captures prompt-boundary Ring Snapshot.
+    // When `chunk_start + chunk_tokens == prompt_len`, schedules deferred prompt-boundary Ring Snapshot
+    // (`dflash_state_valid` indicates whether `slot.dflash_kv_rings` holds a valid `[P-2048..P)` window).
     // If `first_sampled_token >= 0`, immediately emits token 1 and transitions to Decoding.
     Status complete_prefill_chunk(uint32_t slot_id,
                                   uint32_t chunk_tokens,
-                                  int32_t first_sampled_token = -1);
+                                  int32_t first_sampled_token = -1,
+                                  bool dflash_state_valid = true);
 
     // Record newly accepted decode/verify tokens (1..16 tokens) for `slot_id`,
     // streaming SSE events and releasing the slot when EOS/stop/max_tokens is reached.
+    // `ring_rows_written` optionally supplies exact GPU ring rows written (`R_exec` / `plan.R` / `R_s`).
     Status commit_decode_tokens(uint32_t slot_id,
                                 const int32_t* accepted_tokens,
                                 uint32_t num_tokens,
                                 uint32_t spec_proposed = 0,
                                 uint32_t spec_accepted = 0,
-                                bool from_suffix_automaton = false);
+                                bool from_suffix_automaton = false,
+                                uint32_t ring_rows_written = 0);
 
     // Record GPU step execution time for Prometheus telemetry.
     void record_gpu_step_time(double step_seconds) noexcept;
@@ -116,6 +125,11 @@ private:
         SequenceKVState*  kv_slot        = nullptr;
         uint32_t          prefill_cursor = 0;
         int32_t           last_token     = 0;
+        bool              has_restored_dflash_state  = false;
+        bool              dflash_state_valid         = false;
+        bool              pending_snapshot           = false;
+        uint32_t          decode_steps_since_prefill = 0;
+        uint32_t          max_ring_offset            = 0;
         std::vector<int32_t> generated_tokens;
         RequestMetrics    metrics{};
         std::chrono::steady_clock::time_point t_admit{};
@@ -133,6 +147,7 @@ private:
     EngineConfig    cfg_;
     KVCacheManager& kv_mgr_;
     HipStream&      stream_;
+    uint32_t        max_chunk_rows_override_ = 0;
 
     mutable std::mutex         mu_;
     std::vector<ActiveSlot>    slots_;

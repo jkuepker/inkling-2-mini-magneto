@@ -19,12 +19,41 @@ namespace magneto::cache {
 
 namespace {
 
-// Batches multiple VRAM -> host D2H transfers through a single bounded PinnedView staging slab,
-// synchronizing only when staging fills or at end-of-snapshot.
+// Batches multiple VRAM -> host D2H transfers through a single bounded PinnedView staging slab.
+// When `staging.size >= 8 MiB` and `HipEvent` is supported, splits `staging` into two equal halves
+// (e.g., 2 x 32 MiB) so PCIe DMA into half `b^1` overlaps 100% with CPU `memcpy` out of half `b`!
 class PinnedBatchDownloader {
 public:
-    PinnedBatchDownloader(HipStream& stream, const PinnedView& staging) noexcept
-        : stream_(stream), staging_(staging) {}
+    PinnedBatchDownloader(HipStream& stream,
+                          const PinnedView& staging,
+                          HipEvent* ext_ev0 = nullptr,
+                          HipEvent* ext_ev1 = nullptr) noexcept
+        : stream_(stream), staging_(staging) {
+        if (staging_.valid() && staging_.size >= (8ULL << 20)) {
+            const uint64_t half = (staging_.size / 2ULL) & ~(kSsdFileAlign - 1ULL);
+            if (half > 0 && half * 2ULL <= staging_.size) {
+                if (ext_ev0 != nullptr && ext_ev1 != nullptr) {
+                    ev_ptr_[0]       = ext_ev0;
+                    ev_ptr_[1]       = ext_ev1;
+                    half_size_       = half;
+                    double_buffered_ = true;
+                } else {
+                    std::unique_ptr<HipEvent> e0, e1;
+                    if (HipEvent::create(false, &e0).ok() && HipEvent::create(false, &e1).ok()) {
+                        owned_ev_[0]     = std::move(e0);
+                        owned_ev_[1]     = std::move(e1);
+                        ev_ptr_[0]       = owned_ev_[0].get();
+                        ev_ptr_[1]       = owned_ev_[1].get();
+                        half_size_       = half;
+                        double_buffered_ = true;
+                    }
+                }
+            }
+        }
+        if (!double_buffered_) {
+            half_size_ = staging_.size;
+        }
+    }
 
     Status enqueue_d2h(const DeviceView& src_dev,
                        uint64_t src_off,
@@ -42,23 +71,24 @@ public:
         uint64_t off = src_off;
         uint8_t* dst = host_dst;
         while (rem > 0) {
-            if (cursor_ == staging_.size) {
-                Status st = flush();
+            if (cursor_[cur_] == half_size_) {
+                Status st = rotate_buffer();
                 if (!st.ok()) return st;
             }
-            const uint64_t avail = staging_.size - cursor_;
+            const uint64_t avail = half_size_ - cursor_[cur_];
             const uint64_t chunk = std::min(rem, avail);
+            const uint64_t stage_off = static_cast<uint64_t>(cur_) * half_size_ + cursor_[cur_];
 
             Status st = stream_.download_async(src_dev.slice(off, chunk),
-                                               staging_.slice(cursor_, chunk),
+                                               staging_.slice(stage_off, chunk),
                                                chunk);
             if (!st.ok()) return st;
 
-            pending_.push_back(PendingCopy{cursor_, dst, chunk});
-            cursor_ += chunk;
-            off     += chunk;
-            dst     += chunk;
-            rem     -= chunk;
+            pending_[cur_].push_back(PendingCopy{stage_off, dst, chunk});
+            cursor_[cur_] += chunk;
+            off           += chunk;
+            dst           += chunk;
+            rem           -= chunk;
         }
         return Status::Ok();
     }
@@ -93,19 +123,36 @@ public:
     }
 
     Status flush() {
-        if (pending_.empty()) return Status::Ok();
-        Status st = stream_.synchronize();
-        if (!st.ok()) {
-            pending_.clear();
-            cursor_ = 0;
+        if (!double_buffered_) {
+            return drain_slot(0, /*use_event=*/false);
+        }
+        if (!pending_[cur_].empty()) {
+            Status rst = stream_.record_event(*ev_ptr_[cur_]);
+            if (!rst.ok()) {
+                // Fall back to stream sync if record_event is unsupported
+                Status st0 = (inflight_ >= 0) ? drain_slot(inflight_, /*use_event=*/false) : Status::Ok();
+                inflight_ = -1;
+                Status st1 = drain_slot(cur_, /*use_event=*/false);
+                return st0.ok() ? st1 : st0;
+            }
+            if (inflight_ >= 0) {
+                Status st = drain_slot(inflight_, /*use_event=*/true);
+                inflight_ = -1;
+                if (!st.ok()) {
+                    pending_[cur_].clear();
+                    cursor_[cur_] = 0;
+                    return st;
+                }
+            }
+            Status st = drain_slot(cur_, /*use_event=*/true);
+            cur_ = 0;
             return st;
         }
-        const auto* stage_base = static_cast<const uint8_t*>(staging_.host_ptr);
-        for (const auto& p : pending_) {
-            std::memcpy(p.host_dst, stage_base + p.stage_off, static_cast<size_t>(p.bytes));
+        if (inflight_ >= 0) {
+            Status st = drain_slot(inflight_, /*use_event=*/true);
+            inflight_ = -1;
+            return st;
         }
-        pending_.clear();
-        cursor_ = 0;
         return Status::Ok();
     }
 
@@ -116,18 +163,84 @@ private:
         uint64_t bytes     = 0;
     };
 
-    HipStream&               stream_;
-    PinnedView               staging_;
-    uint64_t                 cursor_ = 0;
-    std::vector<PendingCopy> pending_;
+    Status drain_slot(int slot, bool use_event) {
+        if (pending_[slot].empty()) {
+            cursor_[slot] = 0;
+            return Status::Ok();
+        }
+        Status st = use_event ? ev_ptr_[slot]->synchronize() : stream_.synchronize();
+        if (!st.ok()) {
+            pending_[slot].clear();
+            cursor_[slot] = 0;
+            return st;
+        }
+        const auto* stage_base = static_cast<const uint8_t*>(staging_.host_ptr);
+        for (const auto& p : pending_[slot]) {
+            std::memcpy(p.host_dst, stage_base + p.stage_off, static_cast<size_t>(p.bytes));
+        }
+        pending_[slot].clear();
+        cursor_[slot] = 0;
+        return Status::Ok();
+    }
+
+    Status rotate_buffer() {
+        if (!double_buffered_) {
+            return drain_slot(0, /*use_event=*/false);
+        }
+        Status rst = stream_.record_event(*ev_ptr_[cur_]);
+        if (!rst.ok()) {
+            if (inflight_ >= 0) {
+                Status st0 = drain_slot(inflight_, /*use_event=*/false);
+                inflight_ = -1;
+                if (!st0.ok()) return st0;
+            }
+            return drain_slot(cur_, /*use_event=*/false);
+        }
+        const int next = cur_ ^ 1;
+        if (inflight_ == next) {
+            Status st = drain_slot(next, /*use_event=*/true);
+            inflight_ = -1;
+            if (!st.ok()) return st;
+        }
+        inflight_ = cur_;
+        cur_      = next;
+        return Status::Ok();
+    }
+
+    HipStream&                 stream_;
+    PinnedView                 staging_;
+    uint64_t                   half_size_       = 0;
+    bool                       double_buffered_ = false;
+    int                        cur_             = 0;
+    int                        inflight_        = -1;
+    uint64_t                   cursor_[2]       = {0, 0};
+    std::vector<PendingCopy>   pending_[2];
+    std::unique_ptr<HipEvent>  owned_ev_[2];
+    HipEvent*                  ev_ptr_[2]       = {nullptr, nullptr};
 };
 
 // Batches multiple host -> VRAM H2D transfers through a single bounded PinnedView staging slab,
-// synchronizing only when staging fills or at end-of-restore.
+// using 2x half double-buffering via `HipEvent` when available to overlap CPU `memcpy` + PCIe H2D.
 class PinnedBatchUploader {
 public:
     PinnedBatchUploader(HipStream& stream, const PinnedView& staging) noexcept
-        : stream_(stream), staging_(staging) {}
+        : stream_(stream), staging_(staging) {
+        if (staging_.valid() && staging_.size >= (8ULL << 20)) {
+            const uint64_t half = (staging_.size / 2ULL) & ~(kSsdFileAlign - 1ULL);
+            if (half > 0 && half * 2ULL <= staging_.size) {
+                std::unique_ptr<HipEvent> e0, e1;
+                if (HipEvent::create(false, &e0).ok() && HipEvent::create(false, &e1).ok()) {
+                    ev_[0]          = std::move(e0);
+                    ev_[1]          = std::move(e1);
+                    half_size_      = half;
+                    double_buffered_ = true;
+                }
+            }
+        }
+        if (!double_buffered_) {
+            half_size_ = staging_.size;
+        }
+    }
 
     Status enqueue_h2d(const uint8_t* host_src,
                        const DeviceView& dst_dev,
@@ -147,23 +260,24 @@ public:
         auto*          stage_base = static_cast<uint8_t*>(staging_.host_ptr);
 
         while (rem > 0) {
-            if (cursor_ == staging_.size) {
-                Status st = flush();
+            if (cursor_[cur_] == half_size_) {
+                Status st = rotate_buffer();
                 if (!st.ok()) return st;
             }
-            const uint64_t avail = staging_.size - cursor_;
-            const uint64_t chunk = std::min(rem, avail);
+            const uint64_t avail     = half_size_ - cursor_[cur_];
+            const uint64_t chunk     = std::min(rem, avail);
+            const uint64_t stage_off = static_cast<uint64_t>(cur_) * half_size_ + cursor_[cur_];
 
-            std::memcpy(stage_base + cursor_, src, static_cast<size_t>(chunk));
-            Status st = stream_.upload_async(staging_.slice(cursor_, chunk),
+            std::memcpy(stage_base + stage_off, src, static_cast<size_t>(chunk));
+            Status st = stream_.upload_async(staging_.slice(stage_off, chunk),
                                              dst_dev.slice(off, chunk),
                                              chunk);
             if (!st.ok()) return st;
 
-            cursor_ += chunk;
-            off     += chunk;
-            src     += chunk;
-            rem     -= chunk;
+            cursor_[cur_] += chunk;
+            off           += chunk;
+            src           += chunk;
+            rem           -= chunk;
         }
         return Status::Ok();
     }
@@ -202,16 +316,52 @@ public:
     }
 
     Status flush() {
-        if (cursor_ == 0) return Status::Ok();
+        if (cursor_[0] == 0 && cursor_[1] == 0 && inflight_ < 0) return Status::Ok();
         Status st = stream_.synchronize();
-        cursor_ = 0;
+        cursor_[0] = 0;
+        cursor_[1] = 0;
+        inflight_  = -1;
+        cur_       = 0;
         return st;
     }
 
 private:
-    HipStream& stream_;
-    PinnedView staging_;
-    uint64_t   cursor_ = 0;
+    Status rotate_buffer() {
+        if (!double_buffered_) {
+            Status st = stream_.synchronize();
+            cursor_[0] = 0;
+            return st;
+        }
+        Status rst = stream_.record_event(*ev_[cur_]);
+        if (!rst.ok()) {
+            Status st = stream_.synchronize();
+            cursor_[0] = 0;
+            cursor_[1] = 0;
+            inflight_  = -1;
+            cur_       = 0;
+            return st;
+        }
+        const int next = cur_ ^ 1;
+        if (inflight_ == next) {
+            Status st = ev_[next]->synchronize();
+            if (!st.ok()) return st;
+            cursor_[next] = 0;
+            inflight_     = -1;
+        }
+        inflight_ = cur_;
+        cur_      = next;
+        cursor_[cur_] = 0;
+        return Status::Ok();
+    }
+
+    HipStream&                stream_;
+    PinnedView                staging_;
+    uint64_t                  half_size_       = 0;
+    bool                      double_buffered_ = false;
+    int                       cur_             = 0;
+    int                       inflight_        = -1;
+    uint64_t                  cursor_[2]       = {0, 0};
+    std::unique_ptr<HipEvent> ev_[2];
 };
 
 } // namespace
@@ -244,6 +394,97 @@ uint64_t compute_leaf_ring_snapshot_bytes(const SequenceKVState& slot,
 
     const uint64_t hot_bytes = slot.full_hot_bf16.valid() ? geom.full_hot_bf16_bytes : 0ULL;
     return swa_bytes + conv_bytes + draft_bytes + hot_bytes;
+}
+
+Status prepare_leaf_ring_snapshot_unroll(const SequenceKVState& slot,
+                                         const KVPoolGeometry& geom,
+                                         const int32_t* token_ids,
+                                         uint32_t prompt_len,
+                                         const Hash256& build_fp,
+                                         LeafRingSnapshotData* out_snap,
+                                         KvRingSnapshotDispatch* out_disp,
+                                         bool* out_can_gpu_unroll) {
+    if (out_snap == nullptr || out_disp == nullptr || out_can_gpu_unroll == nullptr ||
+        token_ids == nullptr || prompt_len == 0) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "prepare_leaf_ring_snapshot_unroll: invalid arguments");
+    }
+
+    const uint32_t swa_rows  = std::min<uint32_t>(prompt_len, geom.swa_ring_cap);
+    const uint64_t swa_bytes = slot.swa_kv_rings.valid()
+        ? (static_cast<uint64_t>(kNumLocalVisits) * swa_rows * geom.visit_token_bytes)
+        : 0ULL;
+    const uint64_t conv_bytes = slot.conv_rings.valid() ? geom.conv_rings_bytes : 0ULL;
+
+    const DFlashKVViews dfv = get_dflash_kv_views(slot);
+    const DSparkKVViews dv  = get_dspark_kv_views(slot);
+    const bool has_dflash = slot.dflash_kv_rings.valid() && dfv.kv_k[0].valid();
+    const bool has_dspark = !has_dflash && slot.dspark_kv_rings.valid() &&
+                            slot.dspark_f_rnn_ring.valid() && dv.dspark_l1_cap > 0;
+
+    uint8_t  draft_flags    = kDraftStateNone;
+    uint32_t draft_ctx_rows = 0;
+    uint64_t draft_bytes    = 0;
+
+    if (has_dflash) {
+        draft_flags    = kDraftStateDFlash2;
+        draft_ctx_rows = std::min<uint32_t>(prompt_len, dfv.ring_cap);
+        draft_bytes    = static_cast<uint64_t>(kDFlashNumLayers) * 2ULL * draft_ctx_rows *
+                         (static_cast<uint64_t>(kDFlashNumKVHeads) * kDFlashHeadDim * sizeof(uint16_t));
+    } else if (has_dspark) {
+        draft_flags       = kDraftStateDSpark;
+        const uint32_t dspark_local_rows = std::min<uint32_t>(prompt_len, dv.dspark_ring_cap);
+        const uint32_t dspark_l1_rows    = std::min<uint32_t>(prompt_len, dv.dspark_l1_cap);
+        draft_ctx_rows    = dspark_l1_rows;
+        draft_bytes       = (2ULL * dspark_local_rows + dspark_l1_rows) * (2ULL * kKVDim * sizeof(uint16_t)) +
+                            geom.dspark_f_rnn_bytes;
+    }
+
+    const uint64_t hot_bytes   = slot.full_hot_bf16.valid() ? geom.full_hot_bf16_bytes : 0ULL;
+    const uint64_t total_bytes = swa_bytes + conv_bytes + draft_bytes + hot_bytes;
+
+    out_snap->entry_hash      = compute_leaf_tail_hash(token_ids, prompt_len, build_fp);
+    out_snap->build_fp        = build_fp;
+    out_snap->prompt_len      = prompt_len;
+    out_snap->swa_rows        = swa_rows;
+    out_snap->draft_ctx_rows  = draft_ctx_rows;
+    out_snap->kv_dtype        = geom.kv_dtype;
+    out_snap->has_draft_state = draft_flags;
+    out_snap->swa_bytes       = swa_bytes;
+    out_snap->conv_bytes      = conv_bytes;
+    out_snap->draft_bytes     = draft_bytes;
+    out_snap->hot_bf16_bytes  = hot_bytes;
+
+    *out_disp = KvRingSnapshotDispatch{};
+    out_disp->swa_kv_rings    = slot.swa_kv_rings;
+    out_disp->conv_rings      = slot.conv_rings;
+    out_disp->full_hot_bf16   = slot.full_hot_bf16;
+    out_disp->dflash_kv_rings = has_dflash ? slot.dflash_kv_rings : DeviceView{};
+    out_disp->prompt_len      = prompt_len;
+    out_disp->ring_capacity   = geom.swa_ring_cap;
+    out_disp->kv_dtype        = geom.kv_dtype;
+    out_disp->include_dflash  = has_dflash;
+
+    *out_can_gpu_unroll = (!has_dspark && total_bytes > 0ULL);
+    return Status::Ok();
+}
+
+Status download_flat_snapshot_to_host(HipStream& stream,
+                                      const PinnedView& staging,
+                                      const DeviceView& flat_dev,
+                                      uint8_t* host_dst,
+                                      uint64_t total_bytes,
+                                      HipEvent* ev0,
+                                      HipEvent* ev1) {
+    if (total_bytes == 0ULL) return Status::Ok();
+    if (!staging.valid() || !flat_dev.valid() || flat_dev.size < total_bytes || host_dst == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "download_flat_snapshot_to_host: invalid buffer");
+    }
+    PinnedBatchDownloader dl(stream, staging, ev0, ev1);
+    Status st = dl.enqueue_d2h(flat_dev.slice(0ULL, total_bytes), 0ULL, host_dst, total_bytes);
+    if (!st.ok()) return st;
+    return dl.flush();
 }
 
 Status capture_leaf_ring_snapshot(const SequenceKVState& slot,

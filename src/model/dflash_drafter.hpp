@@ -103,14 +103,57 @@ struct DFlashSlotCursor {
     bool     has_open      = false;
 };
 
+struct DFlashIngestBatchSlot {
+    DeviceView dflash_kv_rings; // [5, 2, 2112, 8, 128] BF16 per-slot VRAM rings
+    uint32_t   slot_idx   = 0u;
+    uint32_t   pos0       = 0u;
+    uint32_t   row_offset = 0u; // Start row in packed tap_bufs[4] (`[total_rows, 2304]`)
+    uint32_t   num_commit = 0u; // 1..8 committed rows for this slot
+};
+
+struct DFlashIngestBatchDispatch {
+    static constexpr uint32_t kMaxBatchSlots = 16u;
+    DeviceView            tap_bufs[4]; // [total_rows, 2304] BF16 packed across B slots
+    DFlashIngestBatchSlot slots[kMaxBatchSlots]{};
+    uint32_t              batch_size = 0u;
+    uint32_t              total_rows = 0u;
+};
+
+struct DFlashDraftBatchSlot {
+    DeviceView dflash_kv_rings; // [5, 2, 2112, 8, 128] BF16 per-slot VRAM rings
+    uint32_t   slot_idx    = 0u;
+    uint32_t   anchor_pos  = 0u;
+    int32_t    anchor_tok  = 0;
+    float      temperature = 0.0f;
+    uint64_t   rng_seed    = 0u;
+    bool       ignore_eos  = false;
+};
+
+struct DFlashDraftBatchDispatch {
+    static constexpr uint32_t kMaxBatchSlots = 16u;
+    DeviceView           anchor_embeds;    // [B, 2304] BF16 (stacked anchor embeddings for all B slots)
+    DeviceView           mask_embed;       // [2304] BF16
+    QuantWeightView      draft_unembed;    // Target unembed or shortlist lm_head
+    DeviceView           shortlist_ids;    // Optional [32768] U32
+    DeviceView           out_draft_ids;    // [B, max_k] I32 proposed draft token IDs
+    DeviceView           out_draft_probs;  // [B, max_k] F32 top-1 / sampled probs
+    DeviceView           out_draft_k;      // [B] U32 actual draft count per slot
+    DeviceView           out_cand_ids;     // Optional [B, max_k, top_k] I32 for Mode B verify
+    DeviceView           out_cand_probs;   // Optional [B, max_k, top_k] F32 for Mode B verify
+    DFlashDraftBatchSlot slots[kMaxBatchSlots]{};
+    uint32_t             batch_size = 0u;  // 1..16
+    uint32_t             max_k      = 5u;  // Uniform draft length K across batch (e.g. 5 for B<=4, 3 for B=5..16)
+};
+
 class DFlash2Drafter {
 public:
-    static constexpr uint32_t kMaxLayers       = 8u;
-    static constexpr uint32_t kMaxBlockRows    = 64u;
-    static constexpr uint32_t kKvRingCap       = 2112u; // matches cache::kDFlashKvRingCap (2048 + 64)
-    static constexpr uint32_t kTop16Chunks     = 64u;
-    static constexpr uint32_t kMaxSplits       = 16u;
-    static constexpr uint32_t kIngestChunkRows = 256u;
+    static constexpr uint32_t kMaxLayers        = 8u;
+    static constexpr uint32_t kMaxBlockRows     = 128u;
+    static constexpr uint32_t kKvRingCap        = 2112u; // matches cache::kDFlashKvRingCap (2048 + 64)
+    static constexpr uint32_t kTop16Chunks      = 64u;
+    static constexpr uint32_t kMaxSplits        = 16u;
+    static constexpr uint32_t kMaxAttnSplitRows = 512u;  // supports B=16, T=4 @ 8 splits or B=16, T=8 @ 4 splits
+    static constexpr uint32_t kIngestChunkRows  = 512u;
 
     DFlash2Drafter() = default;
     ~DFlash2Drafter() = default;
@@ -182,10 +225,12 @@ public:
     // Ingest committed target tap vectors `{5, 23, 41, 48}` -> `fc` -> `hidden_norm` ->
     // 5-layer K/V projections + K-norm + RoPE -> `dflash_kv_rings`.
     Status ingest(HipStream& s, const DFlashIngestDispatch& p);
+    Status ingest_batch(HipStream& s, const DFlashIngestBatchDispatch& p);
 
     // Run 5-layer block-diffusion draft + 32K shortlist (or full) LM head + Top-16 +
     // exact `CandidateSelector` (`after_correction` softcap-30, greedy & Philox T>0).
     Status draft_linear(HipStream& s, const DFlashDraftDispatch& p);
+    Status draft_batch(HipStream& s, const DFlashDraftBatchDispatch& p);
 
     // Run 5-layer block-diffusion draft + LM head + Top-16 + adaptive multi-branch `TreeBuild`.
     // Writes `DFlashTreeOutput` into `out_tree_dev` (if valid) or internal `scratch_tree_out_`.
@@ -272,6 +317,7 @@ private:
         void*       out_draft_k_ptr    = nullptr;
         void*       cand_ids_dst_ptr   = nullptr;
         void*       cand_probs_dst_ptr = nullptr;
+        void*       out_tree_ptr       = nullptr;
         uint32_t    kv_ring_cap        = 0u;
         uint32_t    head_qk            = 0u;
         uint32_t    head_rows          = 0u;
@@ -281,8 +327,12 @@ private:
         uint32_t    out_vocab          = 0u;
         uint32_t    K_draft            = 0u;
         uint32_t    attn_splits        = 0u;
+        uint32_t    tree_max_rows      = 0u;
+        uint32_t    tree_branch_cfg    = 0u;
+        uint64_t    tree_thresh_hash   = 0u;
         uint8_t     use_shortlist      = 0u;
         uint8_t     gather_by_sl       = 0u;
+        uint8_t     is_tree            = 0u;
 
         bool operator==(const DraftGraphSig&) const noexcept = default;
     };

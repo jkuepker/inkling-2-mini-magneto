@@ -359,6 +359,28 @@ uint64_t compute_leaf_ring_snapshot_bytes(const SequenceKVState& slot,
                                           const KVPoolGeometry& geom,
                                           uint32_t prompt_len) noexcept;
 
+// Prepare canonicalized Leaf Ring Snapshot metadata + GPU unroll dispatch descriptor WITHOUT
+// allocating host payload or performing any D2H transfer (zero compute-stream stall).
+Status prepare_leaf_ring_snapshot_unroll(const SequenceKVState& slot,
+                                         const KVPoolGeometry& geom,
+                                         const int32_t* token_ids,
+                                         uint32_t prompt_len,
+                                         const Hash256& build_fp,
+                                         LeafRingSnapshotData* out_snap,
+                                         KvRingSnapshotDispatch* out_disp,
+                                         bool* out_can_gpu_unroll);
+
+// Download a GPU-unrolled flat ring snapshot from VRAM to host memory on `stream` (e.g., async
+// `transfer_stream()`) through bounded double-buffered pinned staging. Optional pre-created
+// `ev0`/`ev1` avoid per-snapshot driver event creation/destruction.
+Status download_flat_snapshot_to_host(HipStream& stream,
+                                      const PinnedView& staging,
+                                      const DeviceView& flat_dev,
+                                      uint8_t* host_dst,
+                                      uint64_t total_bytes,
+                                      HipEvent* ev0 = nullptr,
+                                      HipEvent* ev1 = nullptr);
+
 // Capture canonical unrolled state from discrete-VRAM `slot` at `prompt_len` into host `out_snap`.
 Status capture_leaf_ring_snapshot(const SequenceKVState& slot,
                                   const KVPoolGeometry& geom,

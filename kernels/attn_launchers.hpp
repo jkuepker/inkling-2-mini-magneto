@@ -218,12 +218,14 @@ struct SconvBatchLaunchArgs {
     const void*       slots_dev                = nullptr; // Optional device BatchSlotDescDev[B]
     SconvBatchSlotDev inline_slots[16]         = {};      // Used when slots_dev == nullptr (256 B kernarg)
     uint32_t          batch_size               = 0u;
+    uint32_t          rows_per_slot            = 1u;
     uint32_t          C                        = kHiddenSize;
     uint32_t          Rr                       = 19u;
     uint32_t          num_blocks               = 0u;
     uint64_t          blocks_slot_stride_elems = 0ULL;
     uint32_t          flags                    = 0u; // bit0=write_ring, bit2=res_first, bit3=res_non_first, bit4=use_mlp_ring
     float             cscale                   = 0.44721359549995793f;
+    bool              open_verify              = false;
 };
 
 void hip_launch_sconv_static(void* hip_stream,
@@ -429,6 +431,8 @@ struct AttnDecodeBatchLaunchArgs {
     uint32_t         num_splits     = 1u;
     bool             is_full_visit  = false;
     bool             exact_rows     = true;
+    uint32_t         rows_per_slot  = 1u;
+    bool             open_verify    = false;
 };
 
 void hip_launch_attn_decode_batch(void* hip_stream, const AttnDecodeBatchLaunchArgs& a);
@@ -498,7 +502,7 @@ static_assert(sizeof(PackedPrefillSeqDescDev) == 96u, "PackedPrefillSeqDescDev A
 
 struct AttnPrefillPackedLaunchArgs {
     static constexpr uint32_t kMaxPackedSeqs  = 16u;
-    static constexpr uint32_t kMaxPackedTiles = 160u; // Covers up to 5120 padded tokens across 16 requests
+    static constexpr uint32_t kMaxPackedTiles = 192u; // Covers up to 6144 padded tokens (T <= 4224 across 16 seqs!)
 
     // Packed [total_tokens, ...] BF16 inputs/outputs:
     const void* q_raw          = nullptr;

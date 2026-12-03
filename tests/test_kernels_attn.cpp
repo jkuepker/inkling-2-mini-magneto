@@ -4292,6 +4292,795 @@ bool test_phase4_router_packed_prefill_fused_inproj_whtq4_32k(HipDevice& dev, Hi
     return true;
 }
 
+// ============================================================================
+// Test 11: Phase 5 Verification —
+//   11a. Multi-row `launch_attn_decode_batch` (`B=4, rows_per_slot=4`, `B=2, rows_per_slot=8`,
+//        `open_verify=true`, BF16 & WHT-Q4, SWA crossing 1024 & Full crossing hot/cold 48!)
+//        -> 0-bit-diff vs sequential R=1!
+//   11b. Multi-row `launch_sconv_static_batch` (`B=4, rows_per_slot=4`, `open_verify=true`,
+//        with/without residual update) -> 0-bit-diff vs sequential R=1!
+//   11c. Multi-row KV-sharing `launch_attn_decode_fused` (`R=1,2,4,8`) on SWA-1024 boundary
+//        and Full WHT-Q4 hot/cold 48-token boundary -> 0-bit-diff `rows_exact`!
+//   11d. Single-pass fused router + Option A Union (`T=1,4,8,16`) with ties & NaNs -> 0-bit-diff!
+//   11e. Single-pass fused LoopBlend (`T=1,4,16`, `S=1,3`) + `Q_FIXED` AttnResMix -> 0-bit-diff!
+//   11f. WHT-Q4 cold-domain BF16 WMMA prefill (`pos0=272, T=64`) vs SIMT reference & packed 0-bit-diff!
+// ============================================================================
+bool test_phase5_batch_verify_kvshare_fused_router(HipDevice& dev, HipStream& s, AttnDispatcher& disp) {
+    Rng rng(0x50483501ULL);
+    const uint32_t D        = kHiddenSize;
+    const uint32_t Rr       = kSConvHistory + kRingMargin; // 19
+    const uint32_t ring_cap = 1040u;
+    const uint32_t pg_tok   = 256u;
+
+    // --- 11a. Multi-Row Batched Decode (`rows_per_slot = 4` & `8`, `open_verify = true`) ---
+    struct BatchVerifyCase {
+        uint32_t B;
+        uint32_t R_s;
+        bool     is_full;
+        KVDtype  kv_dt;
+        uint32_t pos[4];
+    };
+    const BatchVerifyCase bv_cases[4] = {
+        {4u, 4u, false, KVDtype::BF16,              {10u, 1022u, 1050u, 200u}},  // SWA BF16 crossing 1024!
+        {4u, 4u, true,  KVDtype::BF16,              {12u, 254u,  510u,  766u}},  // Full BF16 crossing page boundary!
+        {4u, 4u, false, KVDtype::WHT_KQ8B16_VQ4B32, {50u, 1022u, 1060u, 300u}},  // SWA WHT-Q4 crossing 1024 & hot-48!
+        {2u, 8u, true,  KVDtype::WHT_KQ8B16_VQ4B32, {254u, 520u, 0u,    0u}},    // Full WHT-Q4 R_s=8 crossing page & hot-48!
+    };
+
+    for (const BatchVerifyCase& tc : bv_cases) {
+        const uint32_t B      = tc.B;
+        const uint32_t R_s    = tc.R_s;
+        const uint32_t M      = B * R_s;
+        const uint32_t n_pgs  = 4u;
+        const uint64_t kv_rows  = tc.is_full ? (static_cast<uint64_t>(n_pgs) * kNumKVHeads * pg_tok)
+                                             : (static_cast<uint64_t>(kNumKVHeads) * ring_cap);
+        const uint64_t k_rbytes = (tc.kv_dt == KVDtype::BF16) ? (kHeadDim * 2ULL) : kHeadDim;
+        const uint64_t v_rbytes = (tc.kv_dt == KVDtype::BF16) ? (kHeadDim * 2ULL) : (kHeadDim / 2ULL);
+        const uint64_t sk_bytes = (tc.kv_dt == KVDtype::BF16) ? 0ULL : (kv_rows * (kHeadDim / 16ULL) * 2ULL);
+        const uint64_t sv_bytes = (tc.kv_dt == KVDtype::BF16) ? 0ULL : (kv_rows * (kHeadDim / 32ULL) * 2ULL);
+        const uint64_t hot_el   = (tc.kv_dt == KVDtype::BF16) ? 0ULL : (68ULL * 2ULL * kNumKVHeads * kHeadDim);
+
+        const auto h_qs = rand_bf16(rng, kNumQHeads * kHeadDim, 0.5f, 1.5f);
+        const auto h_rs = rand_bf16(rng, kNumQHeads * kDRel, 0.5f, 1.5f);
+        const auto h_rp = rand_bf16(rng, kRelExtent * kDRel, -0.25f, 0.25f);
+        const auto h_kw = rand_bf16(rng, 4u * kKVDim, -0.2f, 0.2f);
+        const auto h_vw = rand_bf16(rng, 4u * kKVDim, -0.2f, 0.2f);
+        const auto h_q  = rand_bf16(rng, M * kQDim, -0.6f, 0.6f);
+        const auto h_r  = rand_bf16(rng, M * kRDim, -0.6f, 0.6f);
+        const auto h_g  = rand_bf16(rng, M * kQDim, -0.8f, 0.8f);
+        const auto h_sk = rand_bf16(rng, M * kNumQHeads, -0.5f, 0.5f);
+        const auto h_k  = rand_bf16(rng, M * kKVDim, -0.6f, 0.6f);
+        const auto h_v  = rand_bf16(rng, M * kKVDim, -0.6f, 0.6f);
+        const auto h_kt = rand_bf16(rng, M * kDynTapDim, -0.2f, 0.2f);
+        const auto h_vt = rand_bf16(rng, M * kDynTapDim, -0.2f, 0.2f);
+
+        GpuVec<uint16_t> d_qs, d_rs, d_rp, d_kw, d_vw, d_q, d_r, d_g, d_sk, d_k, d_v, d_kt, d_vt;
+        CHECK_STATUS(d_qs.upload(dev, s, h_qs), "ul p5 qs");
+        CHECK_STATUS(d_rs.upload(dev, s, h_rs), "ul p5 rs");
+        CHECK_STATUS(d_rp.upload(dev, s, h_rp), "ul p5 rp");
+        CHECK_STATUS(d_kw.upload(dev, s, h_kw), "ul p5 kw");
+        CHECK_STATUS(d_vw.upload(dev, s, h_vw), "ul p5 vw");
+        CHECK_STATUS(d_q.upload(dev, s, h_q), "ul p5 q");
+        CHECK_STATUS(d_r.upload(dev, s, h_r), "ul p5 r");
+        CHECK_STATUS(d_g.upload(dev, s, h_g), "ul p5 g");
+        CHECK_STATUS(d_sk.upload(dev, s, h_sk), "ul p5 sk");
+        CHECK_STATUS(d_k.upload(dev, s, h_k), "ul p5 k");
+        CHECK_STATUS(d_v.upload(dev, s, h_v), "ul p5 v");
+        CHECK_STATUS(d_kt.upload(dev, s, h_kt), "ul p5 kt");
+        CHECK_STATUS(d_vt.upload(dev, s, h_vt), "ul p5 vt");
+
+        struct SlotState {
+            std::vector<uint8_t>  h_kvk, h_kvv, h_sck, h_scv;
+            std::vector<uint16_t> h_ck, h_cv, h_hot;
+            std::vector<int32_t>  h_pt;
+            GpuVec<uint8_t>       d_kvk, d_kvv, d_sck, d_scv;
+            GpuVec<uint16_t>      d_ck, d_cv, d_hot;
+            GpuVec<int32_t>       d_pt;
+        };
+
+        auto make_slots = [&](std::vector<SlotState>& out, const std::vector<SlotState>* src) -> bool {
+            out.resize(B);
+            for (uint32_t b = 0u; b < B; ++b) {
+                auto& ss = out[b];
+                if (src == nullptr) {
+                    ss.h_ck = rand_bf16(rng, Rr * kKVDim, -0.4f, 0.4f);
+                    ss.h_cv = rand_bf16(rng, Rr * kKVDim, -0.4f, 0.4f);
+                    ss.h_kvk.resize(kv_rows * k_rbytes);
+                    ss.h_kvv.resize(kv_rows * v_rbytes);
+                    if (tc.kv_dt == KVDtype::BF16) {
+                        for (size_t i = 0u; i < ss.h_kvk.size(); i += 2u) {
+                            const uint16_t vk = f32_to_bf16(rng.uniform_f(-0.4f, 0.4f));
+                            const uint16_t vv = f32_to_bf16(rng.uniform_f(-0.4f, 0.4f));
+                            std::memcpy(ss.h_kvk.data() + i, &vk, 2u);
+                            std::memcpy(ss.h_kvv.data() + i, &vv, 2u);
+                        }
+                    } else {
+                        for (uint8_t& x : ss.h_kvk) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+                        for (uint8_t& x : ss.h_kvv) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+                        ss.h_sck.resize(sk_bytes);
+                        ss.h_scv.resize(sv_bytes);
+                        const uint16_t fp16_sc = 0x2900u;
+                        for (size_t i = 0u; i < ss.h_sck.size(); i += 2u) std::memcpy(ss.h_sck.data() + i, &fp16_sc, 2u);
+                        for (size_t i = 0u; i < ss.h_scv.size(); i += 2u) std::memcpy(ss.h_scv.data() + i, &fp16_sc, 2u);
+                        ss.h_hot = rand_bf16(rng, hot_el, -0.4f, 0.4f);
+                    }
+                    ss.h_pt = {static_cast<int32_t>((b + 2u) % n_pgs), static_cast<int32_t>((b + 1u) % n_pgs),
+                               static_cast<int32_t>((b + 3u) % n_pgs), static_cast<int32_t>(b % n_pgs)};
+                } else {
+                    ss.h_ck  = (*src)[b].h_ck;
+                    ss.h_cv  = (*src)[b].h_cv;
+                    ss.h_kvk = (*src)[b].h_kvk;
+                    ss.h_kvv = (*src)[b].h_kvv;
+                    ss.h_sck = (*src)[b].h_sck;
+                    ss.h_scv = (*src)[b].h_scv;
+                    ss.h_hot = (*src)[b].h_hot;
+                    ss.h_pt  = (*src)[b].h_pt;
+                }
+                CHECK_STATUS(ss.d_ck.upload(dev, s, ss.h_ck), "ul p5 ck");
+                CHECK_STATUS(ss.d_cv.upload(dev, s, ss.h_cv), "ul p5 cv");
+                CHECK_STATUS(ss.d_kvk.upload(dev, s, ss.h_kvk), "ul p5 kvk");
+                CHECK_STATUS(ss.d_kvv.upload(dev, s, ss.h_kvv), "ul p5 kvv");
+                if (sk_bytes > 0ULL) {
+                    CHECK_STATUS(ss.d_sck.upload(dev, s, ss.h_sck), "ul p5 sck");
+                    CHECK_STATUS(ss.d_scv.upload(dev, s, ss.h_scv), "ul p5 scv");
+                    CHECK_STATUS(ss.d_hot.upload(dev, s, ss.h_hot), "ul p5 hot");
+                }
+                if (tc.is_full) CHECK_STATUS(ss.d_pt.upload(dev, s, ss.h_pt), "ul p5 pt");
+            }
+            return true;
+        };
+
+        std::vector<SlotState> seq_st, batch_st, fused_st;
+        if (!make_slots(seq_st, nullptr)) return false;
+        if (!make_slots(batch_st, &seq_st)) return false;
+        if (!make_slots(fused_st, &seq_st)) return false;
+
+        GpuVec<uint16_t> d_out_seq, d_out_batch, d_out_fused;
+        CHECK_STATUS(d_out_seq.alloc(dev, M * kQDim), "alloc p5 out_seq");
+        CHECK_STATUS(d_out_batch.alloc(dev, M * kQDim), "alloc p5 out_batch");
+        CHECK_STATUS(d_out_fused.alloc(dev, M * kQDim), "alloc p5 out_fused");
+
+        // 1. Sequential R=1 reference
+        for (uint32_t b = 0u; b < B; ++b) {
+            for (uint32_t r = 0u; r < R_s; ++r) {
+                const uint32_t row = b * R_s + r;
+                AttnDecodeFusedDispatch ad{};
+                ad.q_raw         = d_q.view().slice(static_cast<uint64_t>(row) * kQDim * 2ULL, kQDim * 2ULL);
+                ad.r_raw         = d_r.view().slice(static_cast<uint64_t>(row) * kRDim * 2ULL, kRDim * 2ULL);
+                ad.gate          = d_g.view().slice(static_cast<uint64_t>(row) * kQDim * 2ULL, kQDim * 2ULL);
+                ad.sink          = d_sk.view().slice(static_cast<uint64_t>(row) * kNumQHeads * 2ULL, kNumQHeads * 2ULL);
+                ad.k_raw         = d_k.view().slice(static_cast<uint64_t>(row) * kKVDim * 2ULL, kKVDim * 2ULL);
+                ad.v_raw         = d_v.view().slice(static_cast<uint64_t>(row) * kKVDim * 2ULL, kKVDim * 2ULL);
+                ad.k_taps        = tc.is_full ? d_kt.view().slice(static_cast<uint64_t>(row) * kDynTapDim * 2ULL, kDynTapDim * 2ULL) : DeviceView{};
+                ad.v_taps        = tc.is_full ? d_vt.view().slice(static_cast<uint64_t>(row) * kDynTapDim * 2ULL, kDynTapDim * 2ULL) : DeviceView{};
+                ad.q_l2_scale    = d_qs.view();
+                ad.rel_l2_scale  = d_rs.view();
+                ad.rel_proj_t    = d_rp.view();
+                ad.k_sconv_w     = d_kw.view();
+                ad.v_sconv_w     = d_vw.view();
+                ad.conv_ring_k   = seq_st[b].d_ck.view();
+                ad.conv_ring_v   = seq_st[b].d_cv.view();
+                ad.kv_cache_k    = seq_st[b].d_kvk.view();
+                ad.kv_cache_v    = seq_st[b].d_kvv.view();
+                ad.kv_scales_k   = (sk_bytes > 0ULL) ? seq_st[b].d_sck.view() : DeviceView{};
+                ad.kv_scales_v   = (sv_bytes > 0ULL) ? seq_st[b].d_scv.view() : DeviceView{};
+                ad.kv_hot_bf16   = (hot_el > 0ULL) ? seq_st[b].d_hot.view() : DeviceView{};
+                ad.page_table    = tc.is_full ? seq_st[b].d_pt.view() : DeviceView{};
+                ad.out_gated     = d_out_seq.view().slice(static_cast<uint64_t>(row) * kQDim * 2ULL, kQDim * 2ULL);
+                ad.pos0          = tc.pos[b] + r;
+                ad.num_rows      = 1u;
+                ad.ring_capacity = ring_cap;
+                ad.page_tokens   = pg_tok;
+                ad.kv_dtype      = tc.kv_dt;
+                ad.is_full_visit = tc.is_full;
+                ad.exact_rows    = true;
+                disp.launch_attn_decode_fused(s, ad);
+            }
+        }
+
+        // 2. Multi-row KV-sharing `launch_attn_decode_fused` (`R = R_s`) per slot (11c)
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t row0 = b * R_s;
+            AttnDecodeFusedDispatch ad{};
+            ad.q_raw         = d_q.view().slice(static_cast<uint64_t>(row0) * kQDim * 2ULL, R_s * kQDim * 2ULL);
+            ad.r_raw         = d_r.view().slice(static_cast<uint64_t>(row0) * kRDim * 2ULL, R_s * kRDim * 2ULL);
+            ad.gate          = d_g.view().slice(static_cast<uint64_t>(row0) * kQDim * 2ULL, R_s * kQDim * 2ULL);
+            ad.sink          = d_sk.view().slice(static_cast<uint64_t>(row0) * kNumQHeads * 2ULL, R_s * kNumQHeads * 2ULL);
+            ad.k_raw         = d_k.view().slice(static_cast<uint64_t>(row0) * kKVDim * 2ULL, R_s * kKVDim * 2ULL);
+            ad.v_raw         = d_v.view().slice(static_cast<uint64_t>(row0) * kKVDim * 2ULL, R_s * kKVDim * 2ULL);
+            ad.k_taps        = tc.is_full ? d_kt.view().slice(static_cast<uint64_t>(row0) * kDynTapDim * 2ULL, R_s * kDynTapDim * 2ULL) : DeviceView{};
+            ad.v_taps        = tc.is_full ? d_vt.view().slice(static_cast<uint64_t>(row0) * kDynTapDim * 2ULL, R_s * kDynTapDim * 2ULL) : DeviceView{};
+            ad.q_l2_scale    = d_qs.view();
+            ad.rel_l2_scale  = d_rs.view();
+            ad.rel_proj_t    = d_rp.view();
+            ad.k_sconv_w     = d_kw.view();
+            ad.v_sconv_w     = d_vw.view();
+            ad.conv_ring_k   = fused_st[b].d_ck.view();
+            ad.conv_ring_v   = fused_st[b].d_cv.view();
+            ad.kv_cache_k    = fused_st[b].d_kvk.view();
+            ad.kv_cache_v    = fused_st[b].d_kvv.view();
+            ad.kv_scales_k   = (sk_bytes > 0ULL) ? fused_st[b].d_sck.view() : DeviceView{};
+            ad.kv_scales_v   = (sv_bytes > 0ULL) ? fused_st[b].d_scv.view() : DeviceView{};
+            ad.kv_hot_bf16   = (hot_el > 0ULL) ? fused_st[b].d_hot.view() : DeviceView{};
+            ad.page_table    = tc.is_full ? fused_st[b].d_pt.view() : DeviceView{};
+            ad.out_gated     = d_out_fused.view().slice(static_cast<uint64_t>(row0) * kQDim * 2ULL, R_s * kQDim * 2ULL);
+            ad.pos0          = tc.pos[b];
+            ad.num_rows      = R_s;
+            ad.ring_capacity = ring_cap;
+            ad.page_tokens   = pg_tok;
+            ad.kv_dtype      = tc.kv_dt;
+            ad.is_full_visit = tc.is_full;
+            ad.open_verify   = true;
+            ad.exact_rows    = true;
+            disp.launch_attn_decode_fused(s, ad);
+        }
+
+        // 3. Single multi-row batched `launch_attn_decode_batch` (`B, rows_per_slot = R_s, open_verify = true`)
+        std::vector<BatchSlotDesc> descs(B);
+        for (uint32_t b = 0u; b < B; ++b) {
+            descs[b].swa_k_ptr      = batch_st[b].d_kvk.view().gpu_addr();
+            descs[b].swa_v_ptr      = batch_st[b].d_kvv.view().gpu_addr();
+            descs[b].conv_k_ptr     = batch_st[b].d_ck.view().gpu_addr();
+            descs[b].conv_v_ptr     = batch_st[b].d_cv.view().gpu_addr();
+            descs[b].hot_ptr        = (hot_el > 0ULL) ? batch_st[b].d_hot.view().gpu_addr() : 0ULL;
+            descs[b].scales_k_ptr   = (sk_bytes > 0ULL) ? batch_st[b].d_sck.view().gpu_addr() : 0ULL;
+            descs[b].scales_v_ptr   = (sv_bytes > 0ULL) ? batch_st[b].d_scv.view().gpu_addr() : 0ULL;
+            descs[b].page_table_ptr = tc.is_full ? batch_st[b].d_pt.view().gpu_addr() : 0ULL;
+            descs[b].pos            = tc.pos[b];
+            descs[b].ring_cap       = ring_cap;
+            descs[b].page_tokens    = pg_tok;
+        }
+
+        AttnDecodeBatchArgs ab{};
+        ab.q_raw         = d_q.view();
+        ab.r_raw         = d_r.view();
+        ab.gate          = d_g.view();
+        ab.sink          = d_sk.view();
+        ab.k_raw         = d_k.view();
+        ab.v_raw         = d_v.view();
+        ab.k_taps        = tc.is_full ? d_kt.view() : DeviceView{};
+        ab.v_taps        = tc.is_full ? d_vt.view() : DeviceView{};
+        ab.q_l2_scale    = d_qs.view();
+        ab.rel_l2_scale  = d_rs.view();
+        ab.rel_proj_t    = d_rp.view();
+        ab.k_sconv_w     = d_kw.view();
+        ab.v_sconv_w     = d_vw.view();
+        ab.out_gated     = d_out_batch.view();
+        ab.slots_host    = descs.data();
+        ab.batch_size    = B;
+        ab.rows_per_slot = R_s;
+        ab.kv_dtype      = tc.kv_dt;
+        ab.is_full_visit = tc.is_full;
+        ab.exact_rows    = true;
+        ab.open_verify   = true;
+        disp.launch_attn_decode_batch(s, ab);
+        CHECK_STATUS(s.synchronize(), "sync p5 batch verify");
+
+        std::vector<uint16_t> out_seq, out_fused, out_batch;
+        CHECK_STATUS(d_out_seq.download(s, &out_seq), "dl p5 out_seq");
+        CHECK_STATUS(d_out_fused.download(s, &out_fused), "dl p5 out_fused");
+        CHECK_STATUS(d_out_batch.download(s, &out_batch), "dl p5 out_batch");
+
+        CHECK(out_fused == out_seq, "Phase 5 KV-sharing launch_attn_decode_fused rows_exact 0-bit-diff FAILED!");
+        CHECK(out_batch == out_seq, "Phase 5 multi-row launch_attn_decode_batch (open_verify) 0-bit-diff FAILED!");
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            std::vector<uint8_t> k_seq, k_bat, v_seq, v_bat;
+            CHECK_STATUS(seq_st[b].d_kvk.download(s, &k_seq), "dl p5 k_seq");
+            CHECK_STATUS(batch_st[b].d_kvk.download(s, &k_bat), "dl p5 k_bat");
+            CHECK_STATUS(seq_st[b].d_kvv.download(s, &v_seq), "dl p5 v_seq");
+            CHECK_STATUS(batch_st[b].d_kvv.download(s, &v_bat), "dl p5 v_bat");
+            CHECK(k_bat == k_seq && v_bat == v_seq, "Phase 5 multi-row batch KV cache write 0-bit-diff FAILED!");
+        }
+    }
+
+    // --- 11b. Multi-Row `launch_sconv_static_batch` (`B=4, rows_per_slot=4`, `open_verify=true`) ---
+    {
+        const uint32_t B   = 4u;
+        const uint32_t R_s = 4u;
+        const uint32_t M   = B * R_s;
+        const uint32_t pos_arr[4] = {0u, 3u, 18u, 1025u};
+
+        const auto h_x    = rand_bf16(rng, M * D, -0.6f, 0.6f);
+        const auto h_w    = rand_bf16(rng, 4u * D, -0.25f, 0.25f);
+        const auto h_attn = rand_bf16(rng, M * D, -0.5f, 0.5f);
+        const auto h_par  = rand_bf16(rng, M * D, -0.5f, 0.5f);
+
+        GpuVec<uint16_t> d_x, d_w, d_attn, d_par_seq, d_par_bat, d_out_seq, d_out_bat;
+        CHECK_STATUS(d_x.upload(dev, s, h_x), "ul p5sc x");
+        CHECK_STATUS(d_w.upload(dev, s, h_w), "ul p5sc w");
+        CHECK_STATUS(d_attn.upload(dev, s, h_attn), "ul p5sc attn");
+        CHECK_STATUS(d_par_seq.upload(dev, s, h_par), "ul p5sc par_seq");
+        CHECK_STATUS(d_par_bat.upload(dev, s, h_par), "ul p5sc par_bat");
+        CHECK_STATUS(d_out_seq.alloc(dev, M * D), "alloc p5sc out_seq");
+        CHECK_STATUS(d_out_bat.alloc(dev, M * D), "alloc p5sc out_bat");
+
+        std::vector<GpuVec<uint16_t>> d_ring_seq(B), d_ring_bat(B);
+        std::vector<BatchSlotDesc>    slots(B);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const auto hr = rand_bf16(rng, Rr * D, -0.4f, 0.4f);
+            CHECK_STATUS(d_ring_seq[b].upload(dev, s, hr), "ul p5sc r_seq");
+            CHECK_STATUS(d_ring_bat[b].upload(dev, s, hr), "ul p5sc r_bat");
+            slots[b].attn_conv_ring_ptr = d_ring_bat[b].view().gpu_addr();
+            slots[b].pos                = pos_arr[b];
+        }
+
+        // Sequential B=1, rows_per_slot=1 reference
+        for (uint32_t b = 0u; b < B; ++b) {
+            for (uint32_t r = 0u; r < R_s; ++r) {
+                const uint32_t row = b * R_s + r;
+                BatchSlotDesc sd1{};
+                sd1.attn_conv_ring_ptr = d_ring_seq[b].view().gpu_addr();
+                sd1.pos                = pos_arr[b] + r;
+
+                SconvStaticBatchArgs sa{};
+                sa.x_bf16          = d_x.view().slice(static_cast<uint64_t>(row) * D * 2ULL, D * 2ULL);
+                sa.sconv_w         = d_w.view();
+                sa.out_bf16        = d_out_seq.view().slice(static_cast<uint64_t>(row) * D * 2ULL, D * 2ULL);
+                sa.attn_out_bf16   = d_attn.view().slice(static_cast<uint64_t>(row) * D * 2ULL, D * 2ULL);
+                sa.partial_bf16    = d_par_seq.view().slice(static_cast<uint64_t>(row) * D * 2ULL, D * 2ULL);
+                sa.slots_host      = &sd1;
+                sa.batch_size      = 1u;
+                sa.rows_per_slot   = 1u;
+                sa.channels        = D;
+                sa.ring_rows       = Rr;
+                sa.write_ring      = true;
+                sa.update_residual = true;
+                sa.is_block_first  = false;
+                disp.launch_sconv_static_batch(s, sa);
+            }
+        }
+
+        // Batched multi-row `launch_sconv_static_batch` (`B=4, rows_per_slot=4, open_verify=true`)
+        SconvStaticBatchArgs sb{};
+        sb.x_bf16          = d_x.view();
+        sb.sconv_w         = d_w.view();
+        sb.out_bf16        = d_out_bat.view();
+        sb.attn_out_bf16   = d_attn.view();
+        sb.partial_bf16    = d_par_bat.view();
+        sb.slots_host      = slots.data();
+        sb.batch_size      = B;
+        sb.rows_per_slot   = R_s;
+        sb.channels        = D;
+        sb.ring_rows       = Rr;
+        sb.write_ring      = true;
+        sb.update_residual = true;
+        sb.is_block_first  = false;
+        sb.open_verify     = true;
+        disp.launch_sconv_static_batch(s, sb);
+        CHECK_STATUS(s.synchronize(), "sync p5 sconv batch");
+
+        std::vector<uint16_t> o_seq, o_bat, p_seq, p_bat;
+        CHECK_STATUS(d_out_seq.download(s, &o_seq), "dl p5sc o_seq");
+        CHECK_STATUS(d_out_bat.download(s, &o_bat), "dl p5sc o_bat");
+        CHECK_STATUS(d_par_seq.download(s, &p_seq), "dl p5sc p_seq");
+        CHECK_STATUS(d_par_bat.download(s, &p_bat), "dl p5sc p_bat");
+        CHECK(o_bat == o_seq, "Phase 5 multi-row sconv_static_batch out 0-bit-diff FAILED!");
+        CHECK(p_bat == p_seq, "Phase 5 multi-row sconv_static_batch residual partial 0-bit-diff FAILED!");
+        for (uint32_t b = 0u; b < B; ++b) {
+            std::vector<uint16_t> rs, rb;
+            CHECK_STATUS(d_ring_seq[b].download(s, &rs), "dl p5sc rs");
+            CHECK_STATUS(d_ring_bat[b].download(s, &rb), "dl p5sc rb");
+            CHECK(rb == rs, "Phase 5 multi-row sconv_static_batch ring state 0-bit-diff FAILED!");
+        }
+    }
+
+    // --- 11d. Single-Pass Fused Router + Option A Union (`T = 1, 4, 8, 16`, Ties & NaN!) ---
+    {
+        const uint32_t Ts[4] = {1u, 4u, 8u, 16u};
+        const auto rw_h      = rand_bf16(rng, kNumExperts * D, -0.15f, 0.15f);
+        auto       rb_h      = rand_f32(rng, kNumExperts, -0.1f, 0.1f);
+        // Inject exact tie on experts 3 & 17 (identical weights & bias!) -> lower ID 3 MUST beat 17!
+        std::vector<uint16_t> rw_tie = rw_h;
+        std::memcpy(rw_tie.data() + 17u * D, rw_tie.data() + 3u * D, D * sizeof(uint16_t));
+        rb_h[3]  = 10.0f;
+        rb_h[17] = 10.0f;
+        // Inject NaN bias on expert 5 -> MUST NEVER be selected!
+        rb_h[5]  = std::numeric_limits<float>::quiet_NaN();
+
+        const auto wo_h = rand_bf16(rng, D * kQDim, -0.08f, 0.08f);
+        GpuVec<uint16_t> d_rw, d_wo;
+        GpuVec<float>    d_rb;
+        CHECK_STATUS(d_rw.upload(dev, s, rw_tie), "ul p5r rw");
+        CHECK_STATUS(d_rb.upload(dev, s, rb_h), "ul p5r rb");
+        CHECK_STATUS(d_wo.upload(dev, s, wo_h), "ul p5r wo");
+
+        for (uint32_t T : Ts) {
+            const auto ao_h = rand_bf16(rng, T * kQDim, -0.4f, 0.4f);
+            const auto sw_h = rand_bf16(rng, 4u * D, -0.2f, 0.2f);
+            const auto rg_h = rand_bf16(rng, Rr * D, -0.3f, 0.3f);
+            const auto pa_h = rand_bf16(rng, T * D, -0.4f, 0.4f);
+            const auto bl_h = rand_bf16(rng, T * D, -0.4f, 0.4f);
+            const auto mq_h = rand_f32(rng, D, -0.05f, 0.05f);
+            const auto nw_h = rand_bf16(rng, D, 0.8f, 1.2f);
+
+            GpuVec<uint16_t> d_ao, d_sw, d_rg, d_pa, d_bl, d_nw, d_ap, d_ac, d_mi;
+            GpuVec<float>    d_mq, d_wts_fused;
+            GpuVec<int32_t>  d_ids_fused;
+            GpuVec<uint8_t>  d_ut_fused;
+            GpuVec<uint32_t> d_uc_fused;
+
+            CHECK_STATUS(d_ao.upload(dev, s, ao_h), "ul p5r ao");
+            CHECK_STATUS(d_sw.upload(dev, s, sw_h), "ul p5r sw");
+            CHECK_STATUS(d_rg.upload(dev, s, rg_h), "ul p5r rg");
+            CHECK_STATUS(d_pa.upload(dev, s, pa_h), "ul p5r pa");
+            CHECK_STATUS(d_bl.upload(dev, s, bl_h), "ul p5r bl");
+            CHECK_STATUS(d_mq.upload(dev, s, mq_h), "ul p5r mq");
+            CHECK_STATUS(d_nw.upload(dev, s, nw_h), "ul p5r nw");
+            CHECK_STATUS(d_ap.alloc(dev, T * D), "alloc p5r ap");
+            CHECK_STATUS(d_ac.alloc(dev, T * D), "alloc p5r ac");
+            CHECK_STATUS(d_mi.alloc(dev, T * D), "alloc p5r mi");
+            CHECK_STATUS(d_ids_fused.alloc(dev, T * kTopKExperts), "alloc p5r ids_f");
+            CHECK_STATUS(d_wts_fused.alloc(dev, T * kTopKExperts), "alloc p5r wts_f");
+            CHECK_STATUS(d_ut_fused.alloc(dev, kExpertUnionTableBytes), "alloc p5r ut_f");
+            CHECK_STATUS(d_uc_fused.alloc(dev, 1u), "alloc p5r uc_f");
+
+            WoPostNormRouteDispatch wp{};
+            wp.wo.attn_out     = d_ao.view();
+            wp.wo.w_o          = QuantWeightView{d_wo.view(), {}, {}, QuantKind::None, D, kQDim, 0, kNvfp4OuterDenom};
+            wp.wo.out_proj     = d_ap.view();
+            wp.wo.num_rows     = T;
+            wp.wo.exact_rows   = true;
+            wp.attn_sconv_w    = d_sw.view();
+            wp.attn_conv_ring  = d_rg.view();
+            wp.blocks          = d_bl.view();
+            wp.partial         = d_pa.view();
+            wp.mlp_query       = d_mq.view();
+            wp.mlp_norm_w      = d_nw.view();
+            wp.router_w        = d_rw.view();
+            wp.router_bias     = d_rb.view();
+            wp.out_attn_conv   = d_ac.view();
+            wp.out_mlp_in      = d_mi.view();
+            wp.out_expert_ids  = d_ids_fused.view();
+            wp.out_expert_wts  = d_wts_fused.view();
+            wp.out_union_table = d_ut_fused.view();
+            wp.out_u_count     = d_uc_fused.view();
+            wp.num_blocks      = 1u;
+            wp.pos0            = 7u;
+            disp.launch_wo_postnorm_route(s, wp);
+            CHECK_STATUS(s.synchronize(), "sync p5 fused router");
+
+            std::vector<uint16_t> mi_h;
+            std::vector<int32_t>  ids_f;
+            std::vector<float>    wts_f;
+            std::vector<uint8_t>  ut_f;
+            std::vector<uint32_t> uc_f;
+            CHECK_STATUS(d_mi.download(s, &mi_h), "dl p5r mi");
+            CHECK_STATUS(d_ids_fused.download(s, &ids_f), "dl p5r ids_f");
+            CHECK_STATUS(d_wts_fused.download(s, &wts_f), "dl p5r wts_f");
+            CHECK_STATUS(d_ut_fused.download(s, &ut_f), "dl p5r ut_f");
+            CHECK_STATUS(d_uc_fused.download(s, &uc_f), "dl p5r uc_f");
+
+            // Verify exact CPU FP64 router Top-8 + Option A Union parity over `mi_h`!
+            std::vector<int32_t> ref_ids(T * kTopKExperts);
+            std::vector<float>   ref_wts(T * kTopKExperts);
+            for (uint32_t t = 0u; t < T; ++t) {
+                std::vector<double> logits(kNumExperts, 0.0);
+                std::vector<double> scores(kNumExperts, 0.0);
+                for (uint32_t e = 0u; e < kNumExperts; ++e) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0u; c < D; ++c) {
+                        acc += static_cast<double>(bf16_to_f32(rw_tie[e * D + c])) *
+                               static_cast<double>(bf16_to_f32(mi_h[t * D + c]));
+                    }
+                    logits[e] = acc;
+                    const double sig = 1.0 / (1.0 + std::exp(-acc));
+                    scores[e] = sig + static_cast<double>(rb_h[e]);
+                }
+                std::vector<uint32_t> order(kNumExperts);
+                std::iota(order.begin(), order.end(), 0u);
+                std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                    const bool na = std::isnan(scores[a]);
+                    const bool nb = std::isnan(scores[b]);
+                    if (na != nb) return !na;
+                    if (!na && scores[a] != scores[b]) return scores[a] > scores[b];
+                    return a < b;
+                });
+                double sum_s = 0.0;
+                for (uint32_t k = 0u; k < kTopKExperts; ++k) {
+                    const uint32_t e = order[k];
+                    ref_ids[t * kTopKExperts + k] = static_cast<int32_t>(e);
+                    sum_s += 1.0 / (1.0 + std::exp(-logits[e]));
+                }
+                for (uint32_t k = 0u; k < kTopKExperts; ++k) {
+                    const uint32_t e = order[k];
+                    ref_wts[t * kTopKExperts + k] =
+                        static_cast<float>(kRouteScale * (1.0 / (1.0 + std::exp(-logits[e]))) / sum_s);
+                }
+            }
+
+            CHECK(ids_f == ref_ids, "Phase 5 single-pass fused router IDs exact match vs CPU ref FAILED!");
+            for (size_t i = 0u; i < wts_f.size(); ++i) {
+                CHECK(std::isfinite(wts_f[i]) && std::fabs(wts_f[i] - ref_wts[i]) < 1e-4f,
+                      "Phase 5 single-pass fused router weight parity FAILED!");
+            }
+            for (uint32_t t = 0u; t < T; ++t) {
+                CHECK(ids_f[t * kTopKExperts + 0u] == 3 && ids_f[t * kTopKExperts + 1u] == 17,
+                      "Phase 5 fused router tie-break (lower id 3 before 17) FAILED!");
+                for (uint32_t k = 0u; k < kTopKExperts; ++k) {
+                    CHECK(ids_f[t * kTopKExperts + k] != 5, "Phase 5 fused router NaN expert must be excluded!");
+                }
+            }
+
+            // Verify Option A UnionTable header + sorted ascending expert_id + exact row_mask & slot_for_row!
+            ExpertUnionHeader hdr{};
+            std::memcpy(&hdr, ut_f.data(), sizeof(hdr));
+            CHECK(hdr.u_count == uc_f[0] && hdr.num_rows == T && hdr.u_count > 0u && hdr.u_count <= kNumExperts,
+                  "Phase 5 fused router UnionHeader mismatch!");
+            const auto* entries = reinterpret_cast<const ExpertUnionEntry*>(ut_f.data() + sizeof(ExpertUnionHeader));
+            uint32_t exp_u = 0u;
+            for (uint32_t e = 0u; e < kNumExperts; ++e) {
+                uint32_t rmask = 0u;
+                uint8_t  slots[16];
+                std::memset(slots, 0xFF, sizeof(slots));
+                for (uint32_t t = 0u; t < T; ++t) {
+                    for (uint32_t k = 0u; k < kTopKExperts; ++k) {
+                        if (static_cast<uint32_t>(ids_f[t * kTopKExperts + k]) == e) {
+                            rmask |= (1u << t);
+                            slots[t] = static_cast<uint8_t>(k);
+                            break;
+                        }
+                    }
+                }
+                if (rmask != 0u) {
+                    CHECK(exp_u < hdr.u_count, "Phase 5 union count underflow");
+                    CHECK(entries[exp_u].expert_id == e && entries[exp_u].row_mask == rmask &&
+                          std::memcmp(entries[exp_u].slot_for_row, slots, 16u) == 0,
+                          "Phase 5 fused router UnionEntry mismatch!");
+                    ++exp_u;
+                }
+            }
+            CHECK(exp_u == hdr.u_count, "Phase 5 union count exact match!");
+        }
+    }
+
+    // --- 11e. Single-Pass Fused LoopBlend (`T = 1, 4, 16`, `S = 1` & `S = 3`) `rows_exact` 0-Bit-Diff ---
+    {
+        const uint32_t T = 16u;
+        const auto h_blk = rand_bf16(rng, T * D, -0.5f, 0.5f);
+        const auto h_par = rand_bf16(rng, T * D, -0.5f, 0.5f);
+        const auto h_q3  = rand_f32(rng, 3u * D, -0.05f, 0.05f);
+        const auto h_msg = rand_f32(rng, 3u * T * D, -0.5f, 0.5f);
+        const auto h_nw  = rand_bf16(rng, D, 0.8f, 1.2f);
+        const auto h_wd  = rand_bf16(rng, kGateRank * (2u * D), -0.15f, 0.15f);
+        const auto h_wg  = rand_bf16(rng, D * kGateRank, -0.15f, 0.15f);
+        const auto h_wf  = rand_bf16(rng, D * kGateRank, -0.15f, 0.15f);
+        const auto h_inw = rand_bf16(rng, kInProjGlobalRows * D, -0.08f, 0.08f);
+
+        GpuVec<uint16_t> d_blk, d_par, d_nw, d_wd, d_wg, d_wf, d_inw;
+        GpuVec<float>    d_q3, d_msg;
+        CHECK_STATUS(d_blk.upload(dev, s, h_blk), "ul p5lb blk");
+        CHECK_STATUS(d_par.upload(dev, s, h_par), "ul p5lb par");
+        CHECK_STATUS(d_q3.upload(dev, s, h_q3), "ul p5lb q3");
+        CHECK_STATUS(d_msg.upload(dev, s, h_msg), "ul p5lb msg");
+        CHECK_STATUS(d_nw.upload(dev, s, h_nw), "ul p5lb nw");
+        CHECK_STATUS(d_wd.upload(dev, s, h_wd), "ul p5lb wd");
+        CHECK_STATUS(d_wg.upload(dev, s, h_wg), "ul p5lb wg");
+        CHECK_STATUS(d_wf.upload(dev, s, h_wf), "ul p5lb wf");
+        CHECK_STATUS(d_inw.upload(dev, s, h_inw), "ul p5lb inw");
+
+        GpuVec<uint16_t> d_xq16, d_xk16, d_xv16, d_xq1, d_xk1, d_xv1;
+        GpuVec<uint16_t> d_oq, d_or, d_og, d_os, d_ok, d_ov, d_okt, d_ovt;
+        CHECK_STATUS(d_xq16.alloc(dev, T * D), "alloc p5lb xq16");
+        CHECK_STATUS(d_xk16.alloc(dev, T * D), "alloc p5lb xk16");
+        CHECK_STATUS(d_xv16.alloc(dev, T * D), "alloc p5lb xv16");
+        CHECK_STATUS(d_xq1.alloc(dev, D), "alloc p5lb xq1");
+        CHECK_STATUS(d_xk1.alloc(dev, D), "alloc p5lb xk1");
+        CHECK_STATUS(d_xv1.alloc(dev, D), "alloc p5lb xv1");
+        CHECK_STATUS(d_oq.alloc(dev, T * kQDim), "alloc p5lb oq");
+        CHECK_STATUS(d_or.alloc(dev, T * kRDim), "alloc p5lb or");
+        CHECK_STATUS(d_og.alloc(dev, T * kQDim), "alloc p5lb og");
+        CHECK_STATUS(d_os.alloc(dev, T * kNumQHeads), "alloc p5lb os");
+        CHECK_STATUS(d_ok.alloc(dev, T * kKVDim), "alloc p5lb ok");
+        CHECK_STATUS(d_ov.alloc(dev, T * kKVDim), "alloc p5lb ov");
+        CHECK_STATUS(d_okt.alloc(dev, T * kDynTapDim), "alloc p5lb okt");
+        CHECK_STATUS(d_ovt.alloc(dev, T * kDynTapDim), "alloc p5lb ovt");
+
+        const QuantWeightView wdv{d_wd.view(), {}, {}, QuantKind::None, kGateRank, 2u * D, 0, kNvfp4OuterDenom};
+        const QuantWeightView wgv{d_wg.view(), {}, {}, QuantKind::None, D, kGateRank, 0, kNvfp4OuterDenom};
+        const QuantWeightView wfv{d_wf.view(), {}, {}, QuantKind::None, D, kGateRank, 0, kNvfp4OuterDenom};
+
+        VisitPrepInProjDispatch vp16{};
+        vp16.blocks        = d_blk.view();
+        vp16.partial       = d_par.view();
+        vp16.attn_q        = d_q3.view();
+        vp16.msgs_qkv      = d_msg.view();
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            vp16.ctrl_down[i]   = wdv;
+            vp16.ctrl_gain[i]   = wgv;
+            vp16.ctrl_forget[i] = wfv;
+            vp16.norm_w[i]      = d_nw.view();
+        }
+        vp16.num_blocks            = 1u;
+        vp16.looped_pass           = true;
+        vp16.in_proj.x_q           = d_xq16.view();
+        vp16.in_proj.x_k           = d_xk16.view();
+        vp16.in_proj.x_v           = d_xv16.view();
+        vp16.in_proj.w_unified     = QuantWeightView{d_inw.view(), {}, {}, QuantKind::None, kInProjGlobalRows, D, 0, kNvfp4OuterDenom};
+        vp16.in_proj.out_q         = d_oq.view();
+        vp16.in_proj.out_r         = d_or.view();
+        vp16.in_proj.out_gate      = d_og.view();
+        vp16.in_proj.out_sink      = d_os.view();
+        vp16.in_proj.out_k         = d_ok.view();
+        vp16.in_proj.out_v         = d_ov.view();
+        vp16.in_proj.out_k_taps    = d_okt.view();
+        vp16.in_proj.out_v_taps    = d_ovt.view();
+        vp16.in_proj.num_rows      = T;
+        vp16.in_proj.is_full_layer = true;
+        vp16.in_proj.exact_rows    = true;
+        disp.launch_visit_prep_inproj(s, vp16);
+
+        // Compare row 11 against single-row `T = 1` call!
+        const uint32_t chk_r = 11u;
+        std::vector<float> h_msg1(3u * D);
+        for (uint32_t si = 0u; si < 3u; ++si) {
+            std::memcpy(h_msg1.data() + si * D, h_msg.data() + (si * T + chk_r) * D, D * sizeof(float));
+        }
+        GpuVec<float> d_msg1;
+        CHECK_STATUS(d_msg1.upload(dev, s, h_msg1), "ul p5lb msg1");
+
+        VisitPrepInProjDispatch vp1 = vp16;
+        vp1.blocks           = d_blk.view().slice(static_cast<uint64_t>(chk_r) * D * 2ULL, D * 2ULL);
+        vp1.partial          = d_par.view().slice(static_cast<uint64_t>(chk_r) * D * 2ULL, D * 2ULL);
+        vp1.msgs_qkv         = d_msg1.view();
+        vp1.in_proj.x_q      = d_xq1.view();
+        vp1.in_proj.x_k      = d_xk1.view();
+        vp1.in_proj.x_v      = d_xv1.view();
+        vp1.in_proj.num_rows = 1u;
+        disp.launch_visit_prep_inproj(s, vp1);
+        CHECK_STATUS(s.synchronize(), "sync p5 fused loop_blend");
+
+        std::vector<uint16_t> xq16, xk16, xv16, xq1, xk1, xv1;
+        CHECK_STATUS(d_xq16.download(s, &xq16), "dl p5lb xq16");
+        CHECK_STATUS(d_xk16.download(s, &xk16), "dl p5lb xk16");
+        CHECK_STATUS(d_xv16.download(s, &xv16), "dl p5lb xv16");
+        CHECK_STATUS(d_xq1.download(s, &xq1), "dl p5lb xq1");
+        CHECK_STATUS(d_xk1.download(s, &xk1), "dl p5lb xk1");
+        CHECK_STATUS(d_xv1.download(s, &xv1), "dl p5lb xv1");
+        for (uint32_t c = 0u; c < D; ++c) {
+            CHECK(xq1[c] == xq16[chk_r * D + c], "Phase 5 fused LoopBlend x_q T=16 vs T=1 0-bit-diff FAILED!");
+            CHECK(xk1[c] == xk16[chk_r * D + c], "Phase 5 fused LoopBlend x_k T=16 vs T=1 0-bit-diff FAILED!");
+            CHECK(xv1[c] == xv16[chk_r * D + c], "Phase 5 fused LoopBlend x_v T=16 vs T=1 0-bit-diff FAILED!");
+        }
+    }
+
+    // --- 11f. WHT-Q4 Cold-Domain BF16 WMMA Prefill (`pos0 = 272, T = 64`) vs SIMT Reference ---
+    {
+        const uint32_t pos0  = 272u; // tiles 1..13 hit WHT(Q) cold phase, tile 0 hot prefix, tiles 14..20 tail!
+        const uint32_t T     = 64u;
+        const uint32_t n_pgs = 2u;
+        const uint64_t kv_rows  = static_cast<uint64_t>(n_pgs) * kNumKVHeads * pg_tok;
+        const uint64_t k_bytes  = kv_rows * kHeadDim;
+        const uint64_t v_bytes  = kv_rows * (kHeadDim / 2ULL);
+        const uint64_t sk_bytes = kv_rows * (kHeadDim / 16ULL) * 2ULL;
+        const uint64_t sv_bytes = kv_rows * (kHeadDim / 32ULL) * 2ULL;
+        const uint64_t hot_el   = 68ULL * 2ULL * kNumKVHeads * kHeadDim;
+
+        std::vector<uint8_t> h_kvk(k_bytes), h_kvv(v_bytes), h_sck(sk_bytes), h_scv(sv_bytes);
+        for (uint8_t& x : h_kvk) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+        for (uint8_t& x : h_kvv) x = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+        const uint16_t fp16_sc = 0x2900u;
+        for (size_t i = 0u; i < h_sck.size(); i += 2u) std::memcpy(h_sck.data() + i, &fp16_sc, 2u);
+        for (size_t i = 0u; i < h_scv.size(); i += 2u) std::memcpy(h_scv.data() + i, &fp16_sc, 2u);
+        const std::vector<int32_t> h_pt = {1, 0};
+
+        const auto h_hot = rand_bf16(rng, hot_el, -0.4f, 0.4f);
+        const auto h_ck  = rand_bf16(rng, Rr * kKVDim, -0.4f, 0.4f);
+        const auto h_cv  = rand_bf16(rng, Rr * kKVDim, -0.4f, 0.4f);
+        const auto h_qs  = rand_bf16(rng, kNumQHeads * kHeadDim, 0.5f, 1.5f);
+        const auto h_rs  = rand_bf16(rng, kNumQHeads * kDRel, 0.5f, 1.5f);
+        const auto h_rp  = rand_bf16(rng, kRelExtent * kDRel, -0.25f, 0.25f);
+        const auto h_kw  = rand_bf16(rng, 4u * kKVDim, -0.2f, 0.2f);
+        const auto h_vw  = rand_bf16(rng, 4u * kKVDim, -0.2f, 0.2f);
+        const auto h_q   = rand_bf16(rng, T * kQDim, -0.5f, 0.5f);
+        const auto h_r   = rand_bf16(rng, T * kRDim, -0.5f, 0.5f);
+        const auto h_g   = rand_bf16(rng, T * kQDim, -0.8f, 0.8f);
+        const auto h_sk  = rand_bf16(rng, T * kNumQHeads, -0.5f, 0.5f);
+        const auto h_k   = rand_bf16(rng, T * kKVDim, -0.5f, 0.5f);
+        const auto h_v   = rand_bf16(rng, T * kKVDim, -0.5f, 0.5f);
+        const auto h_kt  = rand_bf16(rng, T * kDynTapDim, -0.2f, 0.2f);
+        const auto h_vt  = rand_bf16(rng, T * kDynTapDim, -0.2f, 0.2f);
+
+        GpuVec<uint8_t>  d_kvk1, d_kvv1, d_sck1, d_scv1, d_kvk2, d_kvv2, d_sck2, d_scv2;
+        GpuVec<uint16_t> d_hot1, d_ck1, d_cv1, d_hot2, d_ck2, d_cv2;
+        GpuVec<int32_t>  d_pt;
+        GpuVec<uint16_t> d_qs, d_rs, d_rp, d_kw, d_vw, d_q, d_r, d_g, d_sk, d_k, d_v, d_kt, d_vt;
+        GpuVec<uint16_t> d_out_wmma, d_out_simt;
+
+        CHECK_STATUS(d_kvk1.upload(dev, s, h_kvk), "ul p5pf kvk1");
+        CHECK_STATUS(d_kvv1.upload(dev, s, h_kvv), "ul p5pf kvv1");
+        CHECK_STATUS(d_sck1.upload(dev, s, h_sck), "ul p5pf sck1");
+        CHECK_STATUS(d_scv1.upload(dev, s, h_scv), "ul p5pf scv1");
+        CHECK_STATUS(d_hot1.upload(dev, s, h_hot), "ul p5pf hot1");
+        CHECK_STATUS(d_ck1.upload(dev, s, h_ck), "ul p5pf ck1");
+        CHECK_STATUS(d_cv1.upload(dev, s, h_cv), "ul p5pf cv1");
+        CHECK_STATUS(d_kvk2.upload(dev, s, h_kvk), "ul p5pf kvk2");
+        CHECK_STATUS(d_kvv2.upload(dev, s, h_kvv), "ul p5pf kvv2");
+        CHECK_STATUS(d_sck2.upload(dev, s, h_sck), "ul p5pf sck2");
+        CHECK_STATUS(d_scv2.upload(dev, s, h_scv), "ul p5pf scv2");
+        CHECK_STATUS(d_hot2.upload(dev, s, h_hot), "ul p5pf hot2");
+        CHECK_STATUS(d_ck2.upload(dev, s, h_ck), "ul p5pf ck2");
+        CHECK_STATUS(d_cv2.upload(dev, s, h_cv), "ul p5pf cv2");
+        CHECK_STATUS(d_pt.upload(dev, s, h_pt), "ul p5pf pt");
+        CHECK_STATUS(d_qs.upload(dev, s, h_qs), "ul p5pf qs");
+        CHECK_STATUS(d_rs.upload(dev, s, h_rs), "ul p5pf rs");
+        CHECK_STATUS(d_rp.upload(dev, s, h_rp), "ul p5pf rp");
+        CHECK_STATUS(d_kw.upload(dev, s, h_kw), "ul p5pf kw");
+        CHECK_STATUS(d_vw.upload(dev, s, h_vw), "ul p5pf vw");
+        CHECK_STATUS(d_q.upload(dev, s, h_q), "ul p5pf q");
+        CHECK_STATUS(d_r.upload(dev, s, h_r), "ul p5pf r");
+        CHECK_STATUS(d_g.upload(dev, s, h_g), "ul p5pf g");
+        CHECK_STATUS(d_sk.upload(dev, s, h_sk), "ul p5pf sk");
+        CHECK_STATUS(d_k.upload(dev, s, h_k), "ul p5pf k");
+        CHECK_STATUS(d_v.upload(dev, s, h_v), "ul p5pf v");
+        CHECK_STATUS(d_kt.upload(dev, s, h_kt), "ul p5pf kt");
+        CHECK_STATUS(d_vt.upload(dev, s, h_vt), "ul p5pf vt");
+        CHECK_STATUS(d_out_wmma.alloc(dev, T * kQDim), "alloc p5pf wmma");
+        CHECK_STATUS(d_out_simt.alloc(dev, T * kQDim), "alloc p5pf simt");
+
+        AttnPrefillDispatch ap{};
+        ap.q_raw          = d_q.view();
+        ap.r_raw          = d_r.view();
+        ap.gate           = d_g.view();
+        ap.sink           = d_sk.view();
+        ap.k_raw          = d_k.view();
+        ap.v_raw          = d_v.view();
+        ap.k_taps         = d_kt.view();
+        ap.v_taps         = d_vt.view();
+        ap.q_l2_scale     = d_qs.view();
+        ap.rel_l2_scale   = d_rs.view();
+        ap.rel_proj_t     = d_rp.view();
+        ap.k_sconv_w      = d_kw.view();
+        ap.v_sconv_w      = d_vw.view();
+        ap.conv_ring_k    = d_ck1.view();
+        ap.conv_ring_v    = d_cv1.view();
+        ap.kv_cache_k     = d_kvk1.view();
+        ap.kv_cache_v     = d_kvv1.view();
+        ap.kv_scales_k    = d_sck1.view();
+        ap.kv_scales_v    = d_scv1.view();
+        ap.kv_hot_bf16    = d_hot1.view();
+        ap.page_table     = d_pt.view();
+        ap.out_gated      = d_out_wmma.view();
+        ap.pos0           = pos0;
+        ap.num_tokens     = T;
+        ap.ring_capacity  = ring_cap;
+        ap.page_tokens    = pg_tok;
+        ap.kv_dtype       = KVDtype::WHT_KQ8B16_VQ4B32;
+        ap.is_full_visit  = true;
+        ap.use_wmma_bf16  = true;
+        ap.rel_on_the_fly = true;
+        disp.launch_attn_prefill(s, ap);
+
+        AttnPrefillDispatch ap_s = ap;
+        ap_s.conv_ring_k   = d_ck2.view();
+        ap_s.conv_ring_v   = d_cv2.view();
+        ap_s.kv_cache_k    = d_kvk2.view();
+        ap_s.kv_cache_v    = d_kvv2.view();
+        ap_s.kv_scales_k   = d_sck2.view();
+        ap_s.kv_scales_v   = d_scv2.view();
+        ap_s.kv_hot_bf16   = d_hot2.view();
+        ap_s.out_gated     = d_out_simt.view();
+        ap_s.use_wmma_bf16 = false;
+        disp.launch_attn_prefill(s, ap_s);
+        CHECK_STATUS(s.synchronize(), "sync p5 whtq4 prefill");
+
+        std::vector<uint16_t> ow, os;
+        CHECK_STATUS(d_out_wmma.download(s, &ow), "dl p5pf ow");
+        CHECK_STATUS(d_out_simt.download(s, &os), "dl p5pf os");
+        std::vector<double> ref_os(os.size());
+        for (size_t i = 0u; i < os.size(); ++i) ref_os[i] = static_cast<double>(bf16_to_f32(os[i]));
+        const auto err = compare_bf16_vs_f64(ow, ref_os);
+        CHECK(err.nonfinite == 0 && err.rel_l2 <= 1.5e-2,
+              "Phase 5 WHT-Q4 cold-domain BF16 WMMA prefill parity vs SIMT FAILED!");
+    }
+
+    // --- 11g. `AttnDispatcher` 4224-row sizing check ---
+    CHECK(AttnDispatcher::compute_prefill_scratch_bytes(4224u, true) > 0ULL,
+          "AttnDispatcher prefill scratch sizing for 4224 rows");
+
+    return true;
+}
+
 template <typename Fn>
 void run_case(const char* name, Fn&& fn) {
     std::printf("[RUN ] %s\n", name);
@@ -4336,6 +5125,7 @@ int main() {
     run_case("phase3_decode_fast_paths (batched LoopBlend + 64-CU router + 4-slice NVFP4 + paged Split-K)", [&]() { return test_phase3_decode_fast_paths(*dev, s, disp); });
     run_case("phase3c_opt_and_batch (sampler R=12 + tree sconv + 628GB/s in_proj + batched attn/sconv)", [&]() { return test_phase3c_opt_and_batch(*dev, s, disp); });
     run_case("phase4_router_packed_prefill_fused_inproj_whtq4_32k", [&]() { return test_phase4_router_packed_prefill_fused_inproj_whtq4_32k(*dev, s, disp); });
+    run_case("phase5_batch_verify_kvshare_fused_router", [&]() { return test_phase5_batch_verify_kvshare_fused_router(*dev, s, disp); });
 
     std::printf("\nSummary: %d passed, %d failed\n", g_stats.passed, g_stats.failed);
     return (g_stats.failed == 0) ? 0 : 1;

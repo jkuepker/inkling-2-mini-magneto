@@ -570,11 +570,45 @@ __device__ __forceinline__ void quant_store_q8(float4 v,
     q4.z = static_cast<signed char>(fminf(fmaxf(rintf(v.z * inv), -127.0f), 127.0f));
     q4.w = static_cast<signed char>(fminf(fmaxf(rintf(v.w * inv), -127.0f), 127.0f));
     *reinterpret_cast<char4*>(q_out + row_idx * Dh + lane * 4u) = q4;
-    const uint32_t lpb = block_sz >> 2u;
-    if ((lane & (lpb - 1u)) == 0u) {
-        const uint32_t b  = (lane * 4u) / block_sz;
-        const uint32_t nb = Dh / block_sz;
-        s_out[row_idx * nb + b] = hs;
+    if (Dh == 128u && block_sz == 16u) {
+        union { __half h; uint16_t u; } hu;
+        hu.h = hs;
+        const uint32_t hv = static_cast<uint32_t>(hu.u);
+        const uint32_t s0 = __shfl(hv,  0, 32) | (__shfl(hv,  4, 32) << 16u);
+        const uint32_t s1 = __shfl(hv,  8, 32) | (__shfl(hv, 12, 32) << 16u);
+        const uint32_t s2 = __shfl(hv, 16, 32) | (__shfl(hv, 20, 32) << 16u);
+        const uint32_t s3 = __shfl(hv, 24, 32) | (__shfl(hv, 28, 32) << 16u);
+        if (lane == 0u) {
+            __half* sp = s_out + row_idx * 8ULL;
+            if ((reinterpret_cast<uintptr_t>(sp) & 15ULL) == 0ULL) {
+                *reinterpret_cast<uint4*>(sp) = make_uint4(s0, s1, s2, s3);
+            } else {
+                *reinterpret_cast<uint2*>(sp)      = make_uint2(s0, s1);
+                *reinterpret_cast<uint2*>(sp + 4u) = make_uint2(s2, s3);
+            }
+        }
+    } else if (Dh == 128u && block_sz == 32u) {
+        union { __half h; uint16_t u; } hu;
+        hu.h = hs;
+        const uint32_t hv = static_cast<uint32_t>(hu.u);
+        const uint32_t s0 = __shfl(hv,  0, 32) | (__shfl(hv,  8, 32) << 16u);
+        const uint32_t s1 = __shfl(hv, 16, 32) | (__shfl(hv, 24, 32) << 16u);
+        if (lane == 0u) {
+            __half* sp = s_out + row_idx * 4ULL;
+            if ((reinterpret_cast<uintptr_t>(sp) & 7ULL) == 0ULL) {
+                *reinterpret_cast<uint2*>(sp) = make_uint2(s0, s1);
+            } else {
+                *reinterpret_cast<uint32_t*>(sp)      = s0;
+                *reinterpret_cast<uint32_t*>(sp + 2u) = s1;
+            }
+        }
+    } else {
+        const uint32_t lpb = block_sz >> 2u;
+        if ((lane & (lpb - 1u)) == 0u) {
+            const uint32_t b  = (lane * 4u) / block_sz;
+            const uint32_t nb = Dh / block_sz;
+            s_out[row_idx * nb + b] = hs;
+        }
     }
 }
 
@@ -599,7 +633,22 @@ __device__ __forceinline__ void quant_store_v_q4(float4 v,
     packed.x = static_cast<unsigned char>((n0 & 15) | ((n1 & 15) << 4));
     packed.y = static_cast<unsigned char>((n2 & 15) | ((n3 & 15) << 4));
     *reinterpret_cast<uchar2*>(q_out + row_idx * (Dh >> 1u) + lane * 2u) = packed;
-    if ((lane & 7u) == 0u) {
+    if (Dh == 128u) {
+        union { __half h; uint16_t u; } hu;
+        hu.h = hs;
+        const uint32_t hv = static_cast<uint32_t>(hu.u);
+        const uint32_t s0 = __shfl(hv,  0, 32) | (__shfl(hv,  8, 32) << 16u);
+        const uint32_t s1 = __shfl(hv, 16, 32) | (__shfl(hv, 24, 32) << 16u);
+        if (lane == 0u) {
+            __half* sp = s_out + row_idx * 4ULL;
+            if ((reinterpret_cast<uintptr_t>(sp) & 7ULL) == 0ULL) {
+                *reinterpret_cast<uint2*>(sp) = make_uint2(s0, s1);
+            } else {
+                *reinterpret_cast<uint32_t*>(sp)      = s0;
+                *reinterpret_cast<uint32_t*>(sp + 2u) = s1;
+            }
+        }
+    } else if ((lane & 7u) == 0u) {
         s_out[row_idx * (Dh >> 5u) + (lane >> 3u)] = hs;
     }
 }

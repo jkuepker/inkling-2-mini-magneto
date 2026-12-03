@@ -369,8 +369,16 @@ void dequantize_kv_row(const uint8_t* in_packed,
 // ============================================================================
 namespace {
 
-inline constexpr uint64_t kAutoSizeHeadroomBytes = 1536ULL << 20; // >= 1.5 GiB for arena + graphs + driver
-inline constexpr uint32_t kPageTablePinnedRing   = 4u;            // 4x tiny pinned ring per slot (zero H2D races)
+inline constexpr uint64_t kAutoSizeHeadroomBytes  = 1536ULL << 20; // >= 1.5 GiB for arena + graphs + driver
+inline constexpr uint32_t kPageTablePinnedRing    = 4u;            // 4x tiny pinned ring per slot (zero H2D races)
+// Persisted metadata inside `LeafRingSnapshotData::has_draft_state` (verbatim in `.idt` SSD header):
+//   - bit 0:     `kDraftStateDSpark`
+//   - bit 1:     `kDraftStateDFlash2`
+//   - bits 2..6: `safe_max_backoff = kRingMargin - m` (5-bit unsigned in [0..16]) when bit 7 is set
+//   - bit 7:     `kDraftStateDeferredFlag` (1 => snapshot captured after m >= 1 deferred ring rows)
+inline constexpr uint8_t  kDraftStateDeferredFlag = 1u << 7;
+inline constexpr uint8_t  kDraftStateBackoffShift = 2u;
+inline constexpr uint8_t  kDraftStateBackoffMask  = 0x1Fu;
 
 } // namespace
 
@@ -383,6 +391,7 @@ struct SlotInternal {
     bool             open_verify_active  = false;
     uint32_t         open_base_len       = 0;
     uint32_t         open_candidate_rows = 0;
+    uint32_t         max_written_len     = 0; // High-water ring position written on GPU for this slot
     uint32_t         dspark_l1_cap       = 0;
 
     // Discrete-VRAM DeviceBuffers owned by this slot (ZERO host_ptr!)
@@ -431,6 +440,7 @@ public:
     }
 
     ~KVCacheManagerImpl() override {
+        shutdown_async_snapshot_worker();
         ssd_.shutdown();
     }
 
@@ -496,8 +506,8 @@ public:
         }
 
         // Allocate bounded reusable PinnedBuffer staging for KV page & ring-snapshot DMA transfers
-        // (stays well within PinnedPool's 512 MiB cap).
-        uint64_t staging_bytes = std::max<uint64_t>(geom_.global_page_bytes, 16ULL << 20);
+        // (up to 64 MiB for 2x32 MiB double-buffered D2H/H2D overlap, well within PinnedPool's 512 MiB cap).
+        uint64_t staging_bytes = std::max<uint64_t>(geom_.global_page_bytes, 64ULL << 20);
         const uint64_t pool_cap = device_.pinned_pool().capacity_bytes();
         if (pool_cap > 0) {
             const uint64_t max_allowed = std::max<uint64_t>(1ULL << 20, pool_cap / 4ULL);
@@ -505,6 +515,9 @@ public:
         }
         staging_bytes = align_up(staging_bytes, kSsdFileAlign);
         st = device_.alloc_pinned(staging_bytes, &kv_staging_pinned_);
+        if (!st.ok() && staging_bytes > (16ULL << 20)) {
+            st = device_.alloc_pinned(16ULL << 20, &kv_staging_pinned_);
+        }
         if (!st.ok()) {
             // Fall back to smaller 4 MiB staging if PinnedPool is tightly bounded
             st = device_.alloc_pinned(4ULL << 20, &kv_staging_pinned_);
@@ -544,6 +557,22 @@ public:
             AlignedBuffer::prewarm(geom_.global_page_bytes, 4);
         }
 
+        // Start lightweight background snapshot drain thread + pre-create HipEvents on this GPU
+        // so prompt-boundary ring unroll (`0.35 ms` GPU->GPU) NEVER stalls `compute_stream` with
+        // synchronous 217 MiB D2H copies during decode!
+        if (cfg_.enable_prefix_cache) {
+            (void)device_.set_current();
+            std::unique_ptr<HipEvent> ue, d0, d1;
+            if (HipEvent::create(false, &ue).ok()) {
+                unroll_done_ev_ = std::move(ue);
+                if (HipEvent::create(false, &d0).ok() && HipEvent::create(false, &d1).ok()) {
+                    drain_ev_[0] = std::move(d0);
+                    drain_ev_[1] = std::move(d1);
+                }
+                snap_drain_thread_ = std::thread([this]() { snap_drain_loop(); });
+            }
+        }
+
         return Status::Ok();
     }
 
@@ -577,6 +606,7 @@ public:
         chosen->open_verify_active  = false;
         chosen->open_base_len       = 0;
         chosen->open_candidate_rows = 0;
+        chosen->max_written_len     = 0;
         chosen->state.seq_id        = seq_id;
         chosen->state.slot_index    = chosen->slot_index;
         chosen->state.seq_len       = 0;
@@ -607,6 +637,7 @@ public:
         s.open_verify_active  = false;
         s.open_base_len       = 0;
         s.open_candidate_rows = 0;
+        s.max_written_len     = 0;
         s.state.seq_id        = 0;
         s.state.seq_len       = 0;
         s.state.snapshot_len  = 0;
@@ -631,8 +662,10 @@ public:
                         pages_[pid].ref_count > 1) {
                         int32_t cow_pid = -1;
                         Status st = alloc_physical_page_locked(&cow_pid);
-                        if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+                        if (!st.ok() && st.code == ErrorCode::OutOfMemory &&
+                            (ssd_.pending_write_bytes() > 0 || has_pending_snapshot_drain())) {
                             lock.unlock();
+                            wait_pending_snapshot_drain();
                             ssd_.flush_pending();
                             lock.lock();
                             pid = slot.full_page_ids[idx];
@@ -659,8 +692,10 @@ public:
         while (slot.full_page_ids.size() < needed_pages) {
             int32_t pid = -1;
             Status st = alloc_physical_page_locked(&pid);
-            if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+            if (!st.ok() && st.code == ErrorCode::OutOfMemory &&
+                (ssd_.pending_write_bytes() > 0 || has_pending_snapshot_drain())) {
                 lock.unlock();
+                wait_pending_snapshot_drain();
                 ssd_.flush_pending();
                 lock.lock();
                 st = alloc_physical_page_locked(&pid);
@@ -676,6 +711,7 @@ public:
         }
 
         if (s_int != nullptr) {
+            s_int->max_written_len = std::max<uint32_t>(s_int->max_written_len, target_len);
             return sync_page_table_to_gpu_locked(*s_int, stream);
         }
         return Status::Ok();
@@ -694,6 +730,10 @@ public:
         if (!cfg_.enable_prefix_cache || token_ids == nullptr || num_tokens <= kMinPrefillPassRows) {
             return Status::Ok();
         }
+
+        // Ensure any in-flight async `transfer_stream()` snapshot drain is committed to `radix_`
+        // (and `ring_snap_dev_buf_` / `kv_staging_pinned_` are free) before prefix lookup/restore!
+        wait_pending_snapshot_drain();
 
         RadixLookupResult r = radix_.lookup(token_ids, num_tokens,
                                             ssd_.is_enabled() ? &ssd_ : nullptr,
@@ -841,9 +881,37 @@ public:
             }
         }
 
+        // Check persisted deferred-capture margin (`safe_max_backoff = kRingMargin - m` packed in
+        // bits `[2..6]` of `has_draft_state` when bit 7 `kDraftStateDeferredFlag` is set):
+        //   - For `backoff == 0` (multi-turn `rem >= 17`): ALWAYS 100% bit-exact for all `m <= 16`.
+        //   - For `1 <= backoff <= safe_max_backoff`: 100% bit-exact (`[P-backoff-1024..P-backoff)`,
+        //     `[P-backoff-3..P-backoff)`, `[P-backoff-48..P-backoff)` untouched by `m` decode rows!).
+        //   - Reject ONLY when `backoff > safe_max_backoff` (survives RAM eviction & SSD restarts!).
+        if (snap_ptr != nullptr &&
+            (snap_ptr->has_draft_state & kDraftStateDeferredFlag) != 0u) {
+            const uint32_t safe_max_backoff =
+                static_cast<uint32_t>((snap_ptr->has_draft_state >> kDraftStateBackoffShift) & kDraftStateBackoffMask);
+            const uint32_t backoff = (snap_ptr->prompt_len > r.effective_resume)
+                                         ? (snap_ptr->prompt_len - r.effective_resume)
+                                         : 0u;
+            if (backoff > safe_max_backoff) {
+                std::lock_guard<std::mutex> lock(mu_);
+                SlotInternal* s_int = find_slot_locked(slot.seq_id);
+                if (s_int != nullptr) release_slot_pages_locked(*s_int);
+                for (int32_t pid : restored_page_ids) {
+                    decrement_page_ref_locked(pid);
+                }
+                *out_match = PrefixMatch{};
+                return Status::Ok();
+            }
+        }
+
         {
             std::lock_guard<std::mutex> lock(mu_);
             slot.full_page_ids = restored_page_ids;
+            if (SlotInternal* s_int = find_slot_locked(slot.seq_id); s_int != nullptr) {
+                s_int->max_written_len = r.effective_resume;
+            }
         }
         slot.seq_len = r.effective_resume;
         Status cap_st = ensure_capacity(slot, stream, r.effective_resume);
@@ -860,7 +928,8 @@ public:
             if (!st.ok()) return st;
             slot.snapshot_len            = snap_ptr->prompt_len;
             out_match->has_leaf_snapshot = true;
-            out_match->has_draft_state   = (snap_ptr->has_draft_state != kDraftStateNone);
+            out_match->has_draft_state =
+                (snap_ptr->has_draft_state & (kDraftStateDFlash2 | kDraftStateDSpark)) != 0u;
         }
 
         out_match->matched_tokens        = r.effective_resume;
@@ -885,10 +954,14 @@ public:
         std::vector<int32_t> page_ids_snapshot;
         bool all_already_in_radix = true;
         uint32_t active_slots_now = 1;
+        uint32_t high_water_len   = slot.seq_len;
 
         {
             std::lock_guard<std::mutex> lock(mu_);
             active_slots_now = static_cast<uint32_t>(seq_to_slot_.size());
+            if (SlotInternal* s_int = find_slot_locked(slot.seq_id); s_int != nullptr) {
+                high_water_len = std::max<uint32_t>(high_water_len, s_int->max_written_len);
+            }
             if (slot.full_page_ids.size() < full_pages) {
                 full_pages = static_cast<uint32_t>(slot.full_page_ids.size());
             }
@@ -911,27 +984,114 @@ public:
             (slot.snapshot_len > 0 && prompt_len >= slot.snapshot_len &&
              (prompt_len - slot.snapshot_len) < kMinPrefillPassRows);
 
-        std::shared_ptr<LeafRingSnapshotData> snap;
-        if (cfg_.enable_ring_snapshots && !skip_redundant_tail) {
-            if (snap_pool_opt_enabled()) {
-                const uint64_t expected_bytes = compute_leaf_ring_snapshot_bytes(slot, geom_, prompt_len);
-                const uint64_t bucket_bytes   = AlignedBuffer::bucket_capacity(expected_bytes);
-                radix_.evict_ram_snapshots_for_incoming(bucket_bytes);
-            }
-            snap = std::make_shared<LeafRingSnapshotData>();
-            {
-                std::lock_guard<std::mutex> tlk(transfer_mu_);
-                const RingTransferHooks* active_hooks = ring_hooks_.has_unroll() ? &ring_hooks_ : nullptr;
-                if (active_hooks != nullptr && ring_snap_dev_buf_.valid() && !slot.swa_ring_snapshot.valid()) {
-                    slot.swa_ring_snapshot = ring_snap_dev_buf_.view();
+        const uint32_t ring_rows_past_prompt =
+            (high_water_len > prompt_len) ? (high_water_len - prompt_len) : 0u;
+        const bool ring_margin_intact = (ring_rows_past_prompt <= kRingMargin);
+
+        // Reserve the single async snapshot-drain slot atomically BEFORE touching `ring_snap_dev_buf_`
+        // or `unroll_done_ev_` so `compute_stream` ONLY launches the `0.35 ms` GPU->GPU unroll and
+        // returns immediately while `snap_drain_thread_` drains on `transfer_stream()`!
+        bool reserved_async_slot = false;
+        if (snap_drain_thread_.joinable()) {
+            std::unique_lock<std::mutex> lk(async_snap_mu_);
+            async_snap_cv_.wait(lk, [this]() { return !async_snap_busy_; });
+            async_snap_busy_    = true;
+            reserved_async_slot = true;
+        }
+        struct AsyncSlotGuard {
+            KVCacheManagerImpl* self   = nullptr;
+            bool                active = false;
+            void disarm() noexcept { active = false; }
+            ~AsyncSlotGuard() {
+                if (active && self != nullptr) {
+                    {
+                        std::lock_guard<std::mutex> lk(self->async_snap_mu_);
+                        self->async_snap_busy_ = false;
+                    }
+                    self->async_snap_cv_.notify_all();
                 }
-                Status st = capture_leaf_ring_snapshot(slot, geom_, stream, kv_staging_pinned_.view(),
-                                                       token_ids, prompt_len, build_fp_,
-                                                       snap.get(), active_hooks);
-                if (!st.ok()) return st;
             }
-            slot.snapshot_len = prompt_len;
-            radix_.insert_leaf_snapshot(token_ids, prompt_len, snap, false);
+        } async_guard{this, reserved_async_slot};
+
+        AsyncSnapJob async_job{};
+        bool         unroll_event_recorded = false;
+        std::shared_ptr<LeafRingSnapshotData> sync_snap;
+
+        if (cfg_.enable_ring_snapshots && !skip_redundant_tail && ring_margin_intact) {
+            bool queued_async_snap = false;
+            if (reserved_async_slot && unroll_done_ev_ != nullptr) {
+                auto snap = std::make_shared<LeafRingSnapshotData>();
+                KvRingSnapshotDispatch disp{};
+                bool can_gpu_unroll = false;
+                Status pst = prepare_leaf_ring_snapshot_unroll(
+                    slot, geom_, token_ids, prompt_len, build_fp_,
+                    snap.get(), &disp, &can_gpu_unroll);
+                const uint64_t total_bytes = pst.ok() ? snap->total_payload_bytes() : 0ULL;
+                if (pst.ok() && can_gpu_unroll && total_bytes > 0ULL) {
+                    Status ev_st = Status::Err(ErrorCode::Unsupported, "unroll hooks unavailable");
+                    {
+                        std::lock_guard<std::mutex> tlk(transfer_mu_);
+                        if (ring_hooks_.has_unroll() && ring_snap_dev_buf_.valid() &&
+                            ring_snap_dev_buf_.size() >= total_bytes) {
+                            if (!slot.swa_ring_snapshot.valid()) {
+                                slot.swa_ring_snapshot = ring_snap_dev_buf_.view();
+                            }
+                            disp.flat_snapshot = ring_snap_dev_buf_.view(0ULL, total_bytes);
+                            ring_hooks_.unroll_gpu(stream, disp);
+                            ev_st = stream.record_event(*unroll_done_ev_);
+                            if (ev_st.ok()) {
+                                ev_st = device_.transfer_stream().wait_event(*unroll_done_ev_);
+                            }
+                        }
+                    }
+                    if (ev_st.ok()) {
+                        if (ring_rows_past_prompt > 0u) {
+                            const uint32_t safe_max_backoff = kRingMargin - ring_rows_past_prompt;
+                            snap->has_draft_state |=
+                                kDraftStateDeferredFlag |
+                                static_cast<uint8_t>((safe_max_backoff & kDraftStateBackoffMask)
+                                                     << kDraftStateBackoffShift);
+                        }
+                        slot.snapshot_len          = prompt_len;
+                        async_job.snap             = std::move(snap);
+                        async_job.snap_bytes       = total_bytes;
+                        async_job.prompt_tokens.assign(token_ids, token_ids + prompt_len);
+                        async_job.prompt_len       = prompt_len;
+                        async_job.offload_snap_ssd = ssd_.is_enabled() && !high_concurrency_burst;
+                        unroll_event_recorded      = true;
+                        queued_async_snap          = true;
+                    }
+                }
+            }
+
+            if (!queued_async_snap) {
+                if (snap_pool_opt_enabled()) {
+                    const uint64_t expected_bytes = compute_leaf_ring_snapshot_bytes(slot, geom_, prompt_len);
+                    const uint64_t bucket_bytes   = AlignedBuffer::bucket_capacity(expected_bytes);
+                    radix_.evict_ram_snapshots_for_incoming(bucket_bytes);
+                }
+                sync_snap = std::make_shared<LeafRingSnapshotData>();
+                {
+                    std::lock_guard<std::mutex> tlk(transfer_mu_);
+                    const RingTransferHooks* active_hooks = ring_hooks_.has_unroll() ? &ring_hooks_ : nullptr;
+                    if (active_hooks != nullptr && ring_snap_dev_buf_.valid() && !slot.swa_ring_snapshot.valid()) {
+                        slot.swa_ring_snapshot = ring_snap_dev_buf_.view();
+                    }
+                    Status st = capture_leaf_ring_snapshot(slot, geom_, stream, kv_staging_pinned_.view(),
+                                                           token_ids, prompt_len, build_fp_,
+                                                           sync_snap.get(), active_hooks);
+                    if (!st.ok()) return st;
+                }
+                if (ring_rows_past_prompt > 0u) {
+                    const uint32_t safe_max_backoff = kRingMargin - ring_rows_past_prompt;
+                    sync_snap->has_draft_state |=
+                        kDraftStateDeferredFlag |
+                        static_cast<uint8_t>((safe_max_backoff & kDraftStateBackoffMask)
+                                             << kDraftStateBackoffShift);
+                }
+                slot.snapshot_len = prompt_len;
+                radix_.insert_leaf_snapshot(token_ids, prompt_len, sync_snap, false);
+            }
         }
 
         if (full_pages > 0 && !all_already_in_radix) {
@@ -955,9 +1115,22 @@ public:
                 }
             }
 
-            // Offload full pages to NVMe SSD: download VRAM -> host AlignedBuffer on `stream`
-            // via bounded pinned staging, then enqueue pure-CPU O_DIRECT writeback asynchronously!
+            // Offload full pages to NVMe SSD: prefer async `transfer_stream()` drain on
+            // `snap_drain_thread_` (0.0 ms compute-stream stall!), falling back to sync when needed.
             if (ssd_.is_enabled() && !high_concurrency_burst) {
+                bool can_async_pages = reserved_async_slot && (unroll_done_ev_ != nullptr);
+                if (can_async_pages && !unroll_event_recorded) {
+                    Status ev_st = stream.record_event(*unroll_done_ev_);
+                    if (ev_st.ok()) {
+                        ev_st = device_.transfer_stream().wait_event(*unroll_done_ev_);
+                    }
+                    if (ev_st.ok()) {
+                        unroll_event_recorded = true;
+                    } else {
+                        can_async_pages = false;
+                    }
+                }
+
                 const uint32_t ptoks  = geom_.page_tokens;
                 const KVDtype  dt     = cfg_.kv_dtype;
                 const uint64_t pbytes = geom_.global_page_bytes;
@@ -967,39 +1140,48 @@ public:
                         radix_.mark_page_on_ssd(ph);
                     } else if (ssd_.try_claim_async_write(ph)) {
                         int32_t pid = page_ids_snapshot[i];
-                        auto page_copy = std::make_shared<AlignedBuffer>();
-                        Status alloc_st = AlignedBuffer::allocate(pbytes, page_copy.get());
-                        Status dl_st = alloc_st.ok()
-                            ? gather_physical_page_to_host(stream, pid, page_copy->ptr)
-                            : alloc_st;
+                        if (can_async_pages && pid >= 0 && static_cast<size_t>(pid) < pages_.size()) {
+                            {
+                                std::lock_guard<std::mutex> lock(mu_);
+                                pages_[pid].ref_count += 1u;
+                            }
+                            radix_.add_page_ref(ph);
+                            async_job.ssd_pages.emplace_back(pid, ph);
+                        } else {
+                            auto page_copy = std::make_shared<AlignedBuffer>();
+                            Status alloc_st = AlignedBuffer::allocate(pbytes, page_copy.get());
+                            Status dl_st = alloc_st.ok()
+                                ? gather_physical_page_to_host(stream, pid, page_copy->ptr)
+                                : alloc_st;
 
-                        if (dl_st.ok()) {
-                            if (!ssd_.try_enqueue_async_write(
-                                    pbytes, [this, ph, page_copy, ptoks, dt, pbytes]() {
-                                        if (ssd_.write_global_page(ph, ptoks, dt, page_copy->ptr, pbytes).ok()) {
-                                            radix_.mark_page_on_ssd(ph);
-                                        } else {
-                                            ssd_.release_async_write_claim(ph);
-                                        }
-                                    })) {
+                            if (dl_st.ok()) {
+                                if (!ssd_.try_enqueue_async_write(
+                                        pbytes, [this, ph, page_copy, ptoks, dt, pbytes]() {
+                                            if (ssd_.write_global_page(ph, ptoks, dt, page_copy->ptr, pbytes).ok()) {
+                                                radix_.mark_page_on_ssd(ph);
+                                            } else {
+                                                ssd_.release_async_write_claim(ph);
+                                            }
+                                        })) {
+                                    ssd_.release_async_write_claim(ph);
+                                }
+                            } else {
                                 ssd_.release_async_write_claim(ph);
                             }
-                        } else {
-                            ssd_.release_async_write_claim(ph);
                         }
                     }
                 }
             }
         }
 
-        if (snap != nullptr && ssd_.is_enabled() && !high_concurrency_burst) {
-            Hash256 eh = snap->entry_hash;
+        if (sync_snap != nullptr && ssd_.is_enabled() && !high_concurrency_burst) {
+            Hash256 eh = sync_snap->entry_hash;
             if (ssd_.has_leaf_tail(eh)) {
                 radix_.mark_leaf_on_ssd(eh);
             } else if (ssd_.try_claim_async_write(eh)) {
-                uint64_t snap_bytes = snap->payload.size;
-                if (!ssd_.try_enqueue_async_write(snap_bytes, [this, snap, eh]() {
-                        if (ssd_.write_leaf_tail(*snap).ok()) {
+                uint64_t snap_bytes = sync_snap->payload.size;
+                if (!ssd_.try_enqueue_async_write(snap_bytes, [this, sync_snap, eh]() {
+                        if (ssd_.write_leaf_tail(*sync_snap).ok()) {
                             radix_.mark_leaf_on_ssd(eh);
                         } else {
                             ssd_.release_async_write_claim(eh);
@@ -1008,6 +1190,15 @@ public:
                     ssd_.release_async_write_claim(eh);
                 }
             }
+        }
+
+        if (async_job.snap != nullptr || !async_job.ssd_pages.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(async_snap_mu_);
+                async_snap_job_ = std::move(async_job);
+            }
+            async_guard.disarm();
+            async_snap_cv_.notify_one();
         }
 
         return Status::Ok();
@@ -1033,6 +1224,7 @@ public:
             s_int->open_verify_active  = true;
             s_int->open_base_len       = slot.seq_len;
             s_int->open_candidate_rows = candidate_rows;
+            s_int->max_written_len     = std::max<uint32_t>(s_int->max_written_len, target_len);
         }
         return Status::Ok();
     }
@@ -1097,6 +1289,7 @@ public:
     }
 
     void set_ring_transfer_hooks(RingTransferHooks hooks) {
+        wait_pending_snapshot_drain();
         std::lock_guard<std::mutex> tlk(transfer_mu_);
         ring_hooks_ = std::move(hooks);
         if ((ring_hooks_.has_unroll() || ring_hooks_.has_reroll()) && !ring_snap_dev_buf_.valid()) {
@@ -1108,6 +1301,18 @@ public:
                 (void)device_.alloc_device(snap_vram, &ring_snap_dev_buf_);
             }
         }
+    }
+
+    void wait_pending_snapshot_drain() {
+        if (!snap_drain_thread_.joinable()) return;
+        std::unique_lock<std::mutex> lk(async_snap_mu_);
+        async_snap_cv_.wait(lk, [this]() { return !async_snap_busy_; });
+    }
+
+    bool has_pending_snapshot_drain() const noexcept {
+        if (!snap_drain_thread_.joinable()) return false;
+        std::lock_guard<std::mutex> lk(async_snap_mu_);
+        return async_snap_busy_;
     }
 
     SsdStore& ssd_store() noexcept { return ssd_; }
@@ -1335,10 +1540,14 @@ private:
 
     // Gather physical page `pid` from discrete VRAM slabs across 8 full visits into contiguous host `.ips` layout.
     Status gather_physical_page_to_host(HipStream& stream, int32_t pid, uint8_t* host_dst) {
+        std::lock_guard<std::mutex> tlk(transfer_mu_);
+        return gather_physical_page_to_host_locked(stream, pid, host_dst);
+    }
+
+    Status gather_physical_page_to_host_locked(HipStream& stream, int32_t pid, uint8_t* host_dst) {
         if (pid < 0 || static_cast<uint32_t>(pid) >= total_pages_ || host_dst == nullptr) {
             return Status::Err(ErrorCode::InvalidArgument, "gather_physical_page_to_host: invalid args");
         }
-        std::lock_guard<std::mutex> tlk(transfer_mu_);
         const PinnedView staging = kv_staging_pinned_.view();
         if (!staging.valid()) {
             return Status::Err(ErrorCode::OutOfMemory, "KV pinned staging not initialized");
@@ -1463,6 +1672,131 @@ private:
         return flush();
     }
 
+    struct AsyncSnapJob {
+        std::shared_ptr<LeafRingSnapshotData>    snap;
+        uint64_t                                 snap_bytes       = 0;
+        std::vector<int32_t>                     prompt_tokens;
+        uint32_t                                 prompt_len       = 0;
+        bool                                     offload_snap_ssd = false;
+        std::vector<std::pair<int32_t, Hash256>> ssd_pages;
+    };
+
+    void shutdown_async_snapshot_worker() {
+        if (!snap_drain_thread_.joinable()) return;
+        {
+            std::unique_lock<std::mutex> lk(async_snap_mu_);
+            async_snap_cv_.wait(lk, [this]() { return !async_snap_busy_; });
+            async_snap_stop_ = true;
+        }
+        async_snap_cv_.notify_all();
+        snap_drain_thread_.join();
+    }
+
+    void snap_drain_loop() {
+        (void)device_.set_current();
+        for (;;) {
+            AsyncSnapJob job{};
+            {
+                std::unique_lock<std::mutex> lk(async_snap_mu_);
+                async_snap_cv_.wait(lk, [this]() {
+                    return async_snap_job_.has_value() || async_snap_stop_;
+                });
+                if (!async_snap_job_.has_value()) {
+                    if (async_snap_stop_) break;
+                    continue;
+                }
+                job = std::move(*async_snap_job_);
+                async_snap_job_.reset();
+            }
+
+            (void)device_.set_current();
+            {
+                std::lock_guard<std::mutex> tlk(transfer_mu_);
+
+                if (job.snap != nullptr && job.snap_bytes > 0ULL &&
+                    ring_snap_dev_buf_.valid() && ring_snap_dev_buf_.size() >= job.snap_bytes) {
+                    if (snap_pool_opt_enabled()) {
+                        const uint64_t bucket_bytes = AlignedBuffer::bucket_capacity(job.snap_bytes);
+                        radix_.evict_ram_snapshots_for_incoming(bucket_bytes);
+                    }
+                    Status alloc_st = AlignedBuffer::allocate(job.snap_bytes, &job.snap->payload);
+                    if (alloc_st.ok()) {
+                        Status dl_st = download_flat_snapshot_to_host(
+                            device_.transfer_stream(),
+                            kv_staging_pinned_.view(),
+                            ring_snap_dev_buf_.view(0ULL, job.snap_bytes),
+                            job.snap->payload.ptr,
+                            job.snap_bytes,
+                            drain_ev_[0].get(),
+                            drain_ev_[1].get());
+                        if (dl_st.ok()) {
+                            radix_.insert_leaf_snapshot(
+                                job.prompt_tokens.data(), job.prompt_len, job.snap, false);
+                            if (job.offload_snap_ssd && ssd_.is_enabled()) {
+                                const Hash256 eh = job.snap->entry_hash;
+                                if (ssd_.has_leaf_tail(eh)) {
+                                    radix_.mark_leaf_on_ssd(eh);
+                                } else if (ssd_.try_claim_async_write(eh)) {
+                                    const uint64_t sbytes = job.snap->payload.size;
+                                    std::shared_ptr<LeafRingSnapshotData> s_copy = job.snap;
+                                    if (!ssd_.try_enqueue_async_write(sbytes, [this, s_copy, eh]() {
+                                            if (ssd_.write_leaf_tail(*s_copy).ok()) {
+                                                radix_.mark_leaf_on_ssd(eh);
+                                            } else {
+                                                ssd_.release_async_write_claim(eh);
+                                            }
+                                        })) {
+                                        ssd_.release_async_write_claim(eh);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!job.ssd_pages.empty()) {
+                    const uint32_t ptoks  = geom_.page_tokens;
+                    const KVDtype  dt     = cfg_.kv_dtype;
+                    const uint64_t pbytes = geom_.global_page_bytes;
+                    for (const auto& [pid, ph] : job.ssd_pages) {
+                        auto page_copy = std::make_shared<AlignedBuffer>();
+                        Status alloc_st = AlignedBuffer::allocate(pbytes, page_copy.get());
+                        Status dl_st = alloc_st.ok()
+                            ? gather_physical_page_to_host_locked(
+                                  device_.transfer_stream(), pid, page_copy->ptr)
+                            : alloc_st;
+                        if (dl_st.ok()) {
+                            if (!ssd_.try_enqueue_async_write(
+                                    pbytes, [this, ph, page_copy, ptoks, dt, pbytes]() {
+                                        if (ssd_.write_global_page(ph, ptoks, dt, page_copy->ptr, pbytes).ok()) {
+                                            radix_.mark_page_on_ssd(ph);
+                                        } else {
+                                            ssd_.release_async_write_claim(ph);
+                                        }
+                                    })) {
+                                ssd_.release_async_write_claim(ph);
+                            }
+                        } else {
+                            ssd_.release_async_write_claim(ph);
+                        }
+
+                        {
+                            std::lock_guard<std::mutex> lock(mu_);
+                            decrement_page_ref_locked(pid);
+                        }
+                        radix_.release_page_ref(ph);
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(async_snap_mu_);
+                async_snap_busy_ = false;
+            }
+            async_snap_cv_.notify_all();
+        }
+    }
+
     HipDevice&     device_;
     EngineConfig   cfg_;
     Hash256        build_fp_{};
@@ -1484,6 +1818,16 @@ private:
     DeviceBuffer       ring_snap_dev_buf_;
     RingTransferHooks  ring_hooks_{};
 
+    // Async background `transfer_stream()` snapshot drain state (0.0 ms compute-stream D2H stall!)
+    mutable std::mutex          async_snap_mu_;
+    std::condition_variable     async_snap_cv_;
+    bool                        async_snap_busy_ = false;
+    bool                        async_snap_stop_ = false;
+    std::optional<AsyncSnapJob> async_snap_job_;
+    std::unique_ptr<HipEvent>   unroll_done_ev_;
+    std::unique_ptr<HipEvent>   drain_ev_[2];
+    std::thread                 snap_drain_thread_;
+
     mutable std::mutex                      mu_;
     std::vector<SlotInternal>               slots_;
     std::unordered_map<uint32_t, uint32_t>  seq_to_slot_;
@@ -1496,7 +1840,9 @@ private:
 };
 
 void flush_kv_cache_async_writes(KVCacheManager& mgr) {
-    static_cast<KVCacheManagerImpl&>(mgr).ssd_store().flush_async_writes();
+    auto& impl = static_cast<KVCacheManagerImpl&>(mgr);
+    impl.wait_pending_snapshot_drain();
+    impl.ssd_store().flush_async_writes();
 }
 
 void set_kv_cache_ring_transfer_hooks(KVCacheManager& mgr, RingTransferHooks hooks) {

@@ -18,27 +18,28 @@ Zero Python, zero PyTorch, and zero garbage collection in the serving hot path �
 
 Measured over streamed OpenAI-compatible HTTP (`temperature=0`, fresh nonce-prefixed cold prompts with zero prefix-cache hits, `128..32K` prompt sweep × 3 reps + warmup, `c=4` & `c=16` concurrent streams, plus pinned 25-problem `GSM8K` real-prompt decode & accuracy):
 
-| Configuration (`v0.1.0` · `--hip-graphs`) | Weights | `GSM8K-25` *(Score · Decode)* | Sweep Decode `128 / 1K / 4K / 16K` *(Peak)* | Cold HTTP Prefill `1K / 4K / 16K` *(Server)* | TTFT `1K / 4K / 16K` | `c=4 / c=16` Agg *(TTFT)* |
+| Configuration (`v0.2.0` · `--hip-graphs`) | Weights | `GSM8K-25` *(Score · Decode · Wall)* | Sweep Decode `128 / 1K / 4K / 16K` *(Peak)* | Cold HTTP Prefill `1K / 4K / 16K` *(Server)* | TTFT `1K / 4K / 16K` | `c=4 / c=16` Agg *(TTFT)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1× R9700 `turbo-v5` + `DFlash2`** | `16.2 GB` | **`96%` · `176.7 tok/s`** | **`149.6` / `124.3` / `132.7` / `127.2`** *(`362.6`)* | `3,678 / 4,277 /` **`4,416`** *(`4,705 / 4,535 / 4,526`)* | `0.28 / 0.96 / 3.72 s` | `136.6 / 205.4` *(`1.01 / 3.58 s`)* |
-| **1× R9700 `p12` Lossless + `DFlash2`** | `19.4 GB` | **`96%` · `166.3 tok/s`** | `123.3 / 109.9 / 115.8 / 111.8` *(`270.1`)* | `3,596 / 4,057 / 4,407` *(`4,618 / 4,425 / 4,483`)* | `0.29 / 1.02 / 3.73 s` | `124.6 / 196.4` *(`1.15 / 3.61 s`)* |
-| **1× R9700 `EXL3` 2.49 bpw + `DFlash2`** | **`9.69 GB`** | **`96%` · `160.5 tok/s`** | `133.4 / 121.8 / 111.8 / 117.7` *(`303.5`)* | `3,284 / 3,838 / 3,889` *(`4,152 / 4,043 / 3,952`)* | `0.32 / 1.08 / 4.22 s` | `124.1 / 191.0` *(`1.23 / 4.04 s`)* |
-| **1× R9700 `WHT-Q4` 32K + `DFlash2`** | `3.5× KV` | — *(65K ctx, 3,460 pages)* | `127.2 / 122.8 / 118.0 /` **`92.0`** *(1K–32K; `223.6`)* | `3,752 / 4,142 / 4,038 /` **`3,504`** *(1K–32K)* | `0.28 / 1.00 / 4.07 / 9.51 s` | `135.8 / 203.6` *(`1.02 / 3.63 s`)* |
-| **2× R9700 `DP=2` `turbo-v5` + `DFlash2`** | `2× 16.2 GB` | **`96%` · `178.4 tok/s`** | `145.1 / 123.6 / 132.3 / 120.3` *(**`369.4`**)* | `3,553 / 4,133 /` **`4,518`** *(`4,705 / 4,484 / 4,599`)* | `0.29 / 1.00 /` **`3.64 s`** | **`199.2` / `335.0`** *(**`0.57 / 2.09 s`**)* |
+| **1× R9700 `turbo-v5` + `DFlash2`** | `16.2 GB` | **`96%` · `178.2 tok/s`** *(`44.2 s`)* | **`146.6` / `128.6` / `136.2` / `125.5`** *(`354.0`)* | **`4,029` / `5,115` / `5,441`** *(`4,417 / 5,806 / 5,518`)* | **`0.26 / 0.81 / 3.02 s`** | **`137.9` / `215.3`** *(`1.06 / 3.43 s`)* |
+| **1× R9700 `p12` Lossless + `DFlash2`** | `19.4 GB` | **`96%` · `165.3 tok/s`** *(`48.0 s`)* | `123.2 / 121.2 / 116.8 / 118.9` *(`304.0`)* | `3,924 /` **`5,497`** `/` **`5,493`** *(`4,355 / 5,870 / 5,575`)* | **`0.26 / 0.75 / 2.99 s`** | `134.8 / 206.9` *(`0.92 / 3.31 s`)* |
+| **1× R9700 `EXL3` 2.49 bpw + `DFlash2`** | **`9.69 GB`** | **`96%` · `166.0 tok/s`** *(`62.0 s`)* | `127.8 / 134.4 / 125.7 / 109.4` *(`354.8`)* | `3,819 / 4,761 / 4,666` *(`4,299 / 4,971 / 4,727`)* | `0.27 / 0.87 / 3.52 s` | `128.4 / 206.9` *(`1.11 / 3.71 s`)* |
+| **1× R9700 `WHT-Q4` 32K + `DFlash2`** | `3.5× KV` | — *(65K ctx, 3,460 pages)* | `135.5 / 133.7 / 119.1 /` **`101.9`** *(1K–32K; `364.0`)* | `3,803 / 5,044 / 5,080 /` **`4,459`** *(1K–32K)* | `0.27 / 0.82 / 3.23 /` **`7.47 s`** | `136.2 / 210.2` *(`1.07 / 3.47 s`)* |
+| **2× R9700 `DP=2` `turbo-v5` + `DFlash2`** | `2× 16.2 GB` | **`96%` · `179.1 tok/s`** *(`44.5 s`)* | `141.0 / 123.0 /` **`138.5`** `/ 124.1` *(`325.1`)* | `3,894 /` **`5,433`** `/` **`5,535`** *(`4,370 / 5,759 / 5,618`)* | `0.27 / 0.76 /` **`2.97 s`** | **`201.8` / `360.8`** *(**`0.50 / 2.03 s`**)* |
+| **2× R9700 `DP=2` `EXL3` + `DFlash2`** | **`2× 9.69 GB`** | — | `136.3 / 120.5 / 123.6 / 110.5` *(**`408.3`**)* | `3,905 / 4,782 / 4,694` *(`4,377 / 5,009 / 4,776`)* | `0.27 / 0.86 / 3.50 s` | `182.0 / 326.1` *(`0.53 / 2.13 s`)* |
 
 ### Native `magneto-bench` Throughput & Quality Progression (1× R9700 `gfx1201`)
 
 | Milestone | Tier | Plain `c=1` Decode `128 / 1K / 4K / 16K` | `DFlash2` `c=1` `128 / 1K / 4K / 16K` | Pure `c=4 / c=16` Decode | Native Prefill `1K / 4K / 16K` | Verification Gates |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | Phase 2 Bring-Up | `turbo-v5` | `52.4 / 51.9 / 51.1 / 43.9` | — | `42.6 / 42.8` *(serial)* | `1,088 / 1,103 / 1,087` | G0–G3 PASS (`nonfinite=0`) |
-| **v0.1.0 (`p12`)** | Lossless `19.4 GB` | `81.3 / 74.7 / 73.6 / 69.3` | `134.7 / 113.5 / 124.2 / 108.0` | `187.9 /` **`375.3`** | `4,763 /` **`5,245`** `/` **`4,589`** | G2 `2.10e-3` (`0/360`), `T=0` `4/4` |
-| **v0.1.0 (`turbo-v5`)** | `16.2 GB` | **`97.3 / 88.0 / 86.6 / 80.6`** | **`180.1 / 126.1 / 136.2 / 127.4`** | **`200.9` / `412.0`** | **`4,767` / `5,195` / `4,553`** | G3 `8.92e-3` (`0/364`), `T=0` `6/6` |
-| **v0.1.0 (`WHT-Q4`)** | `3.5× KV` | — | `124.2 / 146.6 / 113.8 /` **`110.6`** *(1K–32K)* | — | `3,805 / 4,931 / 4,143 /` **`3,495`** | G3 `8.92e-3` (`0.000000` Δ vs BF16) |
-| **v0.1.0 (`exl3`)** | `9.69 GB` | `92.5 / 84.1 / 82.8 / 77.3` | `151.9 (212.9b) / 138.8 / 127.3 / 112.1` | `188.6 /` **`406.3 (423.9b)`** | `4,151 / 4,407 / 3,985` | `nonfinite=0`, `T=0` `4/4` |
+| **v0.2.0 (`p12`)** | Lossless `19.4 GB` | **`82.0 / 76.6`** `/ 73.6 / 69.3` | `139.7 / 131.6 / 127.7b / 97.6b` | `238.5 /` **`481.8`** *(batched df)* | `4,985 /` **`5,961`** `/` **`5,419`** | G2 `3.11e-3` (`0/360`), 4K **`9.41e-3 (0/8226!)`** |
+| **v0.2.0 (`turbo-v5`)** | `16.2 GB` | **`98.3 / 93.3 / 92.0 / 85.9`** | **`181.0b / 152.0 / 145.6 / 130.2`** | **`259.8` / `576.1`** *(batched df)* | **`5,001` / `5,766` / `5,251`** | G3 **`8.06e-3`** (`0/364`), `T=0` `100% (c=1..16)` |
+| **v0.2.0 (`WHT-Q4`)** | `3.5× KV` | — | `135.5 / 133.7 / 119.1 /` **`106.8`** *(1K–32K)* | — | `3,803 / 5,044 / 5,080 /` **`4,339`** | G3 **`8.06e-3`** (`0.000000` Δ vs BF16) |
+| **v0.2.0 (`exl3`)** | `9.69 GB` | `92.5 / 84.1 / 82.8 / 77.3` | `205.5b / 134.7 / 125.7 / 115.9` | `315.8 /` **`594.4`** *(batched df)* | `4,342 /` **`4,936`** `/` **`4,559`** | `nonfinite=0`, `T=0` `100%` |
 
-- **14/14 (100%) `T=0` Bitwise Speculative Parity:** Identical greedy token IDs (`spec=off == spec=dflash` across `128 / 1K / 4K / 16K` on `p12`, `turbo-v5`, and `exl3`, plus `dflash-tree` on `turbo-v5`).
+- **100% `T=0` Bitwise Speculative Parity (`c=1` through `c=16`):** Identical greedy token IDs (`spec=off == spec=dflash` across `128 / 1K / 4K / 16K` on `p12`, `turbo-v5`, and `exl3`, `dflash-tree` on `turbo-v5`, plus multi-slot batched `--strict-rows-exact` at `c=4, 8, 16`).
 - **Zero-Bias Sampling (`T > 0`):** Exact Mode B Plackett-Luce rejection (`N = 4096` chi-square `1.994` vs critical `16.266`) with mandatory `30.0 * tanh(x / 30.0)` softcap.
-- **Zero Register Spills & Zero Warnings:** `PRIV=0, VSP=0, SSP=0` across every `.hip` kernel (`llvm-readelf --notes`), `-Wall -Wextra -Werror` clean across all 66 targets.
+- **Zero Register Spills & Zero Warnings:** `PRIV=0, VSP=0, SSP=0` across all **482/482** compiled `.hip` kernels (`llvm-readelf --notes`), `-Wall -Wextra -Werror` clean across all 67 targets.
 
 ---
 
@@ -48,10 +49,10 @@ Measured over streamed OpenAI-compatible HTTP (`temperature=0`, fresh nonce-pref
 - **Strict Discrete-VRAM HAL (`include/magneto/hip_ctx.hpp`):** Zero `host_ptr` on GPU tensors, zero `<hip/hip_runtime.h>` leakage into public C++20 headers, bounded 512 MiB `PinnedPool` staging cap (auto-split across cards in `DP=N`), `pread` streaming `.dynamo` weight upload (`17.54 GiB` `p12` loads in `2.75 s` at `6.38 GiB/s` without leaving `mmap` resident), and zero runtime VRAM allocations in serving.
 - **`gfx1201` (RDNA 4) Kernel Engineering:**
   - **IEEE-Strict SIMT Decode/Verify (`R = 1..16`):** `rows_exact` 0-bit-diff wave32 kernels with branchless `v_perm_b32` E2M1/E4M3FN decode, 64-CU parallel router + fused Option-A expert union, zero-LDS `<= 92`-VGPR NVFP4 union, pre-rotated `v_mul_u32_u24` EXL3 `r1` Split-K (`2,426 -> 548` insns), exact FP8 `HeadScreen` (`C_cap=64`), and 2048-wave dispatch stall avoidance.
-  - **Register-Direct `v_wmma_f32_16x16x16_{bf16,f16}` Prefill & Batch:** Single-pass `T = 2048` grouped MoE prefill (`BM = 64` 2×4 `w2` at `53–63` VGPRs, `BM = 128` for 4K/16K), double-buffered BF16 WMMA FlashAttention (never FP8 attention), 3-launch packed multi-request prefill (`N <= 16, T <= 2048`), lossless `hipBLASLt` F32 prefill router, and `HipGraph`-safe `BM = 16` WMMA dense/`lm_head`/EXL3 for `B >= 8`.
-  - **Full `HipGraph` Capture/Replay:** Covers single-row decode, `DFlash2` 5-layer drafter (`DFlashStepParamsDev`), `VerifyChain` (`R = 2..16`, fixed-grid `*d_u_count` early exit), and `BatchedDecode` (`B = 2..16`).
-- **Dual-Card `DP=N` (`--devices 0,1`):** Lock-free `DpRouterEngine` with parallel multi-card startup (`2.81 s` on 2× R9700), prefix-hash-sticky + least-loaded request routing (`c=4 -> 2+2`, `c=16 -> 8+8`), and unified OpenAI/Prometheus `/metrics` (`magneto_dp_size`).
-- **Linux-Native Serving & Tiered KV Cache:** `epoll` + `eventfd` + `llhttp` HTTP/1.1 keep-alive & zero-buffer SSE server, `WHT-128` quantized KV (`wht_q8`, `wht_q4`), radix prefix tree, and `O_DIRECT` NVMe SSD prefix cache.
+  - **ISA-Tuned `v_wmma_f32_16x16x16_{bf16,f16}` Prefill & Batch (`g_inv = 0`):** Single-pass `T = 4224` grouped MoE prefill (`2×4 = 256T` `BM = 128`, `BN = 128` `w2`, LDS-only `s_wait_dscnt 0; s_barrier` eliminating `72–90` CU L0/L1 flushes/WG, async `FAST_K` global→VGPR→LDS prefetch, 10-insn uncapped-`g` hardware SiTU `< 4 KiB` L0 I-cache), WHT-domain Q pre-transform BF16 WMMA FlashAttention (`18` vs `16,384` WHTs/WG, never FP8 attention), 4-way packed multi-request prefill (`N <= 16, T <= 4224`), lossless `hipBLASLt` F32 prefill router, and coalesced `BM = 16/32/64` WMMA dense/`lm_head`/EXL3.
+  - **Full `HipGraph` Capture/Replay & Multi-Slot Batched `DFlash2`:** Covers single-row decode, 3-bucket `DFlash2` 5-layer drafter + `draft_tree` (`DFlashStepParamsDev`, WMMA `ingest` `28.4 -> 1.5 ms`), exact `VerifyChain` (`R = 2..16`, fixed-grid `*d_u_count` early exit), `BatchedDecode` (`B = 2..16`), and opt-in multi-slot batched `DFlash2` (`MAGNETO_BATCH_DFLASH_MAX_B=4|8|16`, up to `576–594 tok/s` native `c=16`).
+- **Dual-Card `DP=N` (`--devices 0,1`):** Lock-free `DpRouterEngine` with parallel multi-card startup (`2.81 s` on 2× R9700), composite-load + warm-prefix-ring routing (`c=4 -> 2+2`, `c=16 -> 8+8`, zero locks during streaming), and unified OpenAI/Prometheus `/metrics` (`magneto_dp_size`).
+- **Linux-Native Serving & Zero-Stall Async Prefix Cache:** Pre-warmed `epoll` + `eventfd` + `llhttp` + `TCP_QUICKACK` + vectored `sendmsg` HTTP/SSE server (`0.02–0.10 ms` overhead), inline-key pure-ASCII `tiktoken` (`0.056 ms` @ 4K), `WHT-128` quantized KV (`wht_q8`, `wht_q4`), radix prefix tree with `0.35 ms` GPU unroll + async `transfer_stream()` double-buffered D2H snapshot drain (`4.47×` multi-turn cache hit with zero TTFT/decode stall), and `O_DIRECT` NVMe SSD tiering.
 
 ---
 

@@ -689,7 +689,7 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     st = alloc_scratch(static_cast<uint64_t>(kMaxBlockRows) * q_dim * bf16, &scratch_q_rot_);
     if (!st.ok()) return st;
 
-    const uint64_t attn_ml_elems = static_cast<uint64_t>(kMaxSplits) * cfg_.num_q_heads * 16u;
+    const uint64_t attn_ml_elems = static_cast<uint64_t>(kMaxAttnSplitRows) * cfg_.num_q_heads;
     st = alloc_scratch(attn_ml_elems * 2u * f32, &scratch_attn_ml_);
     if (!st.ok()) return st;
     st = alloc_scratch(attn_ml_elems * cfg_.head_dim * f32, &scratch_attn_acc_);
@@ -1341,68 +1341,207 @@ Status DFlash2Drafter::draft_tree(HipStream& s,
     Status st = resolve_kv_views(p.slot_idx, p.dflash_kv_rings, &kv);
     if (!st.ok()) return st;
 
-    const DeviceView anchor_dev = (p.step_params.valid() && p.anchor_tok < 0)
-        ? p.step_params.slice(offsetof(StepParams, token_ids), sizeof(int32_t))
-        : scratch_anchor_ids_.view(0u, sizeof(int32_t));
-    if (!(p.step_params.valid() && p.anchor_tok < 0)) {
-        const uint32_t slot = anchor_ring_idx_++ & 63u;
-        const uint64_t off  = static_cast<uint64_t>(slot) * sizeof(k_dflash::DFlashStepParamsDev);
-        pinned_io_.view(off, sizeof(int32_t)).as<int32_t>()[0] = p.anchor_tok;
-        st = s.upload_async(pinned_io_.view(off, sizeof(int32_t)), anchor_dev, sizeof(int32_t));
-        if (!st.ok()) return st;
+    const DeviceView mask_emb = p.mask_embed.valid() ? p.mask_embed : mask_embed_;
+    if (!p.anchor_embed.valid() || !mask_emb.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_tree: missing anchor_embed or mask_embed");
     }
-
-    // Write raw Top-16 candidates into internal `scratch_cand_ids_` so TreeBuild can safely write
-    // per-node candidates into `p.out_cand_ids` (or `scratch_tree_cand_ids_`) without aliasing!
-    st = run_block_and_head(s, p, kv, K_draft, scratch_cand_ids_.view(), nullptr);
-    if (!st.ok()) return st;
+    const QuantWeightView w_head = p.draft_unembed.data.valid() ? p.draft_unembed : target_head_;
+    if (!w_head.data.valid() || w_head.rows == 0u || w_head.cols != cfg_.hidden_size) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_tree: missing or mismatched target LM head");
+    }
+    if (!supports_head_kind(w_head.quant_kind)) {
+        return Status::Err(ErrorCode::Unsupported, "DFlash2 draft_tree: unsupported target LM head QuantKind");
+    }
 
     const DeviceView tree_dst = out_tree_dev.valid() ? out_tree_dev : scratch_tree_out_.view();
     if (tree_dst.size < sizeof(DFlashTreeOutput)) {
         return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_tree: out_tree_dev smaller than DFlashTreeOutput");
     }
 
-    k_dflash::DFlashTreeBuildLaunchArgs ta{};
-    ta.cand_ids         = scratch_cand_ids_.dev_ptr();
-    ta.cand_base        = scratch_cand_base_.dev_ptr();
-    ta.hidden_proj      = scratch_sel_proj_.dev_ptr();
-    ta.pred_cb          = sel_pred_cb_.dev_ptr();
-    ta.succ_cb          = sel_succ_cb_.dev_ptr();
-    ta.anchor_id        = anchor_dev.dev_ptr;
-    ta.out_ids          = p.out_draft_ids.dev_ptr;
-    ta.out_probs        = p.out_draft_probs.dev_ptr;
-    ta.out_k            = p.out_draft_k.dev_ptr;
-    ta.out_tree         = tree_dst.dev_ptr;
-    ta.out_cand_ids     = p.out_cand_ids.valid() ? p.out_cand_ids.dev_ptr : scratch_tree_cand_ids_.dev_ptr();
-    ta.out_cand_probs   = p.out_cand_probs.valid() ? p.out_cand_probs.dev_ptr : scratch_tree_cand_probs_.dev_ptr();
-    ta.K_draft          = K_draft;
-    ta.max_tree_rows    = std::clamp<uint32_t>(tree_cfg.max_tree_rows, 2u, 16u);
-    ta.top_k            = cfg_.selector_top_k;
-    ta.rank             = cfg_.selector_rank;
-    ta.anchor_pos       = p.anchor_pos;
-    ta.seed_lo          = static_cast<uint32_t>(p.rng_seed & 0xFFFFFFFFULL);
-    ta.seed_hi          = static_cast<uint32_t>(p.rng_seed >> 32);
-    ta.eos_token_id     = kTokEos;
-    ta.ignore_eos       = p.ignore_eos ? 1u : 0u;
-    ta.tree_enabled     = tree_cfg.tree_enabled ? 1u : 0u;
-    ta.vocab_cb         = cfg_.vocab_size_padded;
-    ta.min_draft_k      = min_draft_k_;
-    ta.softcap          = cfg_.after_correction ? cfg_.softcap : 0.0f;
-    ta.temperature      = p.temperature;
-    ta.step_tau         = step_tau_;
-    ta.cum_cut          = cum_cut_;
-    ta.tau_branch_top1  = tree_cfg.tau_branch_top1;
-    ta.tau_alt          = tree_cfg.tau_alt;
-    ta.tau_alt3         = tree_cfg.tau_alt3;
-    ta.tau_branch_path  = tree_cfg.tau_branch_path;
-    ta.tau_branch_path3 = tree_cfg.tau_branch_path3;
-    ta.tau_ext_step     = tree_cfg.tau_ext_step;
-    ta.tau_ext_path     = tree_cfg.tau_ext_path;
-    ta.max_branch_s     = tree_cfg.max_branch_s;
-    ta.max_branch_depth = tree_cfg.max_branch_depth;
+    const DeviceView sl_ids = p.shortlist_ids.valid() ? p.shortlist_ids : shortlist_ids_.view();
+    const uint32_t sl_vocab = p.shortlist_ids.valid()
+        ? static_cast<uint32_t>(p.shortlist_ids.size / sizeof(uint32_t))
+        : shortlist_vocab_;
+    const bool     use_shortlist = sl_ids.valid() && sl_vocab > 0u;
+    const bool     gather_by_sl  = use_shortlist && (w_head.rows > sl_vocab);
+    const uint32_t out_vocab     = use_shortlist
+        ? sl_vocab
+        : std::min<uint32_t>(w_head.rows, cfg_.vocab_size_real);
+    if (out_vocab == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_tree: empty output vocabulary");
+    }
+    const uint64_t logits_bytes = static_cast<uint64_t>(K_draft) * out_vocab * sizeof(float);
+    if (logits_bytes > scratch_base_logits_.size()) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_tree: logits exceed pre-allocated scratch");
+    }
 
-    k_dflash::hip_launch_dflash_tree_build(s.native_handle(), ta);
-    return Status::Ok();
+    const uint32_t T            = K_draft + 1u;
+    const uint32_t valid_pos_lo = (p.slot_idx < cursors_.size()) ? cursors_[p.slot_idx].valid_pos_lo : 0u;
+    const uint32_t win_lo       = (p.anchor_pos > (cfg_.sliding_window - 1u))
+                                    ? (p.anchor_pos - (cfg_.sliding_window - 1u)) : 0u;
+    const uint32_t ctx_lo       = std::max<uint32_t>(win_lo, valid_pos_lo);
+    const uint32_t tot_k        = ((p.anchor_pos + T) > ctx_lo) ? ((p.anchor_pos + T) - ctx_lo) : T;
+    const uint32_t attn_splits  = k_dflash::dflash_choose_attn_splits(tot_k, T, cfg_.num_kv_heads);
+
+    // Upload fixed-address 64 B `DFlashStepParamsDev` before graph launch so `draft_tree` replays in 1 launch!
+    k_dflash::DFlashStepParamsDev sp{};
+    sp.anchor_pos   = p.anchor_pos;
+    sp.valid_pos_lo = valid_pos_lo;
+    sp.anchor_tok   = p.anchor_tok;
+    sp.seed_lo      = static_cast<uint32_t>(p.rng_seed & 0xFFFFFFFFULL);
+    sp.seed_hi      = static_cast<uint32_t>(p.rng_seed >> 32);
+    sp.temperature  = p.temperature;
+    sp.step_tau     = step_tau_;
+    sp.cum_cut      = cum_cut_;
+    sp.min_draft_k  = min_draft_k_;
+    sp.ignore_eos   = p.ignore_eos ? 1u : 0u;
+
+    const uint32_t ring_slot = anchor_ring_idx_++ & 63u;
+    const uint64_t ring_off  = static_cast<uint64_t>(ring_slot) * sizeof(k_dflash::DFlashStepParamsDev);
+    std::memcpy(pinned_io_.view(ring_off, sizeof(sp)).host_ptr, &sp, sizeof(sp));
+    st = s.upload_async(pinned_io_.view(ring_off, sizeof(sp)), d_step_params_.view(), sizeof(sp));
+    if (!st.ok()) return st;
+
+    const bool        anchor_from_step = (p.step_params.valid() && p.anchor_tok < 0);
+    const void* const anchor_id_ptr    = anchor_from_step
+        ? p.step_params.slice(offsetof(StepParams, token_ids), sizeof(int32_t)).dev_ptr
+        : nullptr; // Read directly from fixed-address `d_step_params_->anchor_tok`!
+
+    void* const tree_cids_ptr   = p.out_cand_ids.valid() ? p.out_cand_ids.dev_ptr : scratch_tree_cand_ids_.dev_ptr();
+    void* const tree_cprobs_ptr = p.out_cand_probs.valid() ? p.out_cand_probs.dev_ptr : scratch_tree_cand_probs_.dev_ptr();
+    const uint32_t max_tree_rows = std::clamp<uint32_t>(tree_cfg.max_tree_rows, 2u, 16u);
+
+    auto emit_tree_kernels = [&]() -> Status {
+        // Write raw Top-16 candidates into internal `scratch_cand_ids_` so TreeBuild can safely write
+        // per-node candidates into `p.out_cand_ids` (or `scratch_tree_cand_ids_`) without aliasing!
+        Status bst = run_block_and_head(s, p, kv, K_draft, scratch_cand_ids_.view(), nullptr,
+                                        d_step_params_.dev_ptr(), attn_splits);
+        if (!bst.ok()) return bst;
+
+        k_dflash::DFlashTreeBuildLaunchArgs ta{};
+        ta.cand_ids         = scratch_cand_ids_.dev_ptr();
+        ta.cand_base        = scratch_cand_base_.dev_ptr();
+        ta.hidden_proj      = scratch_sel_proj_.dev_ptr();
+        ta.pred_cb          = sel_pred_cb_.dev_ptr();
+        ta.succ_cb          = sel_succ_cb_.dev_ptr();
+        ta.anchor_id        = anchor_id_ptr;
+        ta.out_ids          = p.out_draft_ids.dev_ptr;
+        ta.out_probs        = p.out_draft_probs.dev_ptr;
+        ta.out_k            = p.out_draft_k.dev_ptr;
+        ta.out_tree         = tree_dst.dev_ptr;
+        ta.out_cand_ids     = tree_cids_ptr;
+        ta.out_cand_probs   = tree_cprobs_ptr;
+        ta.K_draft          = K_draft;
+        ta.max_tree_rows    = max_tree_rows;
+        ta.top_k            = cfg_.selector_top_k;
+        ta.rank             = cfg_.selector_rank;
+        ta.anchor_pos       = p.anchor_pos;
+        ta.seed_lo          = sp.seed_lo;
+        ta.seed_hi          = sp.seed_hi;
+        ta.eos_token_id     = kTokEos;
+        ta.ignore_eos       = p.ignore_eos ? 1u : 0u;
+        ta.tree_enabled     = tree_cfg.tree_enabled ? 1u : 0u;
+        ta.vocab_cb         = cfg_.vocab_size_padded;
+        ta.min_draft_k      = min_draft_k_;
+        ta.softcap          = cfg_.after_correction ? cfg_.softcap : 0.0f;
+        ta.temperature      = p.temperature;
+        ta.step_tau         = step_tau_;
+        ta.cum_cut          = cum_cut_;
+        ta.tau_branch_top1  = tree_cfg.tau_branch_top1;
+        ta.tau_alt          = tree_cfg.tau_alt;
+        ta.tau_alt3         = tree_cfg.tau_alt3;
+        ta.tau_branch_path  = tree_cfg.tau_branch_path;
+        ta.tau_branch_path3 = tree_cfg.tau_branch_path3;
+        ta.tau_ext_step     = tree_cfg.tau_ext_step;
+        ta.tau_ext_path     = tree_cfg.tau_ext_path;
+        ta.max_branch_s     = tree_cfg.max_branch_s;
+        ta.max_branch_depth = tree_cfg.max_branch_depth;
+        ta.d_step_params    = d_step_params_.dev_ptr();
+
+        k_dflash::hip_launch_dflash_tree_build(s.native_handle(), ta);
+        return Status::Ok();
+    };
+
+    if (use_hip_graphs_ && !s.is_capturing()) {
+        uint32_t denom_bits = 0u;
+        std::memcpy(&denom_bits, &w_head.outer_denom, sizeof(denom_bits));
+
+        // FNV-1a hash of static tree thresholds so different tree configs cache cleanly.
+        const float th_vals[7] = {
+            tree_cfg.tau_branch_top1, tree_cfg.tau_alt, tree_cfg.tau_alt3,
+            tree_cfg.tau_branch_path, tree_cfg.tau_branch_path3,
+            tree_cfg.tau_ext_step, tree_cfg.tau_ext_path
+        };
+        uint64_t th_hash = 14695981039346656037ULL;
+        for (float f : th_vals) {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &f, sizeof(bits));
+            th_hash ^= static_cast<uint64_t>(bits);
+            th_hash *= 1099511628211ULL;
+        }
+
+        DraftGraphSig sig{};
+        sig.anchor_embed_ptr    = p.anchor_embed.dev_ptr;
+        sig.mask_embed_ptr      = mask_emb.dev_ptr;
+        sig.kv_k0_ptr           = kv.k[0].dev_ptr;
+        sig.kv_v0_ptr           = kv.v[0].dev_ptr;
+        sig.head_data_ptr       = w_head.data.dev_ptr;
+        sig.head_scales_ptr     = w_head.scales.dev_ptr;
+        sig.head_amax_ptr       = w_head.amax.dev_ptr;
+        sig.shortlist_ids_ptr   = use_shortlist ? sl_ids.dev_ptr : nullptr;
+        sig.anchor_ids_ptr      = anchor_id_ptr;
+        sig.out_draft_ids_ptr   = p.out_draft_ids.dev_ptr;
+        sig.out_draft_probs_ptr = p.out_draft_probs.dev_ptr;
+        sig.out_draft_k_ptr     = p.out_draft_k.dev_ptr;
+        sig.cand_ids_dst_ptr    = tree_cids_ptr;
+        sig.cand_probs_dst_ptr  = tree_cprobs_ptr;
+        sig.out_tree_ptr        = tree_dst.dev_ptr;
+        sig.kv_ring_cap         = kv.ring_cap;
+        sig.head_qk             = static_cast<uint32_t>(w_head.quant_kind);
+        sig.head_rows           = w_head.rows;
+        sig.head_amax_count     = w_head.amax.valid() ? static_cast<uint32_t>(w_head.amax.size / sizeof(float)) : 0u;
+        sig.head_denom_bits     = denom_bits;
+        sig.sl_vocab            = use_shortlist ? sl_vocab : 0u;
+        sig.out_vocab           = out_vocab;
+        sig.K_draft             = K_draft;
+        sig.attn_splits         = attn_splits;
+        sig.tree_max_rows       = max_tree_rows;
+        sig.tree_branch_cfg     = (tree_cfg.tree_enabled ? 1u : 0u) |
+                                  ((tree_cfg.max_branch_s & 0xFFu) << 8u) |
+                                  ((tree_cfg.max_branch_depth & 0xFFu) << 16u);
+        sig.tree_thresh_hash    = th_hash;
+        sig.use_shortlist       = use_shortlist ? 1u : 0u;
+        sig.gather_by_sl        = gather_by_sl ? 1u : 0u;
+        sig.is_tree             = 1u;
+
+        for (auto& entry : graph_entries_) {
+            if (entry.sig == sig && entry.exec && entry.exec->valid()) {
+                ++graph_hits_;
+                last_head_vocab_ = out_vocab;
+                return s.launch_graph(*entry.exec);
+            }
+        }
+
+        Status cap_st = s.begin_capture();
+        if (cap_st.ok()) {
+            Status emit_st = emit_tree_kernels();
+            std::unique_ptr<HipGraphExec> exec;
+            Status end_st = s.end_capture(&exec);
+            if (!emit_st.ok()) return emit_st;
+            if (end_st.ok() && exec && exec->valid()) {
+                if (graph_entries_.size() >= kMaxCachedDraftGraphs) {
+                    graph_entries_.erase(graph_entries_.begin());
+                }
+                const HipGraphExec* launched = exec.get();
+                graph_entries_.push_back(DraftGraphEntry{sig, std::move(exec)});
+                ++graph_misses_;
+                last_head_vocab_ = out_vocab;
+                return s.launch_graph(*launched);
+            }
+        }
+    }
+
+    return emit_tree_kernels();
 }
 
 Status DFlash2Drafter::download_tree_plan(HipStream& s,
@@ -1449,6 +1588,439 @@ void DFlash2Drafter::compact_taps(HipStream& s,
         s.native_handle(),
         tap_bufs[0].dev_ptr, tap_bufs[1].dev_ptr, tap_bufs[2].dev_ptr, tap_bufs[3].dev_ptr,
         win_lanes, std::min<uint32_t>(win_len, 16u), cfg_.hidden_size);
+}
+
+Status DFlash2Drafter::ingest_batch(HipStream& s, const DFlashIngestBatchDispatch& p) {
+    if (!ready_) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 ingest_batch: drafter not initialized");
+    }
+    const uint32_t B = std::min<uint32_t>(p.batch_size, DFlashIngestBatchDispatch::kMaxBatchSlots);
+    if (B == 0u) return Status::Ok();
+    for (int i = 0; i < 4; ++i) {
+        if (!p.tap_bufs[i].valid()) {
+            return Status::Err(ErrorCode::InvalidArgument, "DFlash2 ingest_batch: missing tap buffer");
+        }
+    }
+
+    // Collect active slots & check if single active slot can go directly through `ingest()`.
+    uint32_t active_idx[DFlashIngestBatchDispatch::kMaxBatchSlots];
+    uint32_t active_cnt = 0u;
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (p.slots[b].num_commit > 0u) active_idx[active_cnt++] = b;
+    }
+    if (active_cnt == 0u) return Status::Ok();
+    if (active_cnt == 1u) {
+        const auto& sl = p.slots[active_idx[0]];
+        const uint64_t row_bytes = static_cast<uint64_t>(cfg_.hidden_size) * sizeof(uint16_t);
+        DFlashIngestDispatch one{};
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            one.tap_bufs[t] = p.tap_bufs[t].slice(
+                static_cast<uint64_t>(sl.row_offset) * row_bytes,
+                static_cast<uint64_t>(sl.num_commit) * row_bytes);
+        }
+        one.dflash_kv_rings = sl.dflash_kv_rings;
+        one.slot_idx        = sl.slot_idx;
+        one.pos0            = sl.pos0;
+        one.num_commit      = sl.num_commit;
+        return ingest(s, one);
+    }
+
+    // Resolve all active slots' KV rings upfront.
+    ResolvedKV kv_arr[DFlashIngestBatchDispatch::kMaxBatchSlots];
+    uint32_t   rem_rows[DFlashIngestBatchDispatch::kMaxBatchSlots];
+    uint32_t   prog_rows[DFlashIngestBatchDispatch::kMaxBatchSlots];
+    for (uint32_t i = 0u; i < active_cnt; ++i) {
+        const auto& sl = p.slots[active_idx[i]];
+        Status st = resolve_kv_views(sl.slot_idx, sl.dflash_kv_rings, &kv_arr[i]);
+        if (!st.ok()) return st;
+        rem_rows[i]  = sl.num_commit;
+        prog_rows[i] = 0u;
+    }
+
+    void* hs              = s.native_handle();
+    const uint32_t H      = cfg_.hidden_size;
+    const uint32_t q_dim  = cfg_.num_q_heads * cfg_.head_dim;
+    const uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
+
+    // Pack all active slots' committed taps into chunks of <= kIngestChunkRows (512) and run ONE
+    // batched WMMA `fc` + `rmsnorm` + 5x (`kv` WMMA + `qk_rope_write_ring_batch`) per chunk!
+    for (;;) {
+        k_dflash::DFlashBatchLayerSlots base_slots{};
+        uint32_t chunk_total = 0u;
+        uint32_t max_r_slot  = 0u;
+        uint32_t map_i[DFlashIngestBatchDispatch::kMaxBatchSlots];
+
+        for (uint32_t i = 0u; i < active_cnt && chunk_total < kIngestChunkRows; ++i) {
+            if (rem_rows[i] == 0u) continue;
+            const uint32_t take = std::min<uint32_t>(rem_rows[i], kIngestChunkRows - chunk_total);
+            const auto&    sl   = p.slots[active_idx[i]];
+            const uint32_t bi   = base_slots.batch_size++;
+            map_i[bi]                 = i;
+            base_slots.pos0[bi]       = sl.pos0 + prog_rows[i];
+            base_slots.ring_cap[bi]   = kv_arr[i].ring_cap;
+            base_slots.src_row_off[bi]= sl.row_offset + prog_rows[i];
+            base_slots.dst_row_off[bi]= chunk_total;
+            base_slots.num_rows[bi]   = take;
+            chunk_total += take;
+            max_r_slot   = std::max<uint32_t>(max_r_slot, take);
+            prog_rows[i] += take;
+            rem_rows[i]  -= take;
+        }
+        if (chunk_total == 0u) break;
+
+        k_dflash::hip_launch_dflash_concat_taps_batch(
+            hs, p.tap_bufs[0].dev_ptr, p.tap_bufs[1].dev_ptr,
+            p.tap_bufs[2].dev_ptr, p.tap_bufs[3].dev_ptr,
+            scratch_taps_cat_.dev_ptr(), base_slots, max_r_slot, H);
+
+        launch_linear(s, scratch_taps_cat_.view(), fc_, scratch_h_ctx_.view(),
+                      chunk_total, H, 4u * H, 0u, H, H,
+                      fc_.sc2[0], fc_.sc2[0], fc_.sc2[0], /*out_f32=*/false);
+
+        k_dflash::hip_launch_dflash_rmsnorm(
+            hs, scratch_h_ctx_.dev_ptr(), hidden_norm_w_.dev_ptr(), scratch_h_ctx_.dev_ptr(),
+            chunk_total, H, 0u, 0u, 0u, cfg_.rms_norm_eps);
+
+        for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+            const LayerWeights& lw = layers_[l];
+            launch_linear(s, scratch_h_ctx_.view(), lw.qkv, scratch_kv_ingest_.view(),
+                          chunk_total, 2u * kv_dim, H, q_dim, kv_dim, 2u * kv_dim,
+                          lw.qkv.sc2[1], lw.qkv.sc2[2], 1.0f, /*out_f32=*/false);
+
+            k_dflash::DFlashBatchLayerSlots l_slots = base_slots;
+            for (uint32_t bi = 0u; bi < base_slots.batch_size; ++bi) {
+                l_slots.kv_k[bi] = kv_arr[map_i[bi]].k[l].dev_ptr;
+                l_slots.kv_v[bi] = kv_arr[map_i[bi]].v[l].dev_ptr;
+            }
+            k_dflash::hip_launch_dflash_qk_rope_write_ring_batch(
+                hs, scratch_kv_ingest_.dev_ptr(), lw.q_norm.dev_ptr(), lw.k_norm.dev_ptr(),
+                nullptr, l_slots, max_r_slot, cfg_.num_q_heads, cfg_.num_kv_heads,
+                cfg_.head_dim, /*has_q=*/false, cfg_.rms_norm_eps, cfg_.rope_theta);
+        }
+    }
+
+    for (uint32_t i = 0u; i < active_cnt; ++i) {
+        const auto& sl = p.slots[active_idx[i]];
+        DFlashSlotCursor& cur = cursors_[sl.slot_idx];
+        if (!cur.has_open) {
+            cur.committed_len = std::max<uint32_t>(cur.committed_len, sl.pos0 + sl.num_commit);
+        }
+    }
+    return Status::Ok();
+}
+
+Status DFlash2Drafter::draft_batch(HipStream& s, const DFlashDraftBatchDispatch& p) {
+    if (!ready_) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_batch: drafter not initialized");
+    }
+    const uint32_t B = std::min<uint32_t>(p.batch_size, DFlashDraftBatchDispatch::kMaxBatchSlots);
+    if (B == 0u) return Status::Ok();
+    if (p.max_k == 0u || !p.anchor_embeds.valid() || !p.out_draft_ids.valid() ||
+        !p.out_draft_probs.valid() || !p.out_draft_k.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_batch: missing required buffers or max_k==0");
+    }
+
+    // Route B == 1 directly to `draft_linear()` so c=1 keeps 1-launch HipGraph replay!
+    if (B == 1u) {
+        const auto& sl = p.slots[0];
+        const uint64_t row_bytes      = static_cast<uint64_t>(cfg_.hidden_size) * sizeof(uint16_t);
+        const uint64_t k_i32_bytes    = static_cast<uint64_t>(p.max_k) * sizeof(int32_t);
+        const uint64_t k_f32_bytes    = static_cast<uint64_t>(p.max_k) * sizeof(float);
+        const uint64_t cand_i32_bytes = static_cast<uint64_t>(p.max_k) * cfg_.selector_top_k * sizeof(int32_t);
+        const uint64_t cand_f32_bytes = static_cast<uint64_t>(p.max_k) * cfg_.selector_top_k * sizeof(float);
+        DFlashDraftDispatch one{};
+        one.anchor_embed    = p.anchor_embeds.slice(0ULL, row_bytes);
+        one.mask_embed      = p.mask_embed;
+        one.dflash_kv_rings = sl.dflash_kv_rings;
+        one.draft_unembed   = p.draft_unembed;
+        one.shortlist_ids   = p.shortlist_ids;
+        one.out_draft_ids   = p.out_draft_ids.slice(0ULL, k_i32_bytes);
+        one.out_draft_probs = p.out_draft_probs.slice(0ULL, k_f32_bytes);
+        one.out_draft_k     = p.out_draft_k.slice(0ULL, sizeof(uint32_t));
+        if (p.out_cand_ids.valid())   one.out_cand_ids   = p.out_cand_ids.slice(0ULL, cand_i32_bytes);
+        if (p.out_cand_probs.valid()) one.out_cand_probs = p.out_cand_probs.slice(0ULL, cand_f32_bytes);
+        one.slot_idx    = sl.slot_idx;
+        one.anchor_pos  = sl.anchor_pos;
+        one.anchor_tok  = sl.anchor_tok;
+        one.max_k       = p.max_k;
+        one.temperature = sl.temperature;
+        one.rng_seed    = sl.rng_seed;
+        one.ignore_eos  = sl.ignore_eos;
+        return draft_linear(s, one);
+    }
+
+    const DeviceView mask_emb = p.mask_embed.valid() ? p.mask_embed : mask_embed_;
+    if (!mask_emb.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_batch: missing mask_embed");
+    }
+    const QuantWeightView w_head = p.draft_unembed.data.valid() ? p.draft_unembed : target_head_;
+    if (!w_head.data.valid() || w_head.rows == 0u || w_head.cols != cfg_.hidden_size) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_batch: missing or mismatched target LM head");
+    }
+    if (!supports_head_kind(w_head.quant_kind)) {
+        return Status::Err(ErrorCode::Unsupported, "DFlash2 draft_batch: unsupported target LM head QuantKind");
+    }
+
+    const DeviceView sl_ids = p.shortlist_ids.valid() ? p.shortlist_ids : shortlist_ids_.view();
+    const uint32_t sl_vocab = p.shortlist_ids.valid()
+        ? static_cast<uint32_t>(p.shortlist_ids.size / sizeof(uint32_t))
+        : shortlist_vocab_;
+    const bool     use_shortlist = sl_ids.valid() && sl_vocab > 0u;
+    const bool     gather_by_sl  = use_shortlist && (w_head.rows > sl_vocab);
+    const uint32_t out_vocab     = use_shortlist
+        ? sl_vocab
+        : std::min<uint32_t>(w_head.rows, cfg_.vocab_size_real);
+    if (out_vocab == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "DFlash2 draft_batch: empty output vocabulary");
+    }
+
+    void* hs               = s.native_handle();
+    const uint32_t K_draft = std::min<uint32_t>(p.max_k, 15u);
+    const uint32_t T_slot  = K_draft + 1u;
+    const uint32_t H       = cfg_.hidden_size;
+    const uint32_t I       = cfg_.intermediate_size;
+    const uint32_t G       = H / cfg_.conv_group_size;
+    const uint32_t kp_dim  = 2u * cfg_.conv_kernel_size * G;
+    const uint32_t q_dim   = cfg_.num_q_heads * cfg_.head_dim;
+    const uint32_t kv_dim  = cfg_.num_kv_heads * cfg_.head_dim;
+    const uint32_t max_sub = std::max<uint32_t>(1u, std::min<uint32_t>(B, kMaxBlockRows / T_slot));
+
+    const uint64_t row_bytes      = static_cast<uint64_t>(H) * sizeof(uint16_t);
+    const uint64_t k_i32_bytes    = static_cast<uint64_t>(p.max_k) * sizeof(int32_t);
+    const uint64_t k_f32_bytes    = static_cast<uint64_t>(p.max_k) * sizeof(float);
+    const uint64_t cand_i32_bytes = static_cast<uint64_t>(p.max_k) * cfg_.selector_top_k * sizeof(int32_t);
+    const uint64_t cand_f32_bytes = static_cast<uint64_t>(p.max_k) * cfg_.selector_top_k * sizeof(float);
+
+    // Single pass for ALL standard configs (`B <= 16, max_k <= 7 => B*(K+1) <= 128 == kMaxBlockRows`)!
+    for (uint32_t b0 = 0u; b0 < B; b0 += max_sub) {
+        const uint32_t sub_B   = std::min<uint32_t>(max_sub, B - b0);
+        const uint32_t M_total = sub_B * T_slot;
+        const uint32_t M_pack  = sub_B * K_draft;
+
+        ResolvedKV kv_arr[DFlashDraftBatchDispatch::kMaxBatchSlots];
+        k_dflash::DFlashBatchLayerSlots base_slots{};
+        base_slots.batch_size = sub_B;
+
+        uint32_t max_tot_k  = T_slot;
+        bool     any_sample = false;
+        int32_t  anc_toks[DFlashDraftBatchDispatch::kMaxBatchSlots] = {};
+
+        for (uint32_t bi = 0u; bi < sub_B; ++bi) {
+            const auto& sl = p.slots[b0 + bi];
+            Status st = resolve_kv_views(sl.slot_idx, sl.dflash_kv_rings, &kv_arr[bi]);
+            if (!st.ok()) return st;
+            const uint32_t v_lo   = (sl.slot_idx < cursors_.size()) ? cursors_[sl.slot_idx].valid_pos_lo : 0u;
+            const uint32_t win_lo = (sl.anchor_pos > (cfg_.sliding_window - 1u))
+                                      ? (sl.anchor_pos - (cfg_.sliding_window - 1u)) : 0u;
+            const uint32_t ctx_lo = std::max<uint32_t>(win_lo, v_lo);
+            const uint32_t tot_k  = ((sl.anchor_pos + T_slot) > ctx_lo) ? ((sl.anchor_pos + T_slot) - ctx_lo) : T_slot;
+            max_tot_k             = std::max<uint32_t>(max_tot_k, tot_k);
+            any_sample            = any_sample || (sl.temperature > 0.0f);
+            anc_toks[bi]          = sl.anchor_tok;
+
+            base_slots.pos0[bi]         = sl.anchor_pos;
+            base_slots.valid_pos_lo[bi] = v_lo;
+            base_slots.ring_cap[bi]     = kv_arr[bi].ring_cap;
+            base_slots.dst_row_off[bi]  = bi * T_slot;
+            base_slots.num_rows[bi]     = T_slot;
+        }
+
+        // Bound Split-K splits cleanly within pre-allocated `scratch_attn_ml_`/`scratch_attn_acc_`
+        // (`kMaxAttnSplitRows = 512`: e.g. B=16,T=4 -> up to 8 splits = 1024 WGs!).
+        const uint32_t max_splits_mem = std::max<uint32_t>(1u, std::min<uint32_t>(kMaxSplits, kMaxAttnSplitRows / M_total));
+        uint32_t eff_splits = 1u;
+        if (max_tot_k > 32u) {
+            const uint32_t target_wgs = 128u; // >= 2 WGs/CU across 64 CUs
+            const uint32_t base_wgs   = cfg_.num_kv_heads * sub_B * ceil_div_u32(T_slot, 8u);
+            const uint32_t want       = (base_wgs > 0u) ? ceil_div_u32(target_wgs, base_wgs) : 1u;
+            eff_splits                = std::clamp<uint32_t>(std::max<uint32_t>(want, 2u), 1u, max_splits_mem);
+            if (max_tot_k > 256u) eff_splits = std::min<uint32_t>(max_splits_mem, std::max<uint32_t>(eff_splits, 4u));
+        }
+
+        // Upload sub_B anchor token IDs asynchronously through rotating 64 B pinned ring slot.
+        const uint32_t ring_slot = anchor_ring_idx_++ & 63u;
+        const uint64_t ring_off  = static_cast<uint64_t>(ring_slot) * sizeof(k_dflash::DFlashStepParamsDev);
+        const uint64_t anc_bytes = static_cast<uint64_t>(sub_B) * sizeof(int32_t);
+        std::memcpy(pinned_io_.view(ring_off, anc_bytes).host_ptr, anc_toks, anc_bytes);
+        Status st = s.upload_async(pinned_io_.view(ring_off, anc_bytes),
+                                   scratch_anchor_ids_.view(0ULL, anc_bytes), anc_bytes);
+        if (!st.ok()) return st;
+
+        // 1. Batched block input [sub_B, T_slot, H] + Layer-0 RMSNorm
+        const DeviceView anc_slice = p.anchor_embeds.slice(
+            static_cast<uint64_t>(b0) * row_bytes, static_cast<uint64_t>(sub_B) * row_bytes);
+        k_dflash::hip_launch_dflash_build_block_and_norm(
+            hs, anc_slice.dev_ptr, mask_emb.dev_ptr, layers_[0].ln1.dev_ptr(),
+            scratch_x_[0].dev_ptr(), scratch_n_.dev_ptr(), M_total, T_slot, H, cfg_.rms_norm_eps);
+
+        // 2. Single-pass batched 5-layer NVFP4/BF16 block-diffusion transformer (M_total <= 128!)
+        for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+            const LayerWeights& lw = layers_[l];
+            const bool is_last     = (l + 1u == cfg_.num_layers);
+
+            k_dflash::DFlashBatchLayerSlots l_slots = base_slots;
+            for (uint32_t bi = 0u; bi < sub_B; ++bi) {
+                l_slots.kv_k[bi] = kv_arr[bi].k[l].dev_ptr;
+                l_slots.kv_v[bi] = kv_arr[bi].v[l].dev_ptr;
+            }
+
+            // 2a. Attention dynamic conv kernel projection + branch 0
+            launch_linear(s, scratch_n_.view(), lw.aconv.kp, scratch_dyn_.view(),
+                          M_total, kp_dim, H, 0u, kp_dim, kp_dim,
+                          lw.aconv.kp.sc2[0], lw.aconv.kp.sc2[0], lw.aconv.kp.sc2[0], false);
+            k_dflash::hip_launch_dflash_dyn_conv(
+                hs, scratch_n_.dev_ptr(), scratch_dyn_.dev_ptr(), lw.aconv.base_bf16.dev_ptr(),
+                scratch_c_.dev_ptr(), M_total, H, G, cfg_.conv_kernel_size, /*branch_idx=*/0u, T_slot);
+
+            // 2b. Stacked batched QKV WMMA + batched per-slot QK-RMSNorm/RoPE/KV-ring write
+            launch_linear(s, scratch_c_.view(), lw.qkv, scratch_qkv_.view(),
+                          M_total, q_dim + 2u * kv_dim, H, 0u, q_dim, q_dim + kv_dim,
+                          lw.qkv.sc2[0], lw.qkv.sc2[1], lw.qkv.sc2[2], false);
+            k_dflash::hip_launch_dflash_qk_rope_write_ring_batch(
+                hs, scratch_qkv_.dev_ptr(), lw.q_norm.dev_ptr(), lw.k_norm.dev_ptr(),
+                scratch_q_rot_.dev_ptr(), l_slots, T_slot,
+                cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim,
+                /*has_q=*/true, cfg_.rms_norm_eps, cfg_.rope_theta);
+
+            // 2c. Batched per-slot non-causal SWA-2048 GQA-4 block attention
+            k_dflash::hip_launch_dflash_block_attn_batch(
+                hs, scratch_q_rot_.dev_ptr(), l_slots,
+                scratch_attn_ml_.dev_ptr(), scratch_attn_acc_.dev_ptr(), scratch_attn_out_.dev_ptr(),
+                T_slot, cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim,
+                cfg_.sliding_window, eff_splits);
+
+            // 2d. Batched O WMMA + attention conv branch 1 + residual + ln2
+            launch_linear(s, scratch_attn_out_.view(), lw.o, scratch_o_out_.view(),
+                          M_total, H, q_dim, 0u, H, H, lw.o.sc2[0], lw.o.sc2[0], lw.o.sc2[0], false);
+            k_dflash::hip_launch_dflash_dyn_conv_res_norm(
+                hs, scratch_o_out_.dev_ptr(), scratch_dyn_.dev_ptr(), lw.aconv.base_bf16.dev_ptr(),
+                scratch_x_[0].dev_ptr(), lw.ln2.dev_ptr(),
+                scratch_x_[1].dev_ptr(), scratch_n_.dev_ptr(),
+                M_total, H, G, cfg_.conv_kernel_size, /*branch_idx=*/1u, T_slot, /*pack_k=*/0u, cfg_.rms_norm_eps);
+
+            // 2e. MLP dynamic conv kernel projection + branch 0
+            launch_linear(s, scratch_n_.view(), lw.mconv.kp, scratch_dyn_.view(),
+                          M_total, kp_dim, H, 0u, kp_dim, kp_dim,
+                          lw.mconv.kp.sc2[0], lw.mconv.kp.sc2[0], lw.mconv.kp.sc2[0], false);
+            k_dflash::hip_launch_dflash_dyn_conv(
+                hs, scratch_n_.dev_ptr(), scratch_dyn_.dev_ptr(), lw.mconv.base_bf16.dev_ptr(),
+                scratch_c_.dev_ptr(), M_total, H, G, cfg_.conv_kernel_size, /*branch_idx=*/0u, T_slot);
+
+            // 2f. Batched fused SwiGLU WMMA -> down WMMA + MLP conv branch 1 + residual + next ln1 / final_norm (packed M_pack!)
+            if (lw.gu.is_nvfp4) {
+                k_dflash::hip_launch_dflash_swiglu_nvfp4(
+                    hs, scratch_c_.dev_ptr(), lw.gu.w.dev_ptr(), lw.gu.sc.dev_ptr(),
+                    scratch_mlp_mid_.dev_ptr(), M_total, I, H, lw.gu.sc2[0], lw.gu.sc2[1]);
+            } else {
+                k_dflash::hip_launch_dflash_swiglu_bf16(
+                    hs, scratch_c_.dev_ptr(), lw.gu.w.dev_ptr(),
+                    scratch_mlp_mid_.dev_ptr(), M_total, I, H);
+            }
+
+            launch_linear(s, scratch_mlp_mid_.view(), lw.down, scratch_o_out_.view(),
+                          M_total, H, I, 0u, H, H, lw.down.sc2[0], lw.down.sc2[0], lw.down.sc2[0], false);
+
+            const void* next_norm_w = is_last ? final_norm_w_.dev_ptr() : layers_[l + 1u].ln1.dev_ptr();
+            void*       next_norm_o = is_last ? scratch_h_final_.dev_ptr() : scratch_n_.dev_ptr();
+            k_dflash::hip_launch_dflash_dyn_conv_res_norm(
+                hs, scratch_o_out_.dev_ptr(), scratch_dyn_.dev_ptr(), lw.mconv.base_bf16.dev_ptr(),
+                scratch_x_[1].dev_ptr(), next_norm_w,
+                scratch_x_[0].dev_ptr(), next_norm_o,
+                M_total, H, G, cfg_.conv_kernel_size, /*branch_idx=*/1u, T_slot,
+                is_last ? K_draft : 0u, cfg_.rms_norm_eps);
+        }
+
+        // 3. Batched CandidateSelector hidden projection `[M_pack, selector_rank]` F32
+        launch_linear(s, scratch_h_final_.view(), sel_proj_, scratch_sel_proj_.view(),
+                      M_pack, cfg_.selector_rank, H, 0u, cfg_.selector_rank, cfg_.selector_rank,
+                      sel_proj_.sc2[0], sel_proj_.sc2[0], sel_proj_.sc2[0], /*out_f32=*/true);
+
+        // 4 & 5. Batched 32K shortlist (or chunked 200K full-vocab) LM Head + Top-16
+        const DeviceView cand_ids_dst = p.out_cand_ids.valid()
+            ? p.out_cand_ids.slice(static_cast<uint64_t>(b0) * cand_i32_bytes,
+                                   static_cast<uint64_t>(sub_B) * cand_i32_bytes)
+            : scratch_cand_ids_.view();
+        const k_dflash::DFlashHeadWeightArgs head_args = k_dflash::to_head_args(w_head);
+        const uint32_t num_chunks = (out_vocab >= 4096u)
+            ? kTop16Chunks
+            : std::clamp<uint32_t>(ceil_div_u32(out_vocab, 128u), 1u, kTop16Chunks);
+        const uint32_t max_head_rows = std::max<uint32_t>(
+            1u, static_cast<uint32_t>(scratch_base_logits_.size() / (static_cast<uint64_t>(out_vocab) * sizeof(float))));
+
+        for (uint32_t m_off = 0u; m_off < M_pack; m_off += max_head_rows) {
+            const uint32_t m_chk = std::min<uint32_t>(max_head_rows, M_pack - m_off);
+            const DeviceView h_sl = scratch_h_final_.view(
+                static_cast<uint64_t>(m_off) * row_bytes, static_cast<uint64_t>(m_chk) * row_bytes);
+            const DeviceView cid_sl = cand_ids_dst.slice(
+                static_cast<uint64_t>(m_off) * k_dflash::kDFlashTopK * sizeof(int32_t),
+                static_cast<uint64_t>(m_chk) * k_dflash::kDFlashTopK * sizeof(int32_t));
+            const DeviceView cb_sl = scratch_cand_base_.view(
+                static_cast<uint64_t>(m_off) * k_dflash::kDFlashTopK * sizeof(float),
+                static_cast<uint64_t>(m_chk) * k_dflash::kDFlashTopK * sizeof(float));
+
+            k_dflash::hip_launch_dflash_lm_head(
+                hs, h_sl.dev_ptr, head_args,
+                gather_by_sl ? sl_ids.dev_ptr : nullptr,
+                scratch_base_logits_.dev_ptr(),
+                m_chk, out_vocab, H, gather_by_sl);
+
+            k_dflash::hip_launch_dflash_top16(
+                hs, scratch_base_logits_.dev_ptr(),
+                use_shortlist ? sl_ids.dev_ptr : nullptr,
+                scratch_s1_ids_.dev_ptr(), scratch_s1_vals_.dev_ptr(),
+                cid_sl.dev_ptr, cb_sl.dev_ptr,
+                m_chk, out_vocab, num_chunks, use_shortlist ? sl_vocab : 0u);
+        }
+
+        // 6. Batched per-slot CandidateSelector (`grid = sub_B`, `after_correction` softcap-30, greedy & Philox T>0!)
+        void* const cand_probs_ptr = p.out_cand_probs.valid()
+            ? p.out_cand_probs.slice(static_cast<uint64_t>(b0) * cand_f32_bytes,
+                                     static_cast<uint64_t>(sub_B) * cand_f32_bytes).dev_ptr
+            : (any_sample ? scratch_cand_probs_.dev_ptr() : nullptr);
+
+        k_dflash::DFlashSelectorLaunchArgs sa{};
+        sa.cand_ids       = cand_ids_dst.dev_ptr;
+        sa.cand_base      = scratch_cand_base_.dev_ptr();
+        sa.hidden_proj    = scratch_sel_proj_.dev_ptr();
+        sa.pred_cb        = sel_pred_cb_.dev_ptr();
+        sa.succ_cb        = sel_succ_cb_.dev_ptr();
+        sa.anchor_ids     = scratch_anchor_ids_.dev_ptr();
+        sa.out_ids        = p.out_draft_ids.slice(static_cast<uint64_t>(b0) * k_i32_bytes,
+                                                  static_cast<uint64_t>(sub_B) * k_i32_bytes).dev_ptr;
+        sa.out_probs      = p.out_draft_probs.slice(static_cast<uint64_t>(b0) * k_f32_bytes,
+                                                    static_cast<uint64_t>(sub_B) * k_f32_bytes).dev_ptr;
+        sa.out_k          = p.out_draft_k.slice(static_cast<uint64_t>(b0) * sizeof(uint32_t),
+                                                static_cast<uint64_t>(sub_B) * sizeof(uint32_t)).dev_ptr;
+        sa.out_cand_probs = cand_probs_ptr;
+        sa.K_draft        = K_draft;
+        sa.top_k          = cfg_.selector_top_k;
+        sa.rank           = cfg_.selector_rank;
+        sa.batch_count    = sub_B;
+        sa.out_stride     = p.max_k;
+        sa.eos_token_id   = kTokEos;
+        sa.min_draft_k    = min_draft_k_;
+        sa.vocab_cb       = cfg_.vocab_size_padded;
+        sa.softcap        = cfg_.after_correction ? cfg_.softcap : 0.0f;
+        sa.step_tau       = step_tau_;
+        sa.cum_cut        = cum_cut_;
+        sa.d_step_params  = nullptr;
+
+        uint32_t ig_mask = 0u;
+        for (uint32_t bi = 0u; bi < sub_B; ++bi) {
+            const auto& sl     = p.slots[b0 + bi];
+            sa.anchor_pos[bi]  = sl.anchor_pos;
+            sa.stream_temp[bi] = sl.temperature;
+            sa.seed_lo[bi]     = static_cast<uint32_t>(sl.rng_seed & 0xFFFFFFFFULL);
+            sa.seed_hi[bi]     = static_cast<uint32_t>(sl.rng_seed >> 32);
+            if (sl.ignore_eos) ig_mask |= (1u << bi);
+        }
+        sa.ignore_eos_mask = ig_mask;
+
+        k_dflash::hip_launch_dflash_cand_select(hs, sa);
+        last_head_vocab_ = out_vocab;
+    }
+
+    return Status::Ok();
 }
 
 } // namespace magneto

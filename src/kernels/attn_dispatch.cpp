@@ -61,7 +61,9 @@ inline bool hits_2048_wave_stall(uint32_t total_waves) noexcept {
     return (rem <= 64u) || (rem >= 1984u);
 }
 
-inline uint32_t choose_decode_splits(const AttnDecodeFusedDispatch& p, uint32_t max_splits) noexcept {
+inline uint32_t choose_decode_splits(const AttnDecodeFusedDispatch& p,
+                                     uint32_t max_splits,
+                                     bool has_tree = false) noexcept {
     const uint32_t R = std::clamp(p.num_rows, 1u, AttnDispatcher::kMaxDecodeRows);
     uint32_t sp = 1u;
 
@@ -90,6 +92,7 @@ inline uint32_t choose_decode_splits(const AttnDecodeFusedDispatch& p, uint32_t 
         sp = std::clamp(ceil_div_u32(max_vis, 256u), 1u, max_splits);
     }
 
+    (void)has_tree;
     const uint32_t waves_per_split = p.exact_rows ? (kNumQHeads * 4u * R) : (kNumKVHeads * 4u);
     if (hits_2048_wave_stall(sp * waves_per_split)) {
         // Nudging UP keeps exact_rows 100% 0-bit-diff (extra splits are no-ops).
@@ -380,7 +383,16 @@ Status AttnDispatcher::init(HipDevice& device,
     const WorkLayout          wl = compute_work_layout(max_rows);
     const PrefillScratchLayout pl = compute_prefill_layout(max_rows, /*rel_on_the_fly=*/true);
     const uint64_t work_bytes     = std::max(wl.total_bytes, pl.total_bytes);
-    const uint64_t decode_bytes   = compute_decode_scratch_bytes(kMaxDecodeRows, kMaxDecodeSplits);
+    // Size decode_buf_ to support BOTH single-seq decode/verify (16 x 60 splits) AND multi-slot
+    // batched DFlash2 verify (`B * R_s <= 128` rows, up to 3840 row-splits = 64 x 60 splits, ~57 MiB)!
+    constexpr uint32_t kMaxDecodeBatchRows    = 128u;
+    constexpr uint32_t kMaxDecodeRowSplits    = 3840u;
+    const DecodeScratchLayout dl_batch_rows   = compute_decode_layout(kMaxDecodeBatchRows, 1u);
+    const uint64_t batch_split_bytes          = align_up(static_cast<uint64_t>(kMaxDecodeRowSplits) * kNumQHeads * (2ULL * sizeof(float))) +
+                                                align_up(static_cast<uint64_t>(kMaxDecodeRowSplits) * kNumQHeads * kHeadDim * sizeof(float));
+    const uint64_t decode_bytes = std::max(
+        compute_decode_scratch_bytes(kMaxDecodeRows, kMaxDecodeSplits),
+        align_up(dl_batch_rows.ml_off) + batch_split_bytes);
     const uint64_t sampler_bytes  = compute_sampler_layout(max_verify_rows).total_bytes;
     const uint64_t plp_bytes      = compute_plp_layout(max_plp_chunk).total_bytes;
 
@@ -756,11 +768,13 @@ void AttnDispatcher::launch_sconv_static_batch(HipStream& s, const SconvStaticBa
     a.partial_bf16             = p.partial_bf16.dev_ptr;
     a.slots_dev                = p.slots_dev.dev_ptr;
     a.batch_size               = B;
+    a.rows_per_slot            = std::clamp(p.rows_per_slot, 1u, 16u);
     a.C                        = p.channels;
     a.Rr                       = (p.ring_rows > 0u) ? p.ring_rows : kSConvRingRows;
     a.num_blocks               = p.num_blocks;
     a.blocks_slot_stride_elems = p.blocks_slot_stride_elems;
     a.cscale                   = (p.cscale > 0.0f) ? p.cscale : kSConvInvSqrt5;
+    a.open_verify              = p.open_verify;
     a.flags                    = (p.write_ring ? 1u : 0u) |
                                  (p.update_residual ? (p.is_block_first ? 4u : 8u) : 0u) |
                                  (p.use_mlp_ring ? 16u : 0u);
@@ -1175,7 +1189,8 @@ void AttnDispatcher::launch_attn_decode_fused(HipStream& s, const AttnDecodeFuse
 #ifdef MAGNETO_ENABLE_HIP
     if (p.num_rows == 0u) return;
     const uint32_t R          = std::clamp(p.num_rows, 1u, kMaxDecodeRows);
-    const uint32_t num_splits = choose_decode_splits(p, kMaxDecodeSplits);
+    const bool     has_tree   = tree_active_ && (tree_rows_ == R);
+    const uint32_t num_splits = choose_decode_splits(p, kMaxDecodeSplits, has_tree);
 
     const DecodeScratchLayout dl = compute_decode_layout(R, num_splits);
     const DeviceView ws = (p.scratch_split_kv.valid() && p.scratch_split_kv.size >= dl.total_bytes)
@@ -1237,7 +1252,9 @@ void AttnDispatcher::launch_attn_decode_fused(HipStream& s, const AttnDecodeFuse
 void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatchArgs& p) {
 #ifdef MAGNETO_ENABLE_HIP
     if (p.batch_size == 0u) return;
-    const uint32_t B = std::min(p.batch_size, kMaxDecodeRows);
+    const uint32_t B   = std::min(p.batch_size, kMaxDecodeRows);
+    const uint32_t R_s = std::clamp(p.rows_per_slot, 1u, 16u);
+    const uint32_t M   = B * R_s;
     if (!p.slots_dev.valid() && p.slots_host == nullptr) return;
 
     uint32_t max_pos = p.max_pos;
@@ -1247,19 +1264,32 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
             if (p.slots_host[b].pos > max_pos) max_pos = p.slots_host[b].pos;
         }
     }
+    const uint32_t max_pos_eff = max_pos + (R_s - 1u);
 
     uint32_t num_splits = 1u;
     if (!p.slots_dev.valid() || p.max_pos > 0u) {
-        const uint32_t max_vis = p.is_full_visit ? (max_pos + 1u) : std::min(kSlidingWindow, max_pos + 1u);
+        const uint32_t max_vis = p.is_full_visit ? (max_pos_eff + 1u) : std::min(kSlidingWindow, max_pos_eff + 1u);
         num_splits = std::clamp(ceil_div_u32(max_vis, 256u), 1u, kMaxDecodeSplits);
     } else {
         num_splits = p.is_full_visit ? kMaxDecodeSplits : std::min(kMaxDecodeSplits, 4u);
     }
-    const uint32_t waves_per_split = kNumQHeads * 4u * B;
+
+    // Clamp `num_splits` so `compute_decode_layout(M, num_splits)` fits cleanly inside scratch!
+    const uint64_t avail_bytes = p.scratch_split_kv.valid()
+                                   ? std::max(p.scratch_split_kv.size, decode_buf_.size())
+                                   : decode_buf_.size();
+    while (num_splits > 1u && compute_decode_layout(M, num_splits).total_bytes > avail_bytes) {
+        --num_splits;
+    }
+
+    const uint32_t waves_per_split = (R_s == 1u)
+        ? (kNumQHeads * 4u * B)
+        : (kNumKVHeads * 4u * B * ceil_div_u32(R_s, 2u));
     if (hits_2048_wave_stall(num_splits * waves_per_split)) {
         bool fixed = false;
         for (uint32_t d = 1u; d <= 3u && num_splits + d <= kMaxDecodeSplits; ++d) {
-            if (!hits_2048_wave_stall((num_splits + d) * waves_per_split)) {
+            if (!hits_2048_wave_stall((num_splits + d) * waves_per_split) &&
+                compute_decode_layout(M, num_splits + d).total_bytes <= avail_bytes) {
                 num_splits += d;
                 fixed = true;
                 break;
@@ -1275,7 +1305,7 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
         }
     }
 
-    const DecodeScratchLayout dl = compute_decode_layout(B, num_splits);
+    const DecodeScratchLayout dl = compute_decode_layout(M, num_splits);
     const DeviceView ws = (p.scratch_split_kv.valid() && p.scratch_split_kv.size >= dl.total_bytes)
                             ? p.scratch_split_kv
                             : decode_buf_.view();
@@ -1304,10 +1334,12 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
     a.scratch_acc    = ws.slice(dl.acc_off,    ws.size - dl.acc_off).dev_ptr;
     a.slots_dev      = p.slots_dev.dev_ptr;
     a.batch_size     = B;
+    a.rows_per_slot  = R_s;
     a.kv_dtype       = static_cast<uint32_t>(p.kv_dtype);
     a.num_splits     = num_splits;
     a.is_full_visit  = p.is_full_visit;
     a.exact_rows     = p.exact_rows;
+    a.open_verify    = p.open_verify;
 
     if (!p.slots_dev.valid()) {
         for (uint32_t b = 0u; b < B; ++b) {

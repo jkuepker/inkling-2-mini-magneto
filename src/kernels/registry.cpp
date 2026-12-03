@@ -48,14 +48,17 @@ inline uint64_t align_up_256(uint64_t v) noexcept {
     return (v + kDeviceArenaAlign - 1ULL) & ~(kDeviceArenaAlign - 1ULL);
 }
 
-uint32_t resolve_attn_max_rows() noexcept {
+uint32_t resolve_attn_max_rows(uint32_t requested_max_rows) noexcept {
+    if (requested_max_rows >= 64u && requested_max_rows <= 8192u) {
+        return requested_max_rows;
+    }
     if (const char* env = std::getenv("MAGNETO_MAX_CHUNK_ROWS"); env && env[0] != '\0') {
         const unsigned long v = std::strtoul(env, nullptr, 10);
-        if (v >= 64ul && v <= 4096ul) {
+        if (v >= 64ul && v <= 8192ul) {
             return static_cast<uint32_t>(v);
         }
     }
-    return AttnDispatcher::kDefaultMaxRows; // 2048
+    return InklingGraph::kDefaultMaxChunkRows; // 4224
 }
 
 class UnifiedKernelRegistry final : public MagnetoKernelRegistry {
@@ -64,10 +67,14 @@ public:
     ~UnifiedKernelRegistry() override = default;
 
     Status init(HipDevice& device) override {
+        return init_with_max_rows(device, 0u);
+    }
+
+    Status init_with_max_rows(HipDevice& device, uint32_t requested_max_rows) {
         Status st = moe_.init(device);
         if (!st.ok()) return st;
 
-        const uint32_t max_rows = resolve_attn_max_rows();
+        const uint32_t max_rows = resolve_attn_max_rows(requested_max_rows);
         st = attn_.init(device,
                         max_rows,
                         AttnDispatcher::kDefaultMaxVerifyRows,
@@ -185,9 +192,11 @@ public:
         ba.scratch_split_kv = it0.scratch_split_kv;
         ba.slots_host       = slots;
         ba.batch_size       = batch_size;
+        ba.rows_per_slot    = std::max<uint32_t>(1u, it0.num_rows);
         ba.kv_dtype         = it0.kv_dtype;
         ba.is_full_visit    = it0.is_full_visit;
         ba.exact_rows       = it0.exact_rows;
+        ba.open_verify      = it0.open_verify;
         attn_.launch_attn_decode_batch(s, ba);
     }
 
@@ -196,7 +205,9 @@ public:
                                       const AttnDecodeFusedDispatch& it0,
                                       const DeviceView& slots_dev,
                                       uint32_t batch_size,
-                                      uint32_t max_pos_bucket) override {
+                                      uint32_t max_pos_bucket,
+                                      uint32_t rows_per_slot,
+                                      bool open_verify) override {
         if (!slots_dev.valid() || batch_size == 0u || batch_size > AttnDispatcher::kMaxDecodeRows) return;
         AttnDecodeBatchArgs ba{};
         ba.q_raw            = it0.q_raw;
@@ -217,10 +228,12 @@ public:
         ba.slots_dev        = slots_dev;
         ba.slots_host       = nullptr;
         ba.batch_size       = batch_size;
+        ba.rows_per_slot    = std::max<uint32_t>(1u, rows_per_slot);
         ba.max_pos          = max_pos_bucket;
         ba.kv_dtype         = it0.kv_dtype;
         ba.is_full_visit    = it0.is_full_visit;
         ba.exact_rows       = it0.exact_rows;
+        ba.open_verify      = open_verify;
         attn_.launch_attn_decode_batch(s, ba);
     }
 
@@ -352,6 +365,7 @@ public:
         sa.blocks_bf16              = p.blocks_bf16;
         sa.partial_bf16             = p.partial_bf16;
         sa.batch_size               = B;
+        sa.rows_per_slot            = std::max<uint32_t>(1u, p.rows_per_slot);
         sa.channels                 = p.hidden_size;
         sa.ring_rows                = kBatchSConvRingRows;
         sa.num_blocks               = p.num_blocks;
@@ -359,6 +373,7 @@ public:
         sa.write_ring               = true;
         sa.update_residual          = p.update_residual;
         sa.is_block_first           = p.is_block_first;
+        sa.open_verify              = p.open_verify;
         sa.cscale                   = kBatchSConvInvSqrt5;
 
         BatchSlotDesc slots[AttnDispatcher::kMaxDecodeRows]{};
@@ -773,15 +788,21 @@ private:
 
 } // namespace
 
-Status create_kernel_registry(HipDevice& device, std::unique_ptr<KernelRegistry>* out) {
+Status create_kernel_registry(HipDevice& device,
+                              uint32_t max_chunk_rows,
+                              std::unique_ptr<KernelRegistry>* out) {
     if (out == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "create_kernel_registry: null out pointer");
     }
     auto reg = std::make_unique<UnifiedKernelRegistry>();
-    Status st = reg->init(device);
+    Status st = reg->init_with_max_rows(device, max_chunk_rows);
     if (!st.ok()) return st;
     *out = std::move(reg);
     return Status::Ok();
+}
+
+Status create_kernel_registry(HipDevice& device, std::unique_ptr<KernelRegistry>* out) {
+    return create_kernel_registry(device, 0u, out);
 }
 
 } // namespace magneto

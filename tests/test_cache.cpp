@@ -808,22 +808,29 @@ public:
         }
     }
 
-    uint32_t next_prefix_match_tokens = 0;
-    bool     fail_next_lookup         = false;
-    uint32_t last_ensured_target_len  = 0;
-    uint32_t open_base_len_           = 0;
-    uint32_t open_cand_rows_          = 0;
-    bool     open_active_             = false;
+    uint32_t next_prefix_match_tokens            = 0;
+    bool     next_prefix_has_draft_state         = false;
+    bool     fail_next_lookup                    = false;
+    uint32_t last_ensured_target_len             = 0;
+    uint32_t open_base_len_                      = 0;
+    uint32_t open_cand_rows_                     = 0;
+    bool     open_active_                        = false;
+    uint32_t snapshot_capture_calls              = 0;
+    uint32_t last_snapshot_prompt_len            = 0;
+    uint32_t last_snapshot_seq_len_at_capture    = 0;
+    bool     last_snapshot_captured_while_in_use = false;
+    bool     last_snapshot_had_dflash_ring       = false;
 
     Status acquire_slot(uint32_t seq_id, SequenceKVState** out_slot) override {
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (!in_use_[i]) {
                 in_use_[i]            = true;
-                slots_[i]             = SequenceKVState{};
-                slots_[i].seq_id      = seq_id;
-                slots_[i].slot_index  = static_cast<uint32_t>(i);
-                slots_[i].seq_len     = 0;
-                *out_slot             = &slots_[i];
+                slots_[i]                 = SequenceKVState{};
+                slots_[i].seq_id          = seq_id;
+                slots_[i].slot_index      = static_cast<uint32_t>(i);
+                slots_[i].seq_len         = 0;
+                slots_[i].dflash_kv_rings = DeviceView{reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u + i * 64u)), 4096ULL};
+                *out_slot                 = &slots_[i];
                 return Status::Ok();
             }
         }
@@ -853,11 +860,14 @@ public:
             return Status::Err(ErrorCode::IoError, "simulated lookup error");
         }
         if (next_prefix_match_tokens > 0) {
-            out_match->matched_tokens = next_prefix_match_tokens;
-            out_match->raw_matched    = next_prefix_match_tokens;
-            out_match->from_ram       = true;
-            slot.seq_len              = next_prefix_match_tokens;
-            next_prefix_match_tokens  = 0;
+            out_match->matched_tokens    = next_prefix_match_tokens;
+            out_match->raw_matched       = next_prefix_match_tokens;
+            out_match->from_ram          = true;
+            out_match->has_leaf_snapshot = true;
+            out_match->has_draft_state   = next_prefix_has_draft_state;
+            slot.seq_len                 = next_prefix_match_tokens;
+            next_prefix_match_tokens     = 0;
+            next_prefix_has_draft_state  = false;
         }
         return Status::Ok();
     }
@@ -867,7 +877,13 @@ public:
         return Status::Ok();
     }
 
-    Status capture_prompt_snapshot(SequenceKVState&, HipStream&, const int32_t*, uint32_t) override {
+    Status capture_prompt_snapshot(SequenceKVState& slot, HipStream&, const int32_t*, uint32_t prompt_len) override {
+        ++snapshot_capture_calls;
+        last_snapshot_prompt_len         = prompt_len;
+        last_snapshot_seq_len_at_capture = slot.seq_len;
+        last_snapshot_had_dflash_ring    = slot.dflash_kv_rings.valid();
+        last_snapshot_captured_while_in_use =
+            (slot.slot_index < in_use_.size() && in_use_[slot.slot_index] && slots_[slot.slot_index].seq_id == slot.seq_id);
         return Status::Ok();
     }
 
@@ -1086,6 +1102,447 @@ void test_scheduler_seq_len_lifecycle() {
     std::printf("  -> PASS\n");
 }
 
+void test_phase5_even_chunking_packing_and_deferred_snapshot() {
+    std::printf("[TEST 9] Phase 5 even chunk splitting (4124/16426/2304), c=4 1K packing & deferred snapshot safety...\n");
+
+    // 9a. 4124-tok prompt @ max_chunk_rows=4224 -> 1 single pass (eliminates +125 ms 2048+2048+28 cliff!)
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs        = 4;
+        cfg.max_model_len       = 32768;
+        cfg.prefill_chunk       = 4224;
+        cfg.busy_chunk          = 1024;
+        cfg.enable_prefix_cache = true;
+
+        CpuMockHipStream      stream;
+        CpuMockKVCacheManager kv_mgr(cfg.max_num_seqs);
+        ContinuousBatchScheduler sched(cfg, kv_mgr, stream);
+        sched.set_max_chunk_rows(4224u);
+        TEST_ASSERT(sched.max_chunk_rows() == 4224u, "max_chunk_rows override");
+
+        GenerationRequest req{};
+        req.request_id = 101;
+        req.prompt_tokens.assign(4124u, 42);
+        req.sampling.max_tokens = 1;
+        TEST_ASSERT(sched.enqueue(std::move(req), [](const TokenStreamEvent&) {}).ok(), "enqueue 4124");
+
+        SchedulerStepPlan plan;
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule 4124");
+        TEST_ASSERT(plan.prefill_tasks.size() == 1u, "4124 single task");
+        TEST_ASSERT(plan.prefill_tasks[0].chunk_start == 0u &&
+                    plan.prefill_tasks[0].chunk_tokens == 4124u &&
+                    plan.prefill_tasks[0].is_final_chunk,
+                    "4124 prompt must execute in 1 single pass of 4124");
+        TEST_ASSERT(sched.complete_prefill_chunk(plan.prefill_tasks[0].slot_id, 4124u, 7).ok(), "finish 4124");
+        // Short max_tokens==1 must capture snapshot BEFORE releasing slot!
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 1u &&
+                    kv_mgr.last_snapshot_prompt_len == 4124u &&
+                    kv_mgr.last_snapshot_captured_while_in_use,
+                    "max_tokens==1 must capture deferred snapshot before release_slot");
+
+        // 16426-tok 16K prompt @ 4224 -> 4 even passes: 4107, 4107, 4106, 4106!
+        GenerationRequest req16{};
+        req16.request_id = 102;
+        req16.prompt_tokens.assign(16426u, 55);
+        req16.sampling.max_tokens = 1;
+        TEST_ASSERT(sched.enqueue(std::move(req16), [](const TokenStreamEvent&) {}).ok(), "enqueue 16426");
+
+        std::vector<uint32_t> chunks16;
+        while (true) {
+            TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule 16426 chunk");
+            TEST_ASSERT(plan.prefill_tasks.size() == 1u, "16426 single prefill task");
+            const auto pt = plan.prefill_tasks[0];
+            chunks16.push_back(pt.chunk_tokens);
+            TEST_ASSERT(sched.complete_prefill_chunk(pt.slot_id, pt.chunk_tokens,
+                                                     pt.is_final_chunk ? 8 : -1).ok(),
+                        "complete 16426 chunk");
+            if (pt.is_final_chunk) break;
+        }
+        TEST_ASSERT(chunks16.size() == 4u &&
+                    chunks16[0] == 4107u && chunks16[1] == 4107u &&
+                    chunks16[2] == 4106u && chunks16[3] == 4106u,
+                    "16426 @ 4224 must split into 4 even passes (4107, 4107, 4106, 4106)");
+
+        // VRAM fallback cap 2304: 4124 -> 2 even passes (2062, 2062)
+        sched.set_max_chunk_rows(2304u);
+        GenerationRequest req_fb{};
+        req_fb.request_id = 103;
+        req_fb.prompt_tokens.assign(4124u, 66);
+        req_fb.sampling.max_tokens = 1;
+        TEST_ASSERT(sched.enqueue(std::move(req_fb), [](const TokenStreamEvent&) {}).ok(), "enqueue 4124 fallback");
+
+        std::vector<uint32_t> chunks_fb;
+        while (true) {
+            TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule fallback chunk");
+            const auto pt = plan.prefill_tasks[0];
+            chunks_fb.push_back(pt.chunk_tokens);
+            TEST_ASSERT(sched.complete_prefill_chunk(pt.slot_id, pt.chunk_tokens,
+                                                     pt.is_final_chunk ? 9 : -1).ok(),
+                        "complete fallback chunk");
+            if (pt.is_final_chunk) break;
+        }
+        TEST_ASSERT(chunks_fb.size() == 2u && chunks_fb[0] == 2062u && chunks_fb[1] == 2062u,
+                    "4124 @ 2304 fallback must split into 2 even passes (2062, 2062)");
+    }
+
+    // 9b. Packed c=4 x 1036-tok = 4144 <= 4224 batching in ONE step
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs        = 8;
+        cfg.max_model_len       = 8192;
+        cfg.prefill_chunk       = 4224;
+        cfg.enable_prefix_cache = false;
+
+        CpuMockHipStream      stream;
+        CpuMockKVCacheManager kv_mgr(cfg.max_num_seqs);
+        ContinuousBatchScheduler sched(cfg, kv_mgr, stream);
+        sched.set_max_chunk_rows(4224u);
+
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            GenerationRequest r{};
+            r.request_id = 200u + i;
+            r.prompt_tokens.assign(1036u, static_cast<int32_t>(100 + i));
+            r.sampling.max_tokens = 4;
+            TEST_ASSERT(sched.enqueue(std::move(r), [](const TokenStreamEvent&) {}).ok(), "enqueue c=4 1K");
+        }
+        SchedulerStepPlan plan;
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule c=4 1K");
+        TEST_ASSERT(plan.prefill_tasks.size() == 4u, "all 4 1K prompts scheduled together");
+        uint32_t tot_toks = 0u;
+        for (const auto& pt : plan.prefill_tasks) {
+            TEST_ASSERT(pt.chunk_tokens == 1036u && pt.is_final_chunk, "each c=4 prompt is final 1036 chunk");
+            tot_toks += pt.chunk_tokens;
+        }
+        TEST_ASSERT(tot_toks == 4144u && tot_toks <= sched.max_chunk_rows(),
+                    "c=4 x 1036 = 4144 fits inside 1 single 4224 packed prefill pass");
+
+        // Under strict_rows_exact, peer decoding must NOT throttle chunk size down to busy_chunk (512)
+        EngineConfig cfg_strict = cfg;
+        cfg_strict.busy_chunk       = 512u;
+        cfg_strict.strict_rows_exact = true;
+        CpuMockKVCacheManager kv_strict(cfg_strict.max_num_seqs);
+        ContinuousBatchScheduler sched_strict(cfg_strict, kv_strict, stream);
+        sched_strict.set_max_chunk_rows(4224u);
+
+        GenerationRequest rs0{};
+        rs0.request_id = 210u;
+        rs0.prompt_tokens.assign(1024u, 11);
+        rs0.sampling.max_tokens = 8;
+        TEST_ASSERT(sched_strict.enqueue(std::move(rs0), [](const TokenStreamEvent&) {}).ok(), "enqueue strict rs0");
+        TEST_ASSERT(sched_strict.schedule_next_step(&plan).ok(), "schedule strict rs0");
+        TEST_ASSERT(sched_strict.complete_prefill_chunk(plan.prefill_tasks[0].slot_id, 1024u, 99).ok(), "prefill rs0");
+
+        GenerationRequest rs1{};
+        rs1.request_id = 211u;
+        rs1.prompt_tokens.assign(1024u, 22);
+        rs1.sampling.max_tokens = 8;
+        TEST_ASSERT(sched_strict.enqueue(std::move(rs1), [](const TokenStreamEvent&) {}).ok(), "enqueue strict rs1");
+        TEST_ASSERT(sched_strict.schedule_next_step(&plan).ok(), "schedule strict rs1 while rs0 decodes");
+        TEST_ASSERT(plan.decode_tasks.size() == 1u && plan.prefill_tasks.size() == 1u &&
+                    plan.prefill_tasks[0].chunk_tokens == 1024u && plan.prefill_tasks[0].is_final_chunk,
+                    "strict_rows_exact must keep prefill chunk=1024 invariant while peers decode");
+    }
+
+    // 9c. Deferred capture_prompt_snapshot timing: plain decode (step 3), DFlash2 (step 1), max_tokens=2, prefix restore
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs        = 4;
+        cfg.max_model_len       = 8192;
+        cfg.prefill_chunk       = 4224;
+        cfg.enable_prefix_cache = true;
+        cfg.spec.mode           = SpecMode::Off;
+
+        CpuMockHipStream      stream;
+        CpuMockKVCacheManager kv_mgr(cfg.max_num_seqs);
+        ContinuousBatchScheduler sched(cfg, kv_mgr, stream);
+
+        // Plain decode (spec=off): snapshot deferred past Decode Step 1 & 2, fires AFTER Step 3 callback!
+        constexpr uint32_t P = 1036u;
+        GenerationRequest r1{};
+        r1.request_id = 301;
+        r1.prompt_tokens.assign(P, 77);
+        r1.sampling.max_tokens = 10;
+
+        uint32_t snaps_seen_in_cb = 999u;
+        TEST_ASSERT(sched.enqueue(std::move(r1), [&](const TokenStreamEvent& ev) {
+            if (!ev.token_ids.empty()) {
+                snaps_seen_in_cb = kv_mgr.snapshot_capture_calls;
+            }
+        }).ok(), "enqueue deferred plain");
+
+        SchedulerStepPlan plan;
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule deferred plain prefill");
+        const uint32_t sid1 = plan.prefill_tasks[0].slot_id;
+        TEST_ASSERT(sched.complete_prefill_chunk(sid1, P, /*first_tok=*/10).ok(), "complete prefill plain");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 0u,
+                    "complete_prefill_chunk must NOT synchronously stall TTFT with capture_prompt_snapshot");
+
+        const int32_t t1 = 11, t2 = 12, t3 = 13;
+        TEST_ASSERT(sched.commit_decode_tokens(sid1, &t1, 1u).ok(), "plain step 1");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 0u, "step 1 still deferred");
+        TEST_ASSERT(sched.commit_decode_tokens(sid1, &t2, 1u).ok(), "plain step 2");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 0u, "step 2 still deferred");
+        TEST_ASSERT(sched.commit_decode_tokens(sid1, &t3, 1u).ok(), "plain step 3");
+        TEST_ASSERT(snaps_seen_in_cb == 0u, "client callback for step 3 MUST run BEFORE deferred snapshot");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 1u &&
+                    kv_mgr.last_snapshot_prompt_len == P &&
+                    kv_mgr.last_snapshot_seq_len_at_capture == P + 3u &&
+                    kv_mgr.last_snapshot_captured_while_in_use,
+                    "deferred snapshot must trigger after step 3 within kRingMargin=16");
+        const int32_t eos = kTokEos;
+        TEST_ASSERT(sched.commit_decode_tokens(sid1, &eos, 1u).ok(), "finish r1");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 1u, "must not duplicate snapshot on finish");
+
+        // Short max_tokens==2 request (finishes on Decode Step 1): MUST capture before slot release!
+        GenerationRequest r2{};
+        r2.request_id = 302;
+        r2.prompt_tokens.assign(512u, 88);
+        r2.sampling.max_tokens = 2;
+        TEST_ASSERT(sched.enqueue(std::move(r2), [](const TokenStreamEvent&) {}).ok(), "enqueue max_tokens=2");
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule max_tokens=2");
+        const uint32_t sid2 = plan.prefill_tasks[0].slot_id;
+        TEST_ASSERT(sched.complete_prefill_chunk(sid2, 512u, /*first_tok=*/20).ok(), "prefill max_tokens=2");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 1u, "still deferred after prefill");
+        const int32_t t2_end = 21;
+        TEST_ASSERT(sched.commit_decode_tokens(sid2, &t2_end, 1u).ok(), "step 1 finishes max_tokens=2");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 2u &&
+                    kv_mgr.last_snapshot_prompt_len == 512u &&
+                    kv_mgr.last_snapshot_captured_while_in_use &&
+                    sched.num_running() == 0u,
+                    "max_tokens==2 must capture snapshot BEFORE release_slot");
+
+        // DFlash2 spec step (R=8 on Step 1): emits visible tokens FIRST, then captures safely (offset=8<=16)!
+        EngineConfig cfg_df = cfg;
+        cfg_df.spec.mode = SpecMode::DFlash2;
+        ContinuousBatchScheduler sched_df(cfg_df, kv_mgr, stream);
+
+        kv_mgr.next_prefix_match_tokens    = 256u;
+        kv_mgr.next_prefix_has_draft_state = true;
+        GenerationRequest r3{};
+        r3.request_id = 303;
+        r3.prompt_tokens.assign(1036u, 99);
+        r3.sampling.max_tokens = 32;
+        uint32_t df_snaps_in_cb = 999u;
+        TEST_ASSERT(sched_df.enqueue(std::move(r3), [&](const TokenStreamEvent& ev) {
+            if (!ev.token_ids.empty()) df_snaps_in_cb = kv_mgr.snapshot_capture_calls;
+        }).ok(), "enqueue dflash deferred");
+        TEST_ASSERT(sched_df.schedule_next_step(&plan).ok(), "schedule dflash prefix hit");
+        TEST_ASSERT(plan.prefill_tasks.size() == 1u &&
+                    plan.prefill_tasks[0].chunk_start == 256u &&
+                    plan.prefill_tasks[0].has_restored_dflash_state,
+                    "prefix restore with draft_state must propagate has_restored_dflash_state");
+        const uint32_t sid3 = plan.prefill_tasks[0].slot_id;
+        TEST_ASSERT(sched_df.complete_prefill_chunk(sid3, 1036u - 256u, /*first_tok=*/30).ok(), "prefill dflash");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 2u, "dflash snapshot deferred past prefill");
+
+        const int32_t spec5[5] = {31, 32, 33, 34, 35};
+        TEST_ASSERT(sched_df.commit_decode_tokens(sid3, spec5, 5u, /*spec_proposed=*/7u, /*spec_accepted=*/4u,
+                                                  /*from_suffix=*/false, /*ring_rows_written=*/8u).ok(),
+                    "dflash step 1");
+        TEST_ASSERT(df_snaps_in_cb == 2u, "dflash step 1 client callback runs BEFORE deferred snapshot");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 3u &&
+                    kv_mgr.last_snapshot_prompt_len == 1036u &&
+                    kv_mgr.last_snapshot_seq_len_at_capture == 1036u + 5u &&
+                    kv_mgr.last_snapshot_had_dflash_ring &&
+                    kv_mgr.last_snapshot_captured_while_in_use,
+                    "dflash step 1 triggers deferred snapshot strictly within kRingMargin");
+        TEST_ASSERT(sched_df.commit_decode_tokens(sid3, &eos, 1u).ok(), "finish dflash r3");
+
+        // DFlash2Tree (`ring_rows_written=16` > `spec_proposed+1=8`) + `dflash_state_valid=false`:
+        // MUST trigger immediately after Step 1 (offset=16<=16), mask `dflash_kv_rings` during capture,
+        // and restore `slot->dflash_kv_rings` immediately after!
+        EngineConfig cfg_tree = cfg;
+        cfg_tree.spec.mode          = SpecMode::DFlash2Tree;
+        cfg_tree.spec.max_tree_rows = 16u;
+        ContinuousBatchScheduler sched_tree(cfg_tree, kv_mgr, stream);
+
+        GenerationRequest r4{};
+        r4.request_id = 304;
+        r4.prompt_tokens.assign(512u, 111);
+        r4.sampling.max_tokens = 32;
+        TEST_ASSERT(sched_tree.enqueue(std::move(r4), [](const TokenStreamEvent&) {}).ok(), "enqueue tree r4");
+        TEST_ASSERT(sched_tree.schedule_next_step(&plan).ok(), "schedule tree r4");
+        const uint32_t   sid4  = plan.prefill_tasks[0].slot_id;
+        SequenceKVState* slot4 = plan.prefill_tasks[0].kv_slot;
+        TEST_ASSERT(slot4->dflash_kv_rings.valid(), "mock slot4 has valid dflash ring");
+        TEST_ASSERT(sched_tree.complete_prefill_chunk(sid4, 512u, /*first_tok=*/40, /*dflash_state_valid=*/false).ok(),
+                    "complete tree r4 with invalid dflash ring");
+        const int32_t tree3[3] = {41, 42, 43};
+        TEST_ASSERT(sched_tree.commit_decode_tokens(sid4, tree3, 3u, /*spec_proposed=*/7u, /*spec_accepted=*/2u,
+                                                    /*from_suffix=*/false, /*ring_rows_written=*/16u).ok(),
+                    "tree step 1 with ring_rows_written=16");
+        TEST_ASSERT(kv_mgr.snapshot_capture_calls == 4u &&
+                    !kv_mgr.last_snapshot_had_dflash_ring &&
+                    slot4->dflash_kv_rings.valid(),
+                    "invalid dflash ring must be masked during snapshot and restored after");
+        TEST_ASSERT(sched_tree.commit_decode_tokens(sid4, &eos, 1u).ok(), "finish tree r4");
+    }
+
+    // 9d. Persisted `safe_max_backoff = kRingMargin - m` encoding in `has_draft_state` (RAM + SSD `.idt`)
+    {
+        constexpr uint8_t kDeferredFlag = 1u << 7;
+        constexpr uint8_t kBackoffShift = 2u;
+        constexpr uint8_t kBackoffMask  = 0x1Fu;
+
+        const std::string dir = make_temp_dir("p5b_backoff");
+        const Hash256 fp = blake3_hash("magneto-p5b-backoff-fp", 22);
+        SsdStore store;
+        TEST_ASSERT(store.init(dir, fp, 4ULL << 20, 4).ok(), "init p5b ssd");
+        store.set_force_buffered_io(true);
+
+        const uint32_t test_m[4] = {1u, 3u, 8u, 16u};
+        for (uint32_t idx = 0u; idx < 4u; ++idx) {
+            const uint32_t m = test_m[idx];
+            const uint32_t safe_bo = kRingMargin - m;
+            std::vector<int32_t> prompt(512u, static_cast<int32_t>(700 + idx));
+
+            LeafRingSnapshotData snap{};
+            snap.entry_hash      = compute_leaf_tail_hash(prompt.data(), 512u, fp);
+            snap.build_fp        = fp;
+            snap.prompt_len      = 512u;
+            snap.swa_rows        = 512u;
+            snap.draft_ctx_rows  = 512u;
+            snap.kv_dtype        = KVDtype::BF16;
+            snap.has_draft_state = static_cast<uint8_t>(
+                kDraftStateDFlash2 | kDeferredFlag | ((safe_bo & kBackoffMask) << kBackoffShift));
+            snap.swa_bytes       = 16ULL * 1024;
+            TEST_ASSERT(AlignedBuffer::allocate(snap.swa_bytes, &snap.payload).ok(), "alloc p5b snap");
+            std::memset(snap.payload.ptr, static_cast<int>(0x40 + idx), snap.swa_bytes);
+            TEST_ASSERT(store.write_leaf_tail(snap).ok(), "write p5b leaf tail");
+
+            LeafRingSnapshotData loaded{};
+            uint64_t rbytes = 0;
+            double rms = 0.0;
+            TEST_ASSERT(store.read_leaf_tail(snap.entry_hash, KVDtype::BF16, &loaded, &rbytes, &rms).ok(),
+                        "read p5b leaf tail");
+            TEST_ASSERT((loaded.has_draft_state & kDeferredFlag) != 0u, "deferred flag persisted across SSD");
+            TEST_ASSERT((loaded.has_draft_state & (kDraftStateDFlash2 | kDraftStateDSpark)) == kDraftStateDFlash2,
+                        "draft state bit preserved without corruption");
+            const uint32_t decoded_bo =
+                static_cast<uint32_t>((loaded.has_draft_state >> kBackoffShift) & kBackoffMask);
+            TEST_ASSERT(decoded_bo == safe_bo, "decoded safe_max_backoff must equal kRingMargin - m");
+
+            // Check exact backoff boundary: backoff <= safe_bo accepted, backoff > safe_bo rejected!
+            for (uint32_t rem = 1u; rem <= 20u; ++rem) {
+                const uint32_t resume = align_resume_len_bitwise(512u + rem, 512u, 512u);
+                TEST_ASSERT(resume > 0u, "extension prompt rem >= 1 must align");
+                const uint32_t bo = 512u - resume;
+                const bool allowed = (bo <= decoded_bo);
+                if (rem >= kMinPrefillPassRows) {
+                    TEST_ASSERT(bo == 0u && allowed, "multi-turn rem >= 17 must always hit");
+                } else {
+                    TEST_ASSERT(allowed == ((bo + m) <= kRingMargin),
+                                "deferred backoff acceptance must match exact (backoff + m <= kRingMargin)");
+                }
+            }
+        }
+        std::filesystem::remove_all(dir);
+    }
+
+    // 9e. Async snapshot unroll metadata + double-buffered flat D2H drain roundtrip (CPU mock)
+    {
+        struct MockEvent final : public HipEvent {
+            uint64_t sync_calls = 0;
+            Status synchronize() const override {
+                const_cast<MockEvent*>(this)->sync_calls += 1u;
+                return Status::Ok();
+            }
+            bool query_complete() const noexcept override { return true; }
+            void* native_handle() const noexcept override { return nullptr; }
+        };
+        struct MemcpyMockStream final : public HipStream {
+            uint64_t d2h_calls   = 0;
+            uint64_t event_recs  = 0;
+            void* native_handle() const noexcept override { return nullptr; }
+            Status upload_sync(const void*, const DeviceView&, uint64_t) override { return Status::Ok(); }
+            Status upload_async(const PinnedView&, const DeviceView&, uint64_t) override { return Status::Ok(); }
+            Status download_sync(const DeviceView& src, void* dst, uint64_t n) override {
+                if (n > 0) std::memcpy(dst, src.dev_ptr, static_cast<size_t>(n));
+                return Status::Ok();
+            }
+            Status download_async(const DeviceView& src, const PinnedView& dst, uint64_t n) override {
+                if (n > 0) std::memcpy(dst.host_ptr, src.dev_ptr, static_cast<size_t>(n));
+                ++d2h_calls;
+                return Status::Ok();
+            }
+            Status copy_d2d_async(const DeviceView&, const DeviceView&, uint64_t) override { return Status::Ok(); }
+            Status memset_async(const DeviceView&, uint8_t, uint64_t) override { return Status::Ok(); }
+            Status record_event(const HipEvent&) override { ++event_recs; return Status::Ok(); }
+            Status wait_event(const HipEvent&) override { return Status::Ok(); }
+            Status synchronize() override { return Status::Ok(); }
+            Status begin_capture() override { return Status::Err(ErrorCode::Unsupported, "mock"); }
+            Status end_capture(std::unique_ptr<HipGraphExec>*) override {
+                return Status::Err(ErrorCode::Unsupported, "mock");
+            }
+            bool is_capturing() const noexcept override { return false; }
+            Status launch_graph(const HipGraphExec&) override { return Status::Err(ErrorCode::Unsupported, "mock"); }
+        };
+
+        const Hash256 fp = blake3_hash("magneto-p5d-async-snap-fp", 25);
+        for (KVDtype dt : {KVDtype::BF16, KVDtype::WHT_KQ8B16_VQ4B32}) {
+            const KVPoolGeometry geom = KVPoolGeometry::compute(dt, 256u);
+            SequenceKVState slot{};
+            slot.kv_dtype        = dt;
+            slot.swa_kv_rings    = DeviceView{reinterpret_cast<void*>(0x10000ULL), geom.swa_rings_bytes};
+            slot.conv_rings      = DeviceView{reinterpret_cast<void*>(0x20000ULL), geom.conv_rings_bytes};
+            slot.full_hot_bf16   = DeviceView{reinterpret_cast<void*>(0x30000ULL), geom.full_hot_bf16_bytes};
+            slot.dflash_kv_rings = DeviceView{reinterpret_cast<void*>(0x40000ULL), geom.dflash_kv_rings_bytes};
+
+            std::vector<int32_t> toks(1036u, 42);
+            LeafRingSnapshotData snap{};
+            KvRingSnapshotDispatch disp{};
+            bool can_unroll = false;
+            TEST_ASSERT(prepare_leaf_ring_snapshot_unroll(
+                            slot, geom, toks.data(), 1036u, fp, &snap, &disp, &can_unroll).ok(),
+                        "prepare_leaf_ring_snapshot_unroll with dflash");
+            TEST_ASSERT(can_unroll, "must enable GPU unroll when !has_dspark");
+            TEST_ASSERT(snap.total_payload_bytes() == compute_leaf_ring_snapshot_bytes(slot, geom, 1036u),
+                        "unroll metadata total bytes must match compute_leaf_ring_snapshot_bytes");
+            TEST_ASSERT(disp.include_dflash && disp.prompt_len == 1036u && disp.kv_dtype == dt,
+                        "unroll dispatch fields must match slot");
+            TEST_ASSERT((snap.has_draft_state & kDraftStateDFlash2) != 0u, "dflash flag set");
+            TEST_ASSERT(!snap.payload.valid(), "prepare must NOT allocate host payload on compute thread");
+
+            // Masking dflash_kv_rings disables include_dflash cleanly
+            slot.dflash_kv_rings = DeviceView{};
+            LeafRingSnapshotData snap_nodf{};
+            KvRingSnapshotDispatch disp_nodf{};
+            TEST_ASSERT(prepare_leaf_ring_snapshot_unroll(
+                            slot, geom, toks.data(), 1036u, fp, &snap_nodf, &disp_nodf, &can_unroll).ok(),
+                        "prepare_leaf_ring_snapshot_unroll without dflash");
+            TEST_ASSERT(can_unroll && !disp_nodf.include_dflash && snap_nodf.draft_bytes == 0ULL &&
+                        snap_nodf.has_draft_state == kDraftStateNone,
+                        "masked dflash must omit draft_bytes and clear include_dflash");
+        }
+
+        // Verify double-buffered `download_flat_snapshot_to_host` across 3x 4 MiB chunks with pre-created events
+        constexpr size_t kStagingBytes = 8ULL << 20;  // 8 MiB -> 2 x 4 MiB double buffers
+        constexpr size_t kPayloadBytes = (10ULL << 20) + 12345ULL; // > 2 full halves -> forces rotations!
+        std::vector<uint8_t> dev_src(kPayloadBytes);
+        for (size_t i = 0; i < kPayloadBytes; ++i) {
+            dev_src[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+        }
+        std::vector<uint8_t> staging_buf(kStagingBytes, 0);
+        std::vector<uint8_t> host_dst(kPayloadBytes, 0);
+
+        MemcpyMockStream mstream;
+        MockEvent ev0, ev1;
+        DeviceView flat_dev{dev_src.data(), kPayloadBytes};
+        PinnedView stage_v{staging_buf.data(), kStagingBytes};
+        TEST_ASSERT(download_flat_snapshot_to_host(
+                        mstream, stage_v, flat_dev, host_dst.data(), kPayloadBytes, &ev0, &ev1).ok(),
+                    "double-buffered download_flat_snapshot_to_host");
+        TEST_ASSERT(mstream.d2h_calls == 3u && mstream.event_recs == 3u,
+                    "10 MiB+ over 2x4 MiB staging must rotate across 3 DMA chunks");
+        TEST_ASSERT(ev0.sync_calls >= 1u && ev1.sync_calls >= 1u,
+                    "both pre-created double-buffer events must be synchronized");
+        TEST_ASSERT(std::memcmp(dev_src.data(), host_dst.data(), kPayloadBytes) == 0,
+                    "downloaded flat snapshot bytes must match source verbatim");
+    }
+
+    std::printf("  -> PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1097,6 +1554,7 @@ int main() {
     test_suffix_automaton();
     test_p12_model_config_and_dynamo_parser();
     test_scheduler_seq_len_lifecycle();
+    test_phase5_even_chunking_packing_and_deferred_snapshot();
     std::printf("ALL CPU CACHE & MODEL TESTS PASSED!\n");
     return 0;
 }
