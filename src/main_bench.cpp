@@ -12,6 +12,7 @@
 
 #include "cache/scheduler.hpp"
 #include "magneto/engine.hpp"
+#include "magneto/fitq.hpp"
 #include "magneto/format.hpp"
 #include "magneto/tokenizer.hpp"
 #include "magneto/types.hpp"
@@ -857,7 +858,7 @@ struct BenchCli {
 bool is_subcommand(const std::string& s) {
     return s == "info" || s == "tiny-check" || s == "golden-dump" ||
            s == "decode-bench" || s == "prefill-bench" || s == "parity-check" ||
-           s == "speed" || s == "g0";
+           s == "speed" || s == "g0" || s == "fitq-check" || s == "fitq-bench";
 }
 
 void print_usage() {
@@ -1086,7 +1087,7 @@ BenchCli parse_cli(int argc, char** argv) {
         c.temperature = 0.0f;
     }
 
-    if (c.mode != "tiny-check" && c.engine_cfg.model_path.empty()) {
+    if (c.mode != "tiny-check" && c.mode != "fitq-bench" && c.engine_cfg.model_path.empty()) {
         throw std::invalid_argument("--model is required for mode '" + c.mode + "'");
     }
 
@@ -1901,6 +1902,23 @@ int main(int argc, char** argv) {
         BenchCli cli = parse_cli(argc, argv);
         if (cli.mode == "info") {
             return run_info_mode(cli.engine_cfg.model_path);
+        }
+        if (cli.mode == "fitq-check") {
+            magneto::FitqOpenOptions fopts;
+            fopts.allow_partial = true;
+            fopts.verify_payload_sha256 = true;
+            magneto::FitqFile f = magneto::FitqFile::open(cli.engine_cfg.model_path, fopts);
+            std::cout << "FITQ-CHECK PASS file=" << f.file_path()
+                      << " bytes=" << f.file_bytes()
+                      << " snapshot=" << f.snapshot()
+                      << " route=" << f.activation_route()
+                      << " tensors=" << f.tensors().size()
+                      << " skipped=" << f.skipped_records().size()
+                      << " weights_sha256=" << f.weights_sha256().substr(0, 16) << "...\n";
+            return 0;
+        }
+        if (cli.mode == "fitq-bench") {
+            return magneto::run_fitq_gpu_benchmark(cli.engine_cfg.device_id);
         }
         if (cli.mode == "tiny-check") {
             return run_tiny_check_mode(cli);

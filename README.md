@@ -39,7 +39,23 @@ Measured over streamed OpenAI-compatible HTTP (`temperature=0`, fresh nonce-pref
 
 - **100% `T=0` Bitwise Speculative Parity (`c=1` through `c=16`):** Identical greedy token IDs (`spec=off == spec=dflash` across `128 / 1K / 4K / 16K` on `p12`, `turbo-v5`, and `exl3`, `dflash-tree` on `turbo-v5`, plus multi-slot batched `--strict-rows-exact` at `c=4, 16`).
 - **Zero-Bias Sampling (`T > 0`):** Exact Mode B Plackett-Luce rejection (`N = 4096` chi-square `1.994` vs critical `16.266`) with mandatory `30.0 * tanh(x / 30.0)` softcap.
-- **Zero Register Spills & Zero Warnings:** `PRIV=0, VSP=0, SSP=0` across all **575/575** compiled `.hip` kernels (`llvm-readelf --notes`), `-Wall -Wextra -Werror` clean across all 67 targets.
+- **Zero Register Spills & Zero Warnings:** `PRIV=0, VSP=0, SSP=0` across all **664/664** compiled `.hip` kernels (`llvm-readelf --notes`), `-Wall -Wextra -Werror` clean across all targets.
+
+### Native FITQ v1.0 Backend (`gfx1201` RDNA 4 `v_dot4_i32_iu8` & `v_wmma_i32_16x16x16_iu8`)
+
+`inkling-2-mini-magneto` includes a full, spec-conforming **FITQ v1.0** ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) container reader (`include/magneto/fitq.hpp`, `src/model/fitq_reader.cpp`) and `gfx1201` ROCm/HIP backend (`kernels/moe_fitq.hip`, `kernels/fitq_wmma.hip`) covering all **7 trellis code types** (`t2`–`t6`), all **6 storage kinds** (`packed`, `plain8`, `int8row`, `packedrow`, `exact`, `signs`), full SHA-256 integrity checks, and all required Hadamard rotations (`rot_in` `1..4096`, `rot_out` `1..128`), verified bit-for-bit against all 19 `FORMAT.md` vectors and `rows.fitq` / `ends.fitq` / `drafter.fitq`:
+
+| FITQ Code (`1× R9700`) | Bits | Dense `4096×4096` INT8 WMMA (`M=1024 / 4096`) | Inkling-2-Mini MoE Size (`24L`) | MoE `R=1` Decode / Visit (`v_dot4_i32_iu8`) | MoE `T=4096` Prefill / Visit (`v_wmma_i32_16x16x16_iu8`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`t2`** *(SyAv)* | `2.0` | **`110.1`** / `98.4 TOPS` | `6.12 GB` | `59.9 us` (`265.9 GB/s`) | `6.87 ms` (`75.9 TOPS` · **`12,417 tok/s`** 48v) |
+| **`t2p5`** *(SyAv)* | `2.5` | **`109.8`** / `98.3 TOPS` | `7.64 GB` | **`58.7 us`** (`339.4 GB/s`) | `6.66 ms` (`78.3 TOPS` · **`12,809 tok/s`** 48v) |
+| **`t3`** *(SyAv)* | `3.0` | **`111.8`** / **`98.9 TOPS`** | **`9.17 GB`** | **`57.9 us`** (`412.9 GB/s`) | **`6.43 ms`** (**`81.2 TOPS`** · **`13,278 tok/s`** 48v) |
+| **`t3p5`** *(Split Q2)* | `3.5` | `107.2` / `95.8 TOPS` | `10.70 GB` | `74.5 us` (`374.3 GB/s`) | `8.87 ms` (`58.8 TOPS` · `9,616 tok/s` 48v) |
+| **`t4`** *(Split Q3)* | `4.0` | `102.2` / `94.0 TOPS` | `12.23 GB` | `82.2 us` (`387.5 GB/s`) | `9.39 ms` (`55.5 TOPS` · `9,083 tok/s` 48v) |
+| **`t6`** *(Split Q3)* | `6.0` | `106.3` / `97.0 TOPS` | `18.35 GB` | `82.6 us` (**`578.3 GB/s`**) | `9.69 ms` (`53.9 TOPS` · `8,811 tok/s` 48v) |
+| **`plain8`** *(8-bit)* | `8.0` | **`126.3`** / `72.1 TOPS` | — | — | — |
+
+Run `./build/magneto-bench fitq-check --model <file.fitq|dir>` to validate any FITQ checkpoint, or `HIP_VISIBLE_DEVICES=0 ./build/magneto-bench fitq-bench` to benchmark all 7 code types on R9700.
 
 ---
 
