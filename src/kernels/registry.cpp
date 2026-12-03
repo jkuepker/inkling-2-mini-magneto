@@ -71,6 +71,9 @@ public:
     }
 
     Status init_with_max_rows(HipDevice& device, uint32_t requested_max_rows) {
+#ifdef MAGNETO_ENABLE_HIP
+        device_ = &device;
+#endif
         Status st = moe_.init(device);
         if (!st.ok()) return st;
 
@@ -482,25 +485,64 @@ public:
                 T, D, p.num_blocks, /*Q=*/1u, /*S_pair=*/1u,
                 base_flags, kSrcEps);
 
-            k_attn::LoopBlendBatchArgs ba{};
-            ba.dest_f32       = dest_ws.dev_ptr;
-            ba.msgs_f32       = p.msg_mlp.dev_ptr;
-            ba.pair_bf16      = pair_ws.dev_ptr;
-            ba.h_bf16         = h_ws.dev_ptr;
-            ba.y_f32          = pair_ws.dev_ptr; // Strictly non-overlapping phase alias!
-            ba.part_ss_f32    = part_ss_ws.dev_ptr;
-            ba.ctrl_down[0]   = k_attn::to_qw_args(p.ctrl_down);
-            ba.ctrl_gain[0]   = k_attn::to_qw_args(p.ctrl_gain);
-            ba.ctrl_forget[0] = k_attn::to_qw_args(p.ctrl_forget);
-            ba.norm_w[0]      = p.mlp_norm_w.dev_ptr;
-            ba.out_x[0]       = p.out_mlp_in.dev_ptr;
-            ba.num_rows       = T;
-            ba.hidden_size    = D;
-            ba.gate_rank      = kGateRank;
-            ba.S              = 1u;
-            ba.Sd             = 1u;
-            ba.eps            = kRmsNormEps;
-            k_attn::hip_launch_loop_blend_batched(st, ba);
+            // Phase 6: Use hipBLASLt WMMA for packed prefill (`T = 4140`) & batched DFlash2
+            // (`T >= 17, !exact_rows`) instead of falling back to slow SIMT LoopBlend!
+            bool blended_via_blaslt = false;
+            if (!p.exact_rows && T >= 17u && device_ != nullptr &&
+                dest_ws.valid() && pair_ws.valid() && h_ws.valid() && p.scratch_ws2.valid()) {
+                const uint64_t dest_al = align_up_256(std::max<uint64_t>(dest_b, kDeviceArenaAlign));
+                DeviceView gn_ws{};
+                if (dest_ws.dev_ptr != p.scratch_ws2.dev_ptr && dest_b <= p.scratch_ws2.size) {
+                    gn_ws = p.scratch_ws2.slice(0ULL, dest_b);
+                } else if (dest_ws.dev_ptr == p.scratch_ws2.dev_ptr && dest_al + dest_b <= p.scratch_ws2.size) {
+                    gn_ws = p.scratch_ws2.slice(dest_al, dest_b);
+                }
+                const uint64_t deq_need = static_cast<uint64_t>(kGateRank) * (2ULL * D) * sizeof(uint16_t);
+                const DeviceView deq_ws = carve(deq_need);
+                if (gn_ws.valid() &&
+                    run_blaslt_gemm_bf16(s, pair_ws, p.ctrl_down, kGateRank, 2u * D, h_ws, T, deq_ws)) {
+                    // `pair_ws` (`T * 2*D * 2` == `T * D * 4`) is now dead -> reuse as `fg_ws`!
+                    const DeviceView fg_ws = pair_ws;
+                    const bool ok_gn = run_blaslt_gemm_f32(s, h_ws, p.ctrl_gain, D, kGateRank, gn_ws, T, deq_ws);
+                    const bool ok_fg = ok_gn &&
+                                       run_blaslt_gemm_f32(s, h_ws, p.ctrl_forget, D, kGateRank, fg_ws, T, deq_ws);
+                    if (ok_fg) {
+                        k_attn::hip_launch_loop_blend_apply_f32_gf_norm(
+                            st, dest_ws.dev_ptr, p.msg_mlp.dev_ptr, gn_ws.dev_ptr, fg_ws.dev_ptr,
+                            p.mlp_norm_w.dev_ptr, p.out_mlp_in.dev_ptr,
+                            T, D, 0u, 1u, kRmsNormEps);
+                    } else {
+                        k_attn::hip_launch_loop_blend_gf_norm(
+                            st, dest_ws.dev_ptr, p.msg_mlp.dev_ptr, h_ws.dev_ptr,
+                            k_attn::to_qw_args(p.ctrl_gain), k_attn::to_qw_args(p.ctrl_forget),
+                            p.mlp_norm_w.dev_ptr, p.out_mlp_in.dev_ptr,
+                            T, D, kGateRank, 0u, 1u, kRmsNormEps);
+                    }
+                    blended_via_blaslt = true;
+                }
+            }
+
+            if (!blended_via_blaslt) {
+                k_attn::LoopBlendBatchArgs ba{};
+                ba.dest_f32       = dest_ws.dev_ptr;
+                ba.msgs_f32       = p.msg_mlp.dev_ptr;
+                ba.pair_bf16      = pair_ws.dev_ptr;
+                ba.h_bf16         = h_ws.dev_ptr;
+                ba.y_f32          = pair_ws.dev_ptr; // Strictly non-overlapping phase alias!
+                ba.part_ss_f32    = part_ss_ws.dev_ptr;
+                ba.ctrl_down[0]   = k_attn::to_qw_args(p.ctrl_down);
+                ba.ctrl_gain[0]   = k_attn::to_qw_args(p.ctrl_gain);
+                ba.ctrl_forget[0] = k_attn::to_qw_args(p.ctrl_forget);
+                ba.norm_w[0]      = p.mlp_norm_w.dev_ptr;
+                ba.out_x[0]       = p.out_mlp_in.dev_ptr;
+                ba.num_rows       = T;
+                ba.hidden_size    = D;
+                ba.gate_rank      = kGateRank;
+                ba.S              = 1u;
+                ba.Sd             = 1u;
+                ba.eps            = kRmsNormEps;
+                k_attn::hip_launch_loop_blend_batched(st, ba);
+            }
         }
 
         // LoopBlend intermediates are dead once `out_mlp_in` is written -> reuse `scratch_ws[0..]` safely!
@@ -511,14 +553,34 @@ public:
                 : DeviceView{};
         const bool build_union = (T <= AttnDispatcher::kMaxDecodeRows) &&
                                  (p.out_union_table.valid() || p.out_u_count.valid());
-        k_attn::hip_launch_router_top8_fast(
-            st,
-            p.out_mlp_in.dev_ptr, p.router_w.dev_ptr, p.router_bias.dev_ptr,
-            router_logits_ws.dev_ptr,
-            p.out_expert_ids.dev_ptr, p.out_expert_wts.dev_ptr,
-            build_union ? p.out_union_table.dev_ptr : nullptr,
-            build_union ? p.out_u_count.dev_ptr : nullptr,
-            T, D, kNumExperts, kTopKExperts, kRouteScale);
+        bool routed_via_blaslt = false;
+        if (!p.exact_rows && !build_union && T >= 32u && device_ != nullptr &&
+            router_logits_ws.valid() && p.out_mlp_in.valid() && p.router_w.valid()) {
+            const uint64_t logits_b = static_cast<uint64_t>(T) * kNumExperts * sizeof(float);
+            const DeviceView logits_v = router_logits_ws.slice(0ULL, logits_b);
+            if (device_->blaslt().gemm_bf16_to_f32(
+                    s, p.out_mlp_in, p.router_w, logits_v,
+                    T, kNumExperts, D,
+                    /*trans_a=*/false, /*trans_b=*/true,
+                    1.0f, 0.0f).ok()) {
+                k_attn::hip_launch_router_select_only(
+                    st,
+                    logits_v.dev_ptr, p.router_bias.dev_ptr,
+                    p.out_expert_ids.dev_ptr, p.out_expert_wts.dev_ptr,
+                    T, kNumExperts, kTopKExperts, kRouteScale);
+                routed_via_blaslt = true;
+            }
+        }
+        if (!routed_via_blaslt) {
+            k_attn::hip_launch_router_top8_fast(
+                st,
+                p.out_mlp_in.dev_ptr, p.router_w.dev_ptr, p.router_bias.dev_ptr,
+                router_logits_ws.dev_ptr,
+                p.out_expert_ids.dev_ptr, p.out_expert_wts.dev_ptr,
+                build_union ? p.out_union_table.dev_ptr : nullptr,
+                build_union ? p.out_u_count.dev_ptr : nullptr,
+                T, D, kNumExperts, kTopKExperts, kRouteScale);
+        }
 #else
         (void)s;
         (void)p;
@@ -595,6 +657,61 @@ public:
                 T, D, p.next_blocks, Q, /*S_pair=*/3u,
                 tap_flag, kSrcEps);
 
+            // Phase 6: hipBLASLt WMMA LoopBlend for batched DFlash2 / small packed prefill (`T >= 17, !exact_rows`).
+            if (!p.exact_rows && T >= 17u && device_ != nullptr && p.scratch_ws2.valid()) {
+                const uint64_t f32_sb  = static_cast<uint64_t>(T) * D * sizeof(float);
+                const uint64_t pair_sb = static_cast<uint64_t>(T) * (2ULL * D) * sizeof(uint16_t);
+                const uint64_t h_sb    = static_cast<uint64_t>(T) * kGateRank * sizeof(uint16_t);
+                const uint64_t f32_al  = align_up_256(std::max<uint64_t>(f32_sb, kDeviceArenaAlign));
+                if (f32_al + f32_sb <= p.scratch_ws2.size) {
+                    const DeviceView gn_ws  = p.scratch_ws2.slice(0ULL, f32_sb);
+                    const DeviceView fg_ws  = p.scratch_ws2.slice(f32_al, f32_sb);
+                    const uint64_t deq_need = static_cast<uint64_t>(kGateRank) * (2ULL * D) * sizeof(uint16_t);
+                    DeviceView deq_ws{};
+                    if (2ULL * f32_al + deq_need <= p.scratch_ws2.size) {
+                        deq_ws = p.scratch_ws2.slice(2ULL * f32_al, deq_need);
+                    } else if (ws_off + deq_need <= p.scratch_ws.size) {
+                        deq_ws = p.scratch_ws.slice(ws_off, deq_need);
+                    }
+                    bool ok_down_all = true;
+                    for (uint32_t si = 0u; si < 3u; ++si) {
+                        if (!outs[si].valid()) continue;
+                        const DeviceView pair_s = pair_ws.slice(si * pair_sb, pair_sb);
+                        const DeviceView h_s    = h_ws.slice(si * h_sb, h_sb);
+                        if (!run_blaslt_gemm_bf16(s, pair_s, p.ctrl_down[si], kGateRank, 2u * D, h_s, T, deq_ws)) {
+                            ok_down_all = false;
+                            break;
+                        }
+                    }
+                    if (ok_down_all) {
+                        for (uint32_t si = 0u; si < 3u; ++si) {
+                            if (!outs[si].valid()) continue;
+                            const uint32_t   ds     = (Q == 1u) ? 0u : si;
+                            const DeviceView dest_s = dest_ws.slice(static_cast<uint64_t>(ds) * f32_sb, f32_sb);
+                            const DeviceView msg_s  = p.next_msgs_qkv.slice(static_cast<uint64_t>(si) * f32_sb, f32_sb);
+                            const DeviceView h_s    = h_ws.slice(si * h_sb, h_sb);
+                            const DeviceView nw_s   = p.next_norm_w[si].valid() ? p.next_norm_w[si] : p.next_norm_w[0];
+                            const bool ok_gn = run_blaslt_gemm_f32(s, h_s, p.ctrl_gain[si], D, kGateRank, gn_ws, T, deq_ws);
+                            const bool ok_fg = ok_gn &&
+                                               run_blaslt_gemm_f32(s, h_s, p.ctrl_forget[si], D, kGateRank, fg_ws, T, deq_ws);
+                            if (ok_fg) {
+                                k_attn::hip_launch_loop_blend_apply_f32_gf_norm(
+                                    st, dest_s.dev_ptr, msg_s.dev_ptr, gn_ws.dev_ptr, fg_ws.dev_ptr,
+                                    nw_s.dev_ptr, outs[si].dev_ptr,
+                                    T, D, 0u, 1u, kRmsNormEps);
+                            } else {
+                                k_attn::hip_launch_loop_blend_gf_norm(
+                                    st, dest_s.dev_ptr, msg_s.dev_ptr, h_s.dev_ptr,
+                                    k_attn::to_qw_args(p.ctrl_gain[si]), k_attn::to_qw_args(p.ctrl_forget[si]),
+                                    nw_s.dev_ptr, outs[si].dev_ptr,
+                                    T, D, kGateRank, 0u, 1u, kRmsNormEps);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+
             k_attn::LoopBlendBatchArgs ba{};
             ba.dest_f32    = dest_ws.dev_ptr;
             ba.msgs_f32    = p.next_msgs_qkv.dev_ptr;
@@ -651,7 +768,14 @@ public:
         const DeviceView pair_ws    = carve1(pair1_b);
         const DeviceView h_ws       = carve1(h1_b);
         const DeviceView part_ss_ws = carve1(part1_b);
+        const uint64_t deq1_b       = static_cast<uint64_t>(kGateRank) * (2ULL * D) * sizeof(uint16_t);
+        const DeviceView deq_ws     = carve1(deq1_b);
         const uint64_t stream_f32_b = static_cast<uint64_t>(T) * D * sizeof(float);
+        const uint64_t dest_al      = align_up_256(std::max<uint64_t>(dest_b, kDeviceArenaAlign));
+        const DeviceView gn_ws      = (dest_ws.dev_ptr == p.scratch_ws2.dev_ptr &&
+                                       dest_al + stream_f32_b <= p.scratch_ws2.size)
+                                          ? p.scratch_ws2.slice(dest_al, stream_f32_b)
+                                          : DeviceView{};
 
         for (uint32_t si = 0u; si < 3u; ++si) {
             if (!outs[si].valid()) continue;
@@ -662,6 +786,31 @@ public:
             k_attn::hip_launch_loop_blend_pair(
                 st, dest_si.dev_ptr, msg_si.dev_ptr, pair_ws.dev_ptr,
                 T, D, /*S=*/1u, /*Sd=*/1u, kSrcEps);
+
+            // Phase 6: Run packed prefill (`T <= 4224`) LoopBlend through hipBLASLt WMMA (`gn_ws` in
+            // spare `scratch_ws2`, `fg_ws` aliasing dead `pair_ws`) instead of slow SIMT!
+            if (!p.exact_rows && T >= 17u && device_ != nullptr && gn_ws.valid() &&
+                pair_ws.valid() && h_ws.valid() &&
+                run_blaslt_gemm_bf16(s, pair_ws, p.ctrl_down[si], kGateRank, 2u * D, h_ws, T, deq_ws)) {
+                const DeviceView fg_ws = pair_ws; // `pair_ws` (`T * 2*D * 2 == T * D * 4`) is dead!
+                const DeviceView nw_si = p.next_norm_w[si].valid() ? p.next_norm_w[si] : p.next_norm_w[0];
+                const bool ok_gn = run_blaslt_gemm_f32(s, h_ws, p.ctrl_gain[si], D, kGateRank, gn_ws, T, deq_ws);
+                const bool ok_fg = ok_gn &&
+                                   run_blaslt_gemm_f32(s, h_ws, p.ctrl_forget[si], D, kGateRank, fg_ws, T, deq_ws);
+                if (ok_fg) {
+                    k_attn::hip_launch_loop_blend_apply_f32_gf_norm(
+                        st, dest_si.dev_ptr, msg_si.dev_ptr, gn_ws.dev_ptr, fg_ws.dev_ptr,
+                        nw_si.dev_ptr, outs[si].dev_ptr,
+                        T, D, 0u, 1u, kRmsNormEps);
+                } else {
+                    k_attn::hip_launch_loop_blend_gf_norm(
+                        st, dest_si.dev_ptr, msg_si.dev_ptr, h_ws.dev_ptr,
+                        k_attn::to_qw_args(p.ctrl_gain[si]), k_attn::to_qw_args(p.ctrl_forget[si]),
+                        nw_si.dev_ptr, outs[si].dev_ptr,
+                        T, D, kGateRank, 0u, 1u, kRmsNormEps);
+                }
+                continue;
+            }
 
             k_attn::LoopBlendBatchArgs ba{};
             ba.dest_f32       = dest_si.dev_ptr;
@@ -782,6 +931,62 @@ public:
     }
 
 private:
+#ifdef MAGNETO_ENABLE_HIP
+    bool run_blaslt_gemm_bf16(HipStream& s,
+                              const DeviceView& x_bf16,
+                              const QuantWeightView& w,
+                              uint32_t out_rows,
+                              uint32_t in_cols,
+                              const DeviceView& out_bf16,
+                              uint32_t num_rows,
+                              const DeviceView& deq_ws) {
+        if (!device_ || !x_bf16.valid() || !w.data.valid() || !out_bf16.valid()) return false;
+        DeviceView b_mat{};
+        if (w.quant_kind == QuantKind::None) {
+            b_mat = w.data;
+        } else {
+            const uint64_t need = static_cast<uint64_t>(out_rows) * in_cols * sizeof(uint16_t);
+            if (!deq_ws.valid() || deq_ws.size < need) return false;
+            k_attn::hip_launch_dequant_weight_bf16(
+                s.native_handle(), k_attn::to_qw_args(w), deq_ws.dev_ptr, 0u, out_rows);
+            b_mat = deq_ws.slice(0ULL, need);
+        }
+        return device_->blaslt().gemm_bf16_to_bf16(
+            s, x_bf16, b_mat, out_bf16,
+            num_rows, out_rows, in_cols,
+            /*trans_a=*/false, /*trans_b=*/true,
+            1.0f, 0.0f).ok();
+    }
+
+    bool run_blaslt_gemm_f32(HipStream& s,
+                             const DeviceView& x_bf16,
+                             const QuantWeightView& w,
+                             uint32_t out_rows,
+                             uint32_t in_cols,
+                             const DeviceView& out_f32,
+                             uint32_t num_rows,
+                             const DeviceView& deq_ws) {
+        if (!device_ || !x_bf16.valid() || !w.data.valid() || !out_f32.valid()) return false;
+        DeviceView b_mat{};
+        if (w.quant_kind == QuantKind::None) {
+            b_mat = w.data;
+        } else {
+            const uint64_t need = static_cast<uint64_t>(out_rows) * in_cols * sizeof(uint16_t);
+            if (!deq_ws.valid() || deq_ws.size < need) return false;
+            k_attn::hip_launch_dequant_weight_bf16(
+                s.native_handle(), k_attn::to_qw_args(w), deq_ws.dev_ptr, 0u, out_rows);
+            b_mat = deq_ws.slice(0ULL, need);
+        }
+        return device_->blaslt().gemm_bf16_to_f32(
+            s, x_bf16, b_mat, out_f32,
+            num_rows, out_rows, in_cols,
+            /*trans_a=*/false, /*trans_b=*/true,
+            1.0f, 0.0f).ok();
+    }
+
+    HipDevice*     device_ = nullptr;
+#endif
+
     MoeDispatcher  moe_;
     AttnDispatcher attn_;
 };

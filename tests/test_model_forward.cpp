@@ -658,6 +658,84 @@ int test_adaptive_spec_and_budget() {
             ::unsetenv("MAGNETO_BATCH_DFLASH_MAX_B");
         }
     }
+    // Phase 6: Verify `MAGNETO_BATCH_DFLASH_K` override + `BatchDFlashGate` adaptive break-even gating!
+    {
+        const char* orig_k = std::getenv("MAGNETO_BATCH_DFLASH_K");
+        const std::string saved_k = orig_k ? std::string(orig_k) : std::string{};
+        const bool had_k = (orig_k != nullptr);
+
+        ::unsetenv("MAGNETO_BATCH_DFLASH_K");
+        CHECK(InklingGraph::resolve_batch_dflash_k_override() == 0u);
+        ::setenv("MAGNETO_BATCH_DFLASH_K", "2", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_k_override() == 2u);
+        CHECK(InklingGraph::choose_batch_dflash_k(16u, 7u) == 2u);
+        CHECK(InklingGraph::choose_batch_dflash_k(4u, 7u) == 2u);
+        CHECK(InklingGraph::choose_batch_dflash_k(1u, 7u) == 7u); // c=1 unaffected!
+        ::setenv("MAGNETO_BATCH_DFLASH_K", "5", 1);
+        CHECK(InklingGraph::choose_batch_dflash_k(16u, 7u) == 5u);
+        CHECK(InklingGraph::choose_batch_dflash_k(16u, 3u) == 3u); // respects max_k_cap!
+        ::setenv("MAGNETO_BATCH_DFLASH_K", "invalid", 1);
+        CHECK(InklingGraph::resolve_batch_dflash_k_override() == 0u);
+        CHECK(InklingGraph::choose_batch_dflash_k(16u, 7u) == 3u); // falls back to adaptive!
+
+        if (had_k) {
+            ::setenv("MAGNETO_BATCH_DFLASH_K", saved_k.c_str(), 1);
+        } else {
+            ::unsetenv("MAGNETO_BATCH_DFLASH_K");
+        }
+
+        const char* orig_auto = std::getenv("MAGNETO_BATCH_DFLASH_AUTO");
+        const std::string saved_auto = orig_auto ? std::string(orig_auto) : std::string{};
+        const bool had_auto = (orig_auto != nullptr);
+
+        ::unsetenv("MAGNETO_BATCH_DFLASH_AUTO");
+        CHECK(!BatchDFlashGate::resolve_auto_enabled(1u));
+        CHECK(BatchDFlashGate::resolve_auto_enabled(4u));
+        CHECK(BatchDFlashGate::resolve_auto_enabled(16u));
+        ::setenv("MAGNETO_BATCH_DFLASH_AUTO", "0", 1);
+        CHECK(!BatchDFlashGate::resolve_auto_enabled(16u));
+        ::setenv("MAGNETO_BATCH_DFLASH_AUTO", "1", 1);
+        CHECK(BatchDFlashGate::resolve_auto_enabled(16u));
+        CHECK(!BatchDFlashGate::resolve_auto_enabled(1u));
+
+        if (had_auto) {
+            ::setenv("MAGNETO_BATCH_DFLASH_AUTO", saved_auto.c_str(), 1);
+        } else {
+            ::unsetenv("MAGNETO_BATCH_DFLASH_AUTO");
+        }
+
+        BatchDFlashGate gate{};
+        // Healthy batch accept_len >= break-even stays active permanently
+        for (uint32_t s = 0u; s < 10u; ++s) {
+            CHECK(gate.should_draft(16u));
+            gate.record_step(16u, 2.5f);
+        }
+        CHECK(gate.cooldown_rem == 0u);
+
+        // Drop below break-even (1.95 for B=16) triggers kCooldownSteps plain skips, then probes
+        uint32_t low_steps = 0u;
+        while (gate.cooldown_rem == 0u && low_steps < 10u) {
+            CHECK(gate.should_draft(16u));
+            gate.record_step(16u, 1.15f);
+            ++low_steps;
+        }
+        CHECK(low_steps > 0u && low_steps <= 4u);
+        CHECK(gate.cooldown_rem == BatchDFlashGate::kCooldownSteps);
+        for (uint32_t c = 0u; c < BatchDFlashGate::kCooldownSteps; ++c) {
+            CHECK(!gate.should_draft(16u));
+        }
+        // Probe recovers cleanly when accept_len climbs back above threshold
+        CHECK(gate.should_draft(16u));
+        gate.record_step(16u, 3.0f);
+        CHECK(gate.should_draft(16u));
+        gate.record_step(16u, 3.0f);
+        CHECK(gate.cooldown_rem == 0u && gate.should_draft(16u));
+
+        // Regime change resets cooldown cleanly
+        gate.cooldown_rem = 5u;
+        CHECK(gate.should_draft(4u));
+        CHECK(gate.cooldown_rem == 0u);
+    }
     {
         DFlashBatchItem dbi{};
         CHECK(dbi.slot == nullptr && dbi.pos0 == 0u && dbi.generated_so_far == 0u);
@@ -902,7 +980,7 @@ int test_gpu_graph_and_registry(HipDevice& device) {
     CHECK(graph.graph_cache_misses() == 1u);
     CHECK(graph.graph_cache_hits() == 2u);
     CHECK(rec.union_route_calls >= 48u);
-    CHECK(rec.union_abi_calls >= 47u);
+    CHECK(rec.union_abi_calls >= 48u); // All 48/48 visits (incl. v47!) reuse lp3's Option-A UnionTable!
 
     // 3c. Sampled T > 0 decode: MUST bypass HeadScreen and pass mandatory softcap = 30.0f!
     SamplingParams sampled{};
@@ -956,6 +1034,23 @@ int test_gpu_graph_and_registry(HipDevice& device) {
         }
         CHECK(graph.graph_cache_misses() == gm_before + 1u);
         CHECK(graph.graph_cache_hits() == gh_before + 2u);
+
+        // Phase 6: `prewarm_decode_graphs` pre-populates VerifyChain R=2..8 + Decode R=1 with 0 added misses!
+        const uint64_t misses_before_pw = graph.graph_cache_misses();
+        const uint32_t pw_cnt = graph.prewarm_decode_graphs(*slot, /*prewarm_verify=*/true);
+        CHECK(pw_cnt >= 14u);
+        CHECK(graph.graph_cache_misses() == misses_before_pw);
+        // Subsequent R=6 verify on pre-warmed bucket 0 MUST be a HipGraph hit (0 misses)!
+        const uint64_t hits_before_r6 = graph.graph_cache_hits();
+        const int32_t dids5[5] = {500, 501, 502, 503, 504};
+        SpecStepOutcome vout6{};
+        ForwardTraceStats vg6{};
+        CHECK(graph.run_spec_verify_step(*slot, 101, slot->seq_len, dids5, nullptr, 5u,
+                                         greedy, nullptr, 0, 20u,
+                                         &vout6, &vg6, /*capture_taps=*/true).ok());
+        CHECK(graph.graph_cache_misses() == misses_before_pw);
+        CHECK(graph.graph_cache_hits() == hits_before_r6 + 1u);
+        CHECK(vg6.hip_graph_captures == 0u && vg6.hip_graph_replays == 1u);
     }
 
     // 3e. Teacher-forced `eval_prompt_logprobs` (row 0 empty/null, rows 1..N-1 populated)

@@ -31,12 +31,28 @@ Status capture_prompt_snapshot_guarded(KVCacheManager& kv_mgr,
 
 } // namespace
 
+std::atomic<uint32_t>& global_inflight_burst_submits() noexcept {
+    static std::atomic<uint32_t> counter{0u};
+    return counter;
+}
+
+std::atomic<uint32_t>& global_inflight_tokenizing() noexcept {
+    static std::atomic<uint32_t> counter{0u};
+    return counter;
+}
+
+std::atomic<uint64_t>& global_burst_coalesce_waits() noexcept {
+    static std::atomic<uint64_t> counter{0u};
+    return counter;
+}
+
 ContinuousBatchScheduler::ContinuousBatchScheduler(const EngineConfig& cfg,
                                                    KVCacheManager& kv_mgr,
                                                    HipStream& stream)
     : cfg_(cfg), kv_mgr_(kv_mgr), stream_(stream) {
     uint32_t max_seqs = std::max<uint32_t>(1u, cfg_.max_num_seqs);
     slots_.resize(max_seqs);
+    prefill_order_.reserve(max_seqs);
     for (uint32_t i = 0; i < max_seqs; ++i) {
         slots_[i].slot_id = i;
     }
@@ -148,6 +164,7 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
                 s.pending_snapshot           = false;
                 s.decode_steps_since_prefill = 0u;
                 s.max_ring_offset            = 0u;
+                s.prefill_skips              = 0u;
                 s.generated_tokens.clear();
                 s.metrics                   = RequestMetrics{};
                 s.metrics.prompt_tokens     = prompt_len;
@@ -213,23 +230,82 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
             std::max<uint32_t>(1u, (max_chunk_rows_override_ > 0u) ? max_chunk_rows_override_ : cfg_.prefill_chunk);
         const uint32_t eff_busy_chunk =
             std::max<uint32_t>(1u, std::min<uint32_t>(cfg_.busy_chunk, eff_prefill_chunk));
-        const uint32_t max_chunk_per_slot = is_busy ? eff_busy_chunk : eff_prefill_chunk;
-        uint32_t       remaining_busy_budget = is_busy ? max_chunk_per_slot : UINT32_MAX;
 
-        for (auto& s : slots_) {
+        uint32_t waiting_prefills         = 0u;
+        uint64_t total_remaining_prefill  = 0ULL;
+        uint32_t first_waiting_prompt_len = 0u;
+        for (const auto& s : slots_) {
             if (!s.occupied || s.phase != SeqPhase::Prefilling) continue;
-            if (remaining_busy_budget == 0) break;
+            const uint32_t plen = static_cast<uint32_t>(s.req.prompt_tokens.size());
+            const uint32_t rem  = (plen > s.prefill_cursor) ? (plen - s.prefill_cursor) : 0u;
+            if (rem > 0u) {
+                if (waiting_prefills == 0u) first_waiting_prompt_len = plen;
+                ++waiting_prefills;
+                total_remaining_prefill += rem;
+            }
+        }
+
+        // Phase 6 Fix A (eliminates `busy_chunk=2048` fracturing on `c=4`/`c=16` bursts):
+        //   - When `waiting_prefills >= 2` (packed burst!) OR `total_remaining_prefill <= eff_prefill_chunk`
+        //     (fits in one full pass), keep full `eff_prefill_chunk` (`4224`) and pack WHOLE prompts
+        //     greedily without splintering any prompt across chunks just to fill remaining budget.
+        //     `16 x 1035` always runs in 4 clean passes of `4 x 1035 = 4140` (`DP=2`: 2 passes of `4140`)!
+        //   - Throttle down to `eff_busy_chunk` ONLY when a single giant prompt (`prompt_len > eff_prefill_chunk`
+        //     and `rem > eff_busy_chunk`) arrives alongside interactive decodes, and balance chunks evenly
+        //     so zero tiny `<256`-tok tails occur!
+        const bool single_giant_busy =
+            is_busy && (waiting_prefills == 1u) &&
+            (first_waiting_prompt_len > eff_prefill_chunk) &&
+            (total_remaining_prefill > eff_busy_chunk);
+        const uint32_t max_chunk_per_slot = single_giant_busy ? eff_busy_chunk : eff_prefill_chunk;
+        const bool     enforce_budget     = is_busy;
+        uint32_t       remaining_budget   = enforce_budget ? max_chunk_per_slot : UINT32_MAX;
+
+        // Anti-starvation aging: a prompt skipped `kMaxPrefillSkips` times by whole-prompt packing goes
+        // FIRST in this pass (oldest admit wins), so it can never starve behind a stream of small arrivals.
+        prefill_order_.clear();
+        int32_t aged_idx = -1;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const auto& s = slots_[i];
+            if (!s.occupied || s.phase != SeqPhase::Prefilling) continue;
+            if (s.prefill_skips >= kMaxPrefillSkips &&
+                (aged_idx < 0 || s.t_admit < slots_[static_cast<size_t>(aged_idx)].t_admit)) {
+                aged_idx = static_cast<int32_t>(i);
+            }
+        }
+        if (aged_idx >= 0) prefill_order_.push_back(static_cast<uint32_t>(aged_idx));
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (static_cast<int32_t>(i) != aged_idx) prefill_order_.push_back(static_cast<uint32_t>(i));
+        }
+
+        for (const uint32_t si : prefill_order_) {
+            auto& s = slots_[si];
+            if (!s.occupied || s.phase != SeqPhase::Prefilling) continue;
+            if (enforce_budget && remaining_budget == 0u) {
+                const uint32_t plen_skip = static_cast<uint32_t>(s.req.prompt_tokens.size());
+                if (plen_skip > s.prefill_cursor) ++s.prefill_skips;
+                continue;
+            }
 
             uint32_t prompt_len = static_cast<uint32_t>(s.req.prompt_tokens.size());
             uint32_t rem = (prompt_len > s.prefill_cursor) ? (prompt_len - s.prefill_cursor) : 0u;
             if (rem == 0) continue;
 
-            const uint32_t cap = std::min<uint32_t>(max_chunk_per_slot, remaining_busy_budget);
+            // Never splinter a prompt across two chunks just to top off remaining step budget once
+            // at least one prefill task is already packed into this step!
+            if (enforce_budget && !out_plan->prefill_tasks.empty() && rem > remaining_budget) {
+                ++s.prefill_skips;
+                continue;
+            }
+            s.prefill_skips = 0u;
+
+            const uint32_t cap = std::min<uint32_t>(max_chunk_per_slot, remaining_budget);
             uint32_t chunk = rem;
             if (rem > cap) {
-                if (!is_busy && cap >= 256u) {
+                if (cap >= 256u) {
                     // Evenly balance multi-chunk prefills across the minimal number of passes
-                    // (e.g., 16426 @ 4224 -> 4 even passes of 4107/4107/4106/4106; zero tiny-tail cliff!).
+                    // (e.g., 16426 @ 4224 -> 4107/4107/4106/4106; 5000 @ busy 2048 -> 1667/1667/1666;
+                    // zero tiny `<256`-tok tail cliff!).
                     const uint32_t n_chunks = (rem + cap - 1u) / cap;
                     chunk = (rem + n_chunks - 1u) / n_chunks;
                 } else {
@@ -272,10 +348,10 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
             pt.has_restored_dflash_state = s.has_restored_dflash_state;
             out_plan->prefill_tasks.push_back(pt);
 
-            if (is_busy) {
-                remaining_busy_budget = (remaining_busy_budget >= chunk)
-                                            ? (remaining_busy_budget - chunk)
-                                            : 0u;
+            if (enforce_budget) {
+                remaining_budget = (remaining_budget >= chunk)
+                                       ? (remaining_budget - chunk)
+                                       : 0u;
             }
         }
     }

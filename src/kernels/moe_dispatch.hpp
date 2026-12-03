@@ -88,6 +88,9 @@ private:
                                bool is_block_first,
                                bool fuse_tail,
                                bool union_has_header);
+    void launch_moe_union64(HipStream& s, const MoeExpertDispatch& p,
+                            uint32_t num_experts, uint32_t topk,
+                            uint32_t hidden_size, uint32_t inter_size);
     void launch_moe_prefill_wmma(HipStream& s, const MoeExpertDispatch& p,
                                  uint32_t num_experts, uint32_t topk,
                                  uint32_t hidden_size, uint32_t inter_size);

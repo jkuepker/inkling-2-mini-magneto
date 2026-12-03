@@ -218,6 +218,19 @@ __device__ __forceinline__ bool wave_any(bool pred) {
     return __ballot(pred) != 0ULL;
 }
 
+// Pure workgroup LDS-only barrier on gfx1201 (`s_wait_dscnt 0` + `s_barrier_signal/wait`),
+// avoiding `__syncthreads()`'s `global_inv scope:SCOPE_SE` CU L0/L1 cache flushes!
+// ONLY use when synchronizing `__shared__` (LDS) memory within a workgroup (NOT global memory).
+__device__ __forceinline__ void lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1201__) || defined(__gfx1200__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 // ============================================================================
 // 4. Exact Elementary Math (IEEE-Strict Paths)
 // ============================================================================

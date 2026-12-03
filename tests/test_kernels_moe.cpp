@@ -2816,6 +2816,576 @@ bool test_phase5_coalesced_wmma_t4224_and_graph(HipDevice& dev, HipStream& s, Mo
     return true;
 }
 
+// ============================================================================
+// Test 12: Phase 6 — `union_r64` 0-Bit-Diff + Dynamic Graph Replay (NVFP4/MXFP8),
+//          `r1`/`union` LDS-Decoupled 0-Bit-Diff (`I = 768`),
+//          Fused `c=1..8` `inproj_aux_simt` 0-Bit-Diff & Split-K `inproj_r_sink_wmma` (all 4 formats),
+//          & Direct BF16-Scaled `hipBLASLt` Prefill (`T = 128`, `in_proj`/`wo_proj`/`lm_head`)
+// ============================================================================
+bool test_phase6_union64_bf16_scaled_rsink_and_aux(HipDevice& dev, HipStream& s, MoeDispatcher& disp) {
+    std::printf("[TEST 12] Phase 6 union_r64 0-bit-diff + Graph, r1/union I=768, Split-K r_sink/aux, BF16-scaled hipBLASLt...\n");
+
+    std::mt19937 rng(60606);
+
+    // 12a. `union_r64` (R = 24, 48, 64) + `r1`/`union` (R = 1, 2, 3, 4, 8, 16) STRICT 0-BIT-DIFF
+    //      on `H = 2304, I = 768` (turbo-v5 exact dims) NVFP4 & MXFP8 + sentinels + duplicate experts
+    //      + high-fanin expert (> 8 rows) + Dynamic HIP Graph Replay!
+    {
+        const uint32_t E = 16u, K = kTopKExperts, H = kHiddenSize, I = 768u, R_max = 64u;
+        std::vector<uint16_t> h_x = random_bf16(rng, static_cast<size_t>(R_max) * H, -0.4f, 0.4f);
+        std::vector<int32_t>  h_ids(static_cast<size_t>(R_max) * K);
+        std::vector<float>    h_wts(static_cast<size_t>(R_max) * K);
+        for (uint32_t r = 0u; r < R_max; ++r) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                h_ids[r * K + k] = static_cast<int32_t>((r * 3u + k) % E);
+                h_wts[r * K + k] = 0.35f + 0.08f * static_cast<float>(k);
+            }
+        }
+        // High-fanin expert 0 (> 8 rows hitting expert 0 to test multi-pass p0=0,8 in union_r64!)
+        for (uint32_t r = 0u; r < 14u; ++r) h_ids[r * K + 0u] = 0;
+        // Duplicate expert IDs within the SAME row (row 5)
+        h_ids[5u * K + 0u] = 3; h_ids[5u * K + 1u] = 3; h_ids[5u * K + 2u] = 5;
+        h_ids[5u * K + 3u] = 5; h_ids[5u * K + 4u] = 5;
+        // Partial `-1` sentinel row (row 19) & ALL-`-1` sentinel row (row 23)
+        h_ids[19u * K + 2u] = -1; h_ids[19u * K + 7u] = -1;
+        for (uint32_t k = 0u; k < K; ++k) h_ids[23u * K + k] = -1;
+        h_ids[63u * K + 7u] = -1;
+
+        DeviceBuffer d_x, d_ids, d_wts, d_mid_r1, d_mid_r64, d_out_r1, d_out_r64;
+        CHECK_STATUS(upload_vec(dev, s, h_x, &d_x), "p6a up x");
+        CHECK_STATUS(upload_vec(dev, s, h_ids, &d_ids), "p6a up ids");
+        CHECK_STATUS(upload_vec(dev, s, h_wts, &d_wts), "p6a up wts");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(K) * I * sizeof(uint16_t), &d_mid_r1), "p6a mid r1");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(R_max) * K * I * sizeof(uint16_t), &d_mid_r64), "p6a mid r64");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(H) * sizeof(uint16_t), &d_out_r1), "p6a out r1");
+        CHECK_STATUS(dev.alloc_device(static_cast<uint64_t>(R_max) * H * sizeof(uint16_t), &d_out_r64), "p6a out r64");
+
+        auto verify_union_zero_diff = [&](const QuantWeightView& qw13, const QuantWeightView& qw2,
+                                          const char* tag) -> bool {
+            // Compute R=1 gold for all 64 rows
+            std::vector<uint16_t> gold(static_cast<size_t>(R_max) * H);
+            for (uint32_t r = 0u; r < R_max; ++r) {
+                MoeExpertDispatch mp{};
+                mp.mlp_in     = d_x.view(static_cast<uint64_t>(r) * H * 2ULL, H * 2ULL);
+                mp.expert_ids = d_ids.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+                mp.expert_wts = d_wts.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+                mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_r1.view();
+                mp.num_rows = 1u; mp.exact_rows = true;
+                disp.launch_moe(s, mp);
+                CHECK_STATUS(s.synchronize(), "p6a sync r1");
+                std::vector<uint16_t> row_out;
+                CHECK_STATUS(download_vec(s, d_out_r1.view(), H, &row_out), "p6a dl r1");
+                std::memcpy(gold.data() + static_cast<size_t>(r) * H, row_out.data(), H * sizeof(uint16_t));
+            }
+            // Verify all-(-1) row 23 is exact zeros
+            for (uint32_t h = 0u; h < H; ++h) {
+                CHECK(gold[23u * H + h] == 0u, "%s all-(-1) row 23 non-zero at h=%u", tag, h);
+            }
+
+            // Test R = 2, 3, 4, 8, 16 (union) AND R = 24, 48, 64 (union_r64): STRICT 0-BIT-DIFF!
+            for (uint32_t R : {2u, 3u, 4u, 8u, 16u, 24u, 48u, 64u}) {
+                CHECK_STATUS(s.memset_async(d_out_r64.view(), 0xAAu, static_cast<uint64_t>(R) * H * 2ULL), "p6a poison");
+                MoeExpertDispatch mp{};
+                mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
+                mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r64.view(); mp.out_moe = d_out_r64.view();
+                mp.num_rows = R;
+                mp.exact_rows = (R <= 16u); // R<=16 tests exact union; R=24,48,64 tests union_r64!
+                mp.use_wmma_bf16 = true;
+                disp.launch_moe(s, mp);
+                CHECK_STATUS(s.synchronize(), "p6a sync R");
+
+                std::vector<uint16_t> got;
+                CHECK_STATUS(download_vec(s, d_out_r64.view(), static_cast<size_t>(R) * H, &got), "p6a dl R");
+                for (size_t idx = 0; idx < got.size(); ++idx) {
+                    CHECK(got[idx] == gold[idx],
+                          "%s R=%u 0-bit-diff mismatch at row=%zu col=%zu: got 0x%04x (%g) ref 0x%04x (%g)",
+                          tag, R, idx / H, idx % H,
+                          unsigned(got[idx]), double(bf2f_cpu(got[idx])),
+                          unsigned(gold[idx]), double(bf2f_cpu(gold[idx])));
+                }
+            }
+
+            // Dynamic HIP Graph Capture + Replay at R = 64 with DIFFERENT active expert count on replay!
+            std::unique_ptr<HipGraphExec> graph;
+            {
+                MoeExpertDispatch mp{};
+                mp.mlp_in = d_x.view(); mp.expert_ids = d_ids.view(); mp.expert_wts = d_wts.view();
+                mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r64.view(); mp.out_moe = d_out_r64.view();
+                mp.num_rows = R_max; mp.exact_rows = false; mp.use_wmma_bf16 = true;
+                CHECK_STATUS(s.begin_capture(), "p6a graph begin");
+                disp.launch_moe(s, mp);
+                CHECK_STATUS(s.end_capture(&graph), "p6a graph end");
+                CHECK(graph && graph->valid(), "p6a invalid graph");
+            }
+            // Mutate inputs in-place: only 4 experts active (u_count drops 16 -> 4) + different X + sentinels!
+            std::vector<uint16_t> h_x2 = random_bf16(rng, static_cast<size_t>(R_max) * H, -0.35f, 0.35f);
+            std::vector<int32_t>  h_ids2(static_cast<size_t>(R_max) * K);
+            for (uint32_t r = 0u; r < R_max; ++r) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    h_ids2[r * K + k] = (r == 31u) ? -1 : static_cast<int32_t>((r + k) % 4u);
+                }
+            }
+            CHECK_STATUS(s.upload_sync(h_x2.data(), d_x.view(), h_x2.size() * 2ULL), "p6a up x2");
+            CHECK_STATUS(s.upload_sync(h_ids2.data(), d_ids.view(), h_ids2.size() * 4ULL), "p6a up ids2");
+            CHECK_STATUS(s.memset_async(d_out_r64.view(), 0u, static_cast<uint64_t>(R_max) * H * 2ULL), "p6a clr");
+            CHECK_STATUS(s.launch_graph(*graph), "p6a replay");
+            CHECK_STATUS(s.synchronize(), "p6a replay sync");
+
+            std::vector<uint16_t> got2;
+            CHECK_STATUS(download_vec(s, d_out_r64.view(), static_cast<size_t>(R_max) * H, &got2), "p6a dl replay");
+            for (uint32_t r : {0u, 15u, 31u, 63u}) {
+                MoeExpertDispatch mp{};
+                mp.mlp_in     = d_x.view(static_cast<uint64_t>(r) * H * 2ULL, H * 2ULL);
+                mp.expert_ids = d_ids.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+                mp.expert_wts = d_wts.view(static_cast<uint64_t>(r) * K * 4ULL, K * 4ULL);
+                mp.w13 = qw13; mp.w2 = qw2; mp.scratch_mid = d_mid_r1.view(); mp.out_moe = d_out_r1.view();
+                mp.num_rows = 1u; mp.exact_rows = true;
+                disp.launch_moe(s, mp);
+                CHECK_STATUS(s.synchronize(), "p6a sync r1-2");
+                std::vector<uint16_t> ref_row;
+                CHECK_STATUS(download_vec(s, d_out_r1.view(), H, &ref_row), "p6a dl r1-2");
+                for (uint32_t h = 0u; h < H; ++h) {
+                    CHECK(got2[static_cast<size_t>(r) * H + h] == ref_row[h],
+                          "%s dynamic graph replay mismatch at r=%u h=%u: got 0x%04x ref 0x%04x",
+                          tag, r, h, unsigned(got2[static_cast<size_t>(r) * H + h]), unsigned(ref_row[h]));
+                }
+            }
+            // Restore original inputs for next format
+            CHECK_STATUS(s.upload_sync(h_x.data(), d_x.view(), h_x.size() * 2ULL), "p6a restore x");
+            CHECK_STATUS(s.upload_sync(h_ids.data(), d_ids.view(), h_ids.size() * 4ULL), "p6a restore ids");
+            return true;
+        };
+
+        // NVFP4 (H=2304, I=768)
+        {
+            std::vector<uint8_t> h_w13(static_cast<size_t>(E) * 2u * I * (H / 2u));
+            std::vector<uint8_t> h_s13(static_cast<size_t>(E) * 2u * I * (H / 16u));
+            std::vector<float>   h_a13(E * 2u, 3.125f);
+            std::vector<uint8_t> h_w2(static_cast<size_t>(E) * H * (I / 2u));
+            std::vector<uint8_t> h_s2(static_cast<size_t>(E) * H * (I / 16u));
+            std::vector<float>   h_a2(E, 2.875f);
+            for (size_t i = 0; i < h_w13.size(); ++i) h_w13[i] = static_cast<uint8_t>((i * 67u + 13u) & 0xFFu);
+            for (size_t i = 0; i < h_s13.size(); ++i) h_s13[i] = static_cast<uint8_t>(0x22u + (i % 23u));
+            for (size_t i = 0; i < h_w2.size(); ++i)  h_w2[i]  = static_cast<uint8_t>((i * 53u + 29u) & 0xFFu);
+            for (size_t i = 0; i < h_s2.size(); ++i)  h_s2[i]  = static_cast<uint8_t>(0x22u + (i % 19u));
+
+            DeviceBuffer dw13, ds13, da13, dw2, ds2, da2;
+            CHECK_STATUS(upload_vec(dev, s, h_w13, &dw13), "p6a nv w13");
+            CHECK_STATUS(upload_vec(dev, s, h_s13, &ds13), "p6a nv s13");
+            CHECK_STATUS(upload_vec(dev, s, h_a13, &da13), "p6a nv a13");
+            CHECK_STATUS(upload_vec(dev, s, h_w2, &dw2), "p6a nv w2");
+            CHECK_STATUS(upload_vec(dev, s, h_s2, &ds2), "p6a nv s2");
+            CHECK_STATUS(upload_vec(dev, s, h_a2, &da2), "p6a nv a2");
+
+            QuantWeightView qw13{}, qw2{};
+            qw13.data = dw13.view(); qw13.scales = ds13.view(); qw13.amax = da13.view();
+            qw13.quant_kind = QuantKind::NVFP4_G16; qw13.rows = 2u * I; qw13.cols = H; qw13.group_size = 16; qw13.outer_denom = kNvfp4OuterDenom;
+            qw2.data = dw2.view(); qw2.scales = ds2.view(); qw2.amax = da2.view();
+            qw2.quant_kind = QuantKind::NVFP4_G16; qw2.rows = H; qw2.cols = I; qw2.group_size = 16; qw2.outer_denom = kNvfp4OuterDenom;
+            if (!verify_union_zero_diff(qw13, qw2, "P6-NVFP4-I768")) return false;
+        }
+
+        // MXFP8 (H=2304, I=768, incl. s=0 anti-FTZ!)
+        {
+            std::vector<uint8_t> h_w13(static_cast<size_t>(E) * 2u * I * H);
+            std::vector<uint8_t> h_s13(static_cast<size_t>(E) * 2u * I * (H / 32u));
+            std::vector<uint8_t> h_w2(static_cast<size_t>(E) * H * I);
+            std::vector<uint8_t> h_s2(static_cast<size_t>(E) * H * (I / 32u));
+            for (size_t i = 0; i < h_w13.size(); ++i) {
+                const uint32_t h = static_cast<uint32_t>((i * 2654435761ULL) >> 16);
+                h_w13[i] = static_cast<uint8_t>((h % 80u) | ((h & 256u) ? 0x80u : 0u));
+            }
+            for (size_t i = 0; i < h_w2.size(); ++i) {
+                const uint32_t h = static_cast<uint32_t>((i * 2246822519ULL) >> 16);
+                h_w2[i] = static_cast<uint8_t>((h % 80u) | ((h & 256u) ? 0x80u : 0u));
+            }
+            for (size_t i = 0; i < h_s13.size(); ++i) h_s13[i] = ((i % 31u) == 0u) ? 0u : static_cast<uint8_t>(117u + (i % 5u));
+            for (size_t i = 0; i < h_s2.size(); ++i)  h_s2[i]  = ((i % 29u) == 0u) ? 0u : static_cast<uint8_t>(117u + (i % 5u));
+
+            DeviceBuffer dw13, ds13, dw2, ds2;
+            CHECK_STATUS(upload_vec(dev, s, h_w13, &dw13), "p6a mx w13");
+            CHECK_STATUS(upload_vec(dev, s, h_s13, &ds13), "p6a mx s13");
+            CHECK_STATUS(upload_vec(dev, s, h_w2, &dw2), "p6a mx w2");
+            CHECK_STATUS(upload_vec(dev, s, h_s2, &ds2), "p6a mx s2");
+
+            QuantWeightView qw13{}, qw2{};
+            qw13.data = dw13.view(); qw13.scales = ds13.view(); qw13.quant_kind = QuantKind::MXFP8_G32; qw13.rows = 2u * I; qw13.cols = H; qw13.group_size = 32;
+            qw2.data = dw2.view(); qw2.scales = ds2.view(); qw2.quant_kind = QuantKind::MXFP8_G32; qw2.rows = H; qw2.cols = I; qw2.group_size = 32;
+            if (!verify_union_zero_diff(qw13, qw2, "P6-MXFP8-I768")) return false;
+        }
+    }
+
+    // 12b. Fused `c=1..8` `inproj_aux_simt` STRICT 0-Bit-Diff (vs individual `launch_dense_linear` + taps)
+    //      & Split-K `inproj_r_sink_wmma` (`R = 16, 64`, local & full layers) across ALL 4 quant formats!
+    {
+        const uint32_t R_max = 64u, D = kHiddenSize;
+        std::vector<uint16_t> h_xq = random_bf16(rng, R_max * D, -0.4f, 0.4f);
+        std::vector<uint16_t> h_xk = random_bf16(rng, R_max * D, -0.4f, 0.4f);
+        std::vector<uint16_t> h_xv = random_bf16(rng, R_max * D, -0.4f, 0.4f);
+        DeviceBuffer d_xq, d_xk, d_xv;
+        CHECK_STATUS(upload_vec(dev, s, h_xq, &d_xq), "p6b up xq");
+        CHECK_STATUS(upload_vec(dev, s, h_xk, &d_xk), "p6b up xk");
+        CHECK_STATUS(upload_vec(dev, s, h_xv, &d_xv), "p6b up xv");
+
+        DeviceBuffer or_ref, os_ref, okt_ref, ovt_ref, or_got, os_got, okt_got, ovt_got;
+        CHECK_STATUS(dev.alloc_device(R_max * kRDim * 2ULL, &or_ref), "p6b or ref");
+        CHECK_STATUS(dev.alloc_device(R_max * kNumQHeads * 2ULL, &os_ref), "p6b os ref");
+        CHECK_STATUS(dev.alloc_device(R_max * kDynTapDim * 2ULL, &okt_ref), "p6b okt ref");
+        CHECK_STATUS(dev.alloc_device(R_max * kDynTapDim * 2ULL, &ovt_ref), "p6b ovt ref");
+        CHECK_STATUS(dev.alloc_device(R_max * kRDim * 2ULL, &or_got), "p6b or got");
+        CHECK_STATUS(dev.alloc_device(R_max * kNumQHeads * 2ULL, &os_got), "p6b os got");
+        CHECK_STATUS(dev.alloc_device(R_max * kDynTapDim * 2ULL, &okt_got), "p6b okt got");
+        CHECK_STATUS(dev.alloc_device(R_max * kDynTapDim * 2ULL, &ovt_got), "p6b ovt got");
+
+        auto test_aux_and_rsink = [&](const QuantWeightView& q_wr, const QuantWeightView& q_ws,
+                                      const QuantWeightView& q_wt, const char* tag) -> bool {
+            // 1) Fused `inproj_aux_simt` at R = 1, 4, 8 (`exact_rows = true`) -> STRICT 0-BIT-DIFF vs separate calls!
+            for (uint32_t R : {1u, 4u, 8u}) {
+                for (bool full_layer : {false, true}) {
+                    // Reference: separate `launch_dense_linear` for w_r & w_sink, plus separate `launch_in_proj` for kv_taps only!
+                    disp.launch_dense_linear(s, q_wr, d_xq.view(), DeviceView{}, or_ref.view(), DeviceView{}, R, false, false, true);
+                    disp.launch_dense_linear(s, q_ws, d_xq.view(), DeviceView{}, os_ref.view(), DeviceView{}, R, false, false, true);
+                    if (full_layer) {
+                        InProjDispatch tp{};
+                        tp.x_q = d_xq.view(); tp.x_k = d_xk.view(); tp.x_v = d_xv.view();
+                        tp.w_kv_taps = q_wt; tp.out_k_taps = okt_ref.view(); tp.out_v_taps = ovt_ref.view();
+                        tp.num_rows = R; tp.is_full_layer = true; tp.split_sensitive = true; tp.exact_rows = true;
+                        disp.launch_in_proj(s, tp);
+                    }
+                    // Under test: single fused `inproj_aux_simt` via `launch_in_proj` (w_main omitted so only aux runs!)
+                    InProjDispatch ip{};
+                    ip.x_q = d_xq.view(); ip.x_k = d_xk.view(); ip.x_v = d_xv.view();
+                    ip.w_r = q_wr; ip.w_sink = q_ws; ip.w_kv_taps = q_wt;
+                    ip.out_r = or_got.view(); ip.out_sink = os_got.view();
+                    ip.out_k_taps = okt_got.view(); ip.out_v_taps = ovt_got.view();
+                    ip.num_rows = R; ip.is_full_layer = full_layer; ip.split_sensitive = true; ip.exact_rows = true;
+                    disp.launch_in_proj(s, ip);
+                    CHECK_STATUS(s.synchronize(), "p6b aux sync");
+
+                    auto chk_exact = [&](const DeviceBuffer& br, const DeviceBuffer& bg, size_t cnt, const char* seg) -> bool {
+                        std::vector<uint16_t> hr, hg;
+                        CHECK_STATUS(download_vec(s, br.view(), cnt, &hr), seg);
+                        CHECK_STATUS(download_vec(s, bg.view(), cnt, &hg), seg);
+                        for (size_t i = 0; i < cnt; ++i) {
+                            CHECK(hg[i] == hr[i], "%s inproj_aux_simt %s (R=%u full=%d) 0-bit-diff fail at %zu: got 0x%04x ref 0x%04x",
+                                  tag, seg, R, int(full_layer), i, unsigned(hg[i]), unsigned(hr[i]));
+                        }
+                        return true;
+                    };
+                    if (!chk_exact(or_ref, or_got, R * kRDim, "R")) return false;
+                    if (!chk_exact(os_ref, os_got, R * kNumQHeads, "sink")) return false;
+                    if (full_layer) {
+                        if (!chk_exact(okt_ref, okt_got, R * kDynTapDim, "Kt")) return false;
+                        if (!chk_exact(ovt_ref, ovt_got, R * kDynTapDim, "Vt")) return false;
+                    }
+                }
+            }
+
+            // 2) Split-K `inproj_r_sink_wmma` at R = 16, 64 (`!exact_rows`, local & full layers)
+            for (uint32_t R : {16u, 64u}) {
+                for (bool full_layer : {false, true}) {
+                    InProjDispatch ip{};
+                    ip.x_q = d_xq.view(); ip.x_k = d_xk.view(); ip.x_v = d_xv.view();
+                    ip.w_r = q_wr; ip.w_sink = q_ws; ip.w_kv_taps = q_wt;
+                    ip.num_rows = R; ip.is_full_layer = full_layer; ip.split_sensitive = true;
+
+                    ip.out_r = or_ref.view(); ip.out_sink = os_ref.view();
+                    ip.out_k_taps = okt_ref.view(); ip.out_v_taps = ovt_ref.view();
+                    ip.exact_rows = true;
+                    disp.launch_in_proj(s, ip);
+
+                    ip.out_r = or_got.view(); ip.out_sink = os_got.view();
+                    ip.out_k_taps = okt_got.view(); ip.out_v_taps = ovt_got.view();
+                    ip.exact_rows = false;
+                    disp.launch_in_proj(s, ip);
+                    CHECK_STATUS(s.synchronize(), "p6b wmma sync");
+
+                    auto chk_close = [&](const DeviceBuffer& br, const DeviceBuffer& bg, size_t cnt, const char* seg) -> bool {
+                        std::vector<uint16_t> hr, hg;
+                        CHECK_STATUS(download_vec(s, br.view(), cnt, &hr), seg);
+                        CHECK_STATUS(download_vec(s, bg.view(), cnt, &hg), seg);
+                        for (size_t i = 0; i < cnt; ++i) {
+                            CHECK(bf16_close(hg[i], double(bf2f_cpu(hr[i])), 4e-2, 2e-2),
+                                  "%s Split-K inproj_r_sink_wmma %s (R=%u full=%d) fail at %zu: got %g ref %g",
+                                  tag, seg, R, int(full_layer), i, double(bf2f_cpu(hg[i])), double(bf2f_cpu(hr[i])));
+                        }
+                        return true;
+                    };
+                    if (!chk_close(or_ref, or_got, R * kRDim, "R")) return false;
+                    if (!chk_close(os_ref, os_got, R * kNumQHeads, "sink")) return false;
+                    if (full_layer) {
+                        if (!chk_close(okt_ref, okt_got, R * kDynTapDim, "Kt")) return false;
+                        if (!chk_close(ovt_ref, ovt_got, R * kDynTapDim, "Vt")) return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        // BF16 & P12
+        {
+            std::vector<uint16_t> h_wr = random_bf16(rng, kRDim * D, -0.25f, 0.25f);
+            std::vector<uint16_t> h_ws = random_bf16(rng, kNumQHeads * D, -0.25f, 0.25f);
+            std::vector<uint16_t> h_wt = random_bf16(rng, 64u * D, -0.25f, 0.25f);
+            DeviceBuffer d_wr, d_ws, d_wt;
+            CHECK_STATUS(upload_vec(dev, s, h_wr, &d_wr), "p6b bf wr");
+            CHECK_STATUS(upload_vec(dev, s, h_ws, &d_ws), "p6b bf ws");
+            CHECK_STATUS(upload_vec(dev, s, h_wt, &d_wt), "p6b bf wt");
+            QuantWeightView q_wr{}, q_ws{}, q_wt{};
+            q_wr.data = d_wr.view(); q_wr.quant_kind = QuantKind::None; q_wr.rows = kRDim; q_wr.cols = D;
+            q_ws.data = d_ws.view(); q_ws.quant_kind = QuantKind::None; q_ws.rows = kNumQHeads; q_ws.cols = D;
+            q_wt.data = d_wt.view(); q_wt.quant_kind = QuantKind::None; q_wt.rows = 64u; q_wt.cols = D;
+            if (!test_aux_and_rsink(q_wr, q_ws, q_wt, "P6-BF16")) return false;
+
+            P12HostPacked pk_r = pack_p12_cpu(h_wr, kRDim, D);
+            P12HostPacked pk_s = pack_p12_cpu(h_ws, kNumQHeads, D);
+            P12HostPacked pk_t = pack_p12_cpu(h_wt, 64u, D);
+            DeviceBuffer d_rc, d_ra, d_sc, d_sa, d_tc, d_ta;
+            CHECK_STATUS(upload_vec(dev, s, pk_r.codes, &d_rc), "p6b p12 rc");
+            CHECK_STATUS(upload_vec(dev, s, pk_r.aux, &d_ra), "p6b p12 ra");
+            CHECK_STATUS(upload_vec(dev, s, pk_s.codes, &d_sc), "p6b p12 sc");
+            CHECK_STATUS(upload_vec(dev, s, pk_s.aux, &d_sa), "p6b p12 sa");
+            CHECK_STATUS(upload_vec(dev, s, pk_t.codes, &d_tc), "p6b p12 tc");
+            CHECK_STATUS(upload_vec(dev, s, pk_t.aux, &d_ta), "p6b p12 ta");
+            q_wr.data = d_rc.view(); q_wr.scales = d_ra.view(); q_wr.quant_kind = QuantKind::P12_Lossless;
+            q_ws.data = d_sc.view(); q_ws.scales = d_sa.view(); q_ws.quant_kind = QuantKind::P12_Lossless;
+            q_wt.data = d_tc.view(); q_wt.scales = d_ta.view(); q_wt.quant_kind = QuantKind::P12_Lossless;
+            if (!test_aux_and_rsink(q_wr, q_ws, q_wt, "P6-P12")) return false;
+        }
+        // FP8_PerRow (per-row scales AND scalar scale!)
+        {
+            std::uniform_int_distribution<int> fp8_d(0, 92);
+            std::vector<uint8_t> h_wr(kRDim * D), h_ws(kNumQHeads * D), h_wt(64u * D);
+            for (uint8_t& b : h_wr) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+            for (uint8_t& b : h_ws) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+            for (uint8_t& b : h_wt) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+            std::vector<float> h_sr(kRDim), h_ss(kNumQHeads), h_st(64u), h_sc1 = {0.013f};
+            for (uint32_t i = 0; i < kRDim; ++i) h_sr[i] = 0.008f + 0.00002f * float(i);
+            for (uint32_t i = 0; i < kNumQHeads; ++i) h_ss[i] = 0.010f + 0.0002f * float(i);
+            for (uint32_t i = 0; i < 64u; ++i) h_st[i] = 0.009f + 0.0001f * float(i);
+
+            DeviceBuffer d_wr, d_ws, d_wt, d_sr, d_ss, d_st, d_sc1;
+            CHECK_STATUS(upload_vec(dev, s, h_wr, &d_wr), "p6b fp8 wr");
+            CHECK_STATUS(upload_vec(dev, s, h_ws, &d_ws), "p6b fp8 ws");
+            CHECK_STATUS(upload_vec(dev, s, h_wt, &d_wt), "p6b fp8 wt");
+            CHECK_STATUS(upload_vec(dev, s, h_sr, &d_sr), "p6b fp8 sr");
+            CHECK_STATUS(upload_vec(dev, s, h_ss, &d_ss), "p6b fp8 ss");
+            CHECK_STATUS(upload_vec(dev, s, h_st, &d_st), "p6b fp8 st");
+            CHECK_STATUS(upload_vec(dev, s, h_sc1, &d_sc1), "p6b fp8 sc1");
+
+            QuantWeightView q_wr{}, q_ws{}, q_wt{};
+            q_wr.data = d_wr.view(); q_wr.scales = d_sr.view(); q_wr.quant_kind = QuantKind::FP8_PerRow; q_wr.rows = kRDim; q_wr.cols = D;
+            q_ws.data = d_ws.view(); q_ws.scales = d_ss.view(); q_ws.quant_kind = QuantKind::FP8_PerRow; q_ws.rows = kNumQHeads; q_ws.cols = D;
+            q_wt.data = d_wt.view(); q_wt.scales = d_st.view(); q_wt.quant_kind = QuantKind::FP8_PerRow; q_wt.rows = 64u; q_wt.cols = D;
+            if (!test_aux_and_rsink(q_wr, q_ws, q_wt, "P6-FP8-PerRow")) return false;
+
+            q_wr.scales = d_sc1.view(0, sizeof(float));
+            q_ws.scales = d_sc1.view(0, sizeof(float));
+            q_wt.scales = d_sc1.view(0, sizeof(float));
+            if (!test_aux_and_rsink(q_wr, q_ws, q_wt, "P6-FP8-Scalar")) return false;
+        }
+        // NVFP4 (per-row amax AND scalar amax!)
+        {
+            std::uniform_int_distribution<int> nib_d(0, 15), nv_sc(12, 48);
+            std::vector<uint8_t> h_wr(kRDim * (D / 2u)), h_sr(kRDim * (D / 16u));
+            std::vector<uint8_t> h_ws(kNumQHeads * (D / 2u)), h_ss(kNumQHeads * (D / 16u));
+            std::vector<uint8_t> h_wt(64u * (D / 2u)), h_st(64u * (D / 16u));
+            for (uint8_t& b : h_wr) b = static_cast<uint8_t>(nib_d(rng) | (nib_d(rng) << 4));
+            for (uint8_t& b : h_sr) b = static_cast<uint8_t>(nv_sc(rng));
+            for (uint8_t& b : h_ws) b = static_cast<uint8_t>(nib_d(rng) | (nib_d(rng) << 4));
+            for (uint8_t& b : h_ss) b = static_cast<uint8_t>(nv_sc(rng));
+            for (uint8_t& b : h_wt) b = static_cast<uint8_t>(nib_d(rng) | (nib_d(rng) << 4));
+            for (uint8_t& b : h_st) b = static_cast<uint8_t>(nv_sc(rng));
+            std::vector<float> h_ar(kRDim), h_as(kNumQHeads), h_at(64u), h_a1 = {3.5f};
+            for (uint32_t i = 0; i < kRDim; ++i) h_ar[i] = 2.5f + 0.005f * float(i);
+            for (uint32_t i = 0; i < kNumQHeads; ++i) h_as[i] = 2.75f + 0.05f * float(i);
+            for (uint32_t i = 0; i < 64u; ++i) h_at[i] = 2.6f + 0.02f * float(i);
+
+            DeviceBuffer d_wr, d_sr, d_ar, d_ws, d_ss, d_as, d_wt, d_st, d_at, d_a1;
+            CHECK_STATUS(upload_vec(dev, s, h_wr, &d_wr), "p6b nv wr");
+            CHECK_STATUS(upload_vec(dev, s, h_sr, &d_sr), "p6b nv sr");
+            CHECK_STATUS(upload_vec(dev, s, h_ar, &d_ar), "p6b nv ar");
+            CHECK_STATUS(upload_vec(dev, s, h_ws, &d_ws), "p6b nv ws");
+            CHECK_STATUS(upload_vec(dev, s, h_ss, &d_ss), "p6b nv ss");
+            CHECK_STATUS(upload_vec(dev, s, h_as, &d_as), "p6b nv as");
+            CHECK_STATUS(upload_vec(dev, s, h_wt, &d_wt), "p6b nv wt");
+            CHECK_STATUS(upload_vec(dev, s, h_st, &d_st), "p6b nv st");
+            CHECK_STATUS(upload_vec(dev, s, h_at, &d_at), "p6b nv at");
+            CHECK_STATUS(upload_vec(dev, s, h_a1, &d_a1), "p6b nv a1");
+
+            QuantWeightView q_wr{}, q_ws{}, q_wt{};
+            q_wr.data = d_wr.view(); q_wr.scales = d_sr.view(); q_wr.amax = d_ar.view();
+            q_wr.quant_kind = QuantKind::NVFP4_AWQ_GPTQ; q_wr.rows = kRDim; q_wr.cols = D; q_wr.group_size = 16; q_wr.outer_denom = kNvfp4OuterDenom;
+            q_ws.data = d_ws.view(); q_ws.scales = d_ss.view(); q_ws.amax = d_as.view();
+            q_ws.quant_kind = QuantKind::NVFP4_AWQ_GPTQ; q_ws.rows = kNumQHeads; q_ws.cols = D; q_ws.group_size = 16; q_ws.outer_denom = kNvfp4OuterDenom;
+            q_wt.data = d_wt.view(); q_wt.scales = d_st.view(); q_wt.amax = d_at.view();
+            q_wt.quant_kind = QuantKind::NVFP4_AWQ_GPTQ; q_wt.rows = 64u; q_wt.cols = D; q_wt.group_size = 16; q_wt.outer_denom = kNvfp4OuterDenom;
+            if (!test_aux_and_rsink(q_wr, q_ws, q_wt, "P6-NVFP4-PerRow")) return false;
+
+            q_wr.amax = d_a1.view(0, sizeof(float));
+            q_ws.amax = d_a1.view(0, sizeof(float));
+            q_wt.amax = d_a1.view(0, sizeof(float));
+            if (!test_aux_and_rsink(q_wr, q_ws, q_wt, "P6-NVFP4-Scalar")) return false;
+        }
+    }
+
+    // 12c. Direct BF16-Scaled `hipBLASLt` Prefill Parity (`T = 128`, `exact_rows = false`):
+    //      Tests folded scales in `dequant_*_to_bf16` + `blas.gemm_bf16_to_bf16` on `turbo-v5`-style
+    //      split-sensitive `in_proj` (NVFP4 subtensor4 `w_main` + FP8 `w_r`/`w_sink`/`w_kv_taps`),
+    //      `wo_proj` (FP8 scalar & per-row, NVFP4 per-row, `fuse_gate=true`), and `HIP_R_32F` `lm_head`!
+    {
+        const uint32_t T = 128u, D = kHiddenSize, V_sub = 256u;
+        std::vector<uint16_t> h_xq = random_bf16(rng, T * D, -0.35f, 0.35f);
+        std::vector<uint16_t> h_xk = random_bf16(rng, T * D, -0.35f, 0.35f);
+        std::vector<uint16_t> h_xv = random_bf16(rng, T * D, -0.35f, 0.35f);
+        std::vector<uint16_t> h_ao = random_bf16(rng, T * kQDim, -0.35f, 0.35f);
+        std::vector<uint16_t> h_ag = random_bf16(rng, T * kQDim, -0.8f, 0.8f);
+        DeviceBuffer d_xq, d_xk, d_xv, d_ao, d_ag;
+        CHECK_STATUS(upload_vec(dev, s, h_xq, &d_xq), "p6c up xq");
+        CHECK_STATUS(upload_vec(dev, s, h_xk, &d_xk), "p6c up xk");
+        CHECK_STATUS(upload_vec(dev, s, h_xv, &d_xv), "p6c up xv");
+        CHECK_STATUS(upload_vec(dev, s, h_ao, &d_ao), "p6c up ao");
+        CHECK_STATUS(upload_vec(dev, s, h_ag, &d_ag), "p6c up ag");
+
+        std::uniform_int_distribution<int> nib_d(0, 15), nv_sc(12, 48), fp8_d(0, 92);
+        std::vector<uint8_t> h_wm(static_cast<size_t>(kInProjMainRows) * (D / 2u));
+        std::vector<uint8_t> h_sm(static_cast<size_t>(kInProjMainRows) * (D / 16u));
+        std::vector<float>   h_am = {3.25f, 4.125f, 2.75f, 3.875f}; // 4 distinct subtensor amaxes!
+        for (uint8_t& b : h_wm) b = static_cast<uint8_t>(nib_d(rng) | (nib_d(rng) << 4));
+        for (uint8_t& b : h_sm) b = static_cast<uint8_t>(nv_sc(rng));
+
+        std::vector<uint8_t> h_wr(kRDim * D), h_ws(kNumQHeads * D), h_wt(64u * D);
+        std::vector<float>   h_sr(kRDim), h_ss(kNumQHeads), h_st(64u);
+        for (uint8_t& b : h_wr) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+        for (uint8_t& b : h_ws) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+        for (uint8_t& b : h_wt) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+        for (uint32_t i = 0; i < kRDim; ++i) h_sr[i] = 0.008f + 0.00003f * float(i);
+        for (uint32_t i = 0; i < kNumQHeads; ++i) h_ss[i] = 0.011f + 0.0002f * float(i);
+        for (uint32_t i = 0; i < 64u; ++i) h_st[i] = 0.009f + 0.0001f * float(i);
+
+        std::vector<uint8_t> h_wo(static_cast<size_t>(D) * kQDim);
+        std::vector<float>   h_so(D);
+        for (uint8_t& b : h_wo) b = static_cast<uint8_t>(fp8_d(rng) | ((rng() & 1u) ? 0x80u : 0u));
+        for (uint32_t i = 0; i < D; ++i) h_so[i] = 0.009f + 0.000004f * float(i);
+
+        std::vector<uint8_t> h_lm_nv(static_cast<size_t>(V_sub) * (D / 2u));
+        std::vector<uint8_t> h_lm_sn(static_cast<size_t>(V_sub) * (D / 16u));
+        std::vector<float>   h_lm_am(V_sub);
+        for (uint8_t& b : h_lm_nv) b = static_cast<uint8_t>(nib_d(rng) | (nib_d(rng) << 4));
+        for (uint8_t& b : h_lm_sn) b = static_cast<uint8_t>(nv_sc(rng));
+        for (uint32_t i = 0; i < V_sub; ++i) h_lm_am[i] = 2.5f + 0.01f * float(i);
+
+        DeviceBuffer d_wm, d_sm, d_am, d_wr, d_sr, d_ws, d_ss, d_wt, d_st, d_wo, d_so, d_lmw, d_lms, d_lma;
+        CHECK_STATUS(upload_vec(dev, s, h_wm, &d_wm), "p6c wm");
+        CHECK_STATUS(upload_vec(dev, s, h_sm, &d_sm), "p6c sm");
+        CHECK_STATUS(upload_vec(dev, s, h_am, &d_am), "p6c am");
+        CHECK_STATUS(upload_vec(dev, s, h_wr, &d_wr), "p6c wr");
+        CHECK_STATUS(upload_vec(dev, s, h_sr, &d_sr), "p6c sr");
+        CHECK_STATUS(upload_vec(dev, s, h_ws, &d_ws), "p6c ws");
+        CHECK_STATUS(upload_vec(dev, s, h_ss, &d_ss), "p6c ss");
+        CHECK_STATUS(upload_vec(dev, s, h_wt, &d_wt), "p6c wt");
+        CHECK_STATUS(upload_vec(dev, s, h_st, &d_st), "p6c st");
+        CHECK_STATUS(upload_vec(dev, s, h_wo, &d_wo), "p6c wo");
+        CHECK_STATUS(upload_vec(dev, s, h_so, &d_so), "p6c so");
+        CHECK_STATUS(upload_vec(dev, s, h_lm_nv, &d_lmw), "p6c lmw");
+        CHECK_STATUS(upload_vec(dev, s, h_lm_sn, &d_lms), "p6c lms");
+        CHECK_STATUS(upload_vec(dev, s, h_lm_am, &d_lma), "p6c lma");
+
+        QuantWeightView q_wm{}, q_wr{}, q_ws{}, q_wt{}, q_wo{}, q_lm{};
+        q_wm.data = d_wm.view(); q_wm.scales = d_sm.view(); q_wm.amax = d_am.view();
+        q_wm.quant_kind = QuantKind::NVFP4_AWQ_GPTQ; q_wm.rows = kInProjMainRows; q_wm.cols = D; q_wm.group_size = 16; q_wm.outer_denom = kNvfp4OuterDenom;
+        q_wr.data = d_wr.view(); q_wr.scales = d_sr.view(); q_wr.quant_kind = QuantKind::FP8_PerRow; q_wr.rows = kRDim; q_wr.cols = D;
+        q_ws.data = d_ws.view(); q_ws.scales = d_ss.view(); q_ws.quant_kind = QuantKind::FP8_PerRow; q_ws.rows = kNumQHeads; q_ws.cols = D;
+        q_wt.data = d_wt.view(); q_wt.scales = d_st.view(); q_wt.quant_kind = QuantKind::FP8_PerRow; q_wt.rows = 64u; q_wt.cols = D;
+        q_wo.data = d_wo.view(); q_wo.scales = d_so.view(); q_wo.quant_kind = QuantKind::FP8_PerRow; q_wo.rows = D; q_wo.cols = kQDim;
+        q_lm.data = d_lmw.view(); q_lm.scales = d_lms.view(); q_lm.amax = d_lma.view();
+        q_lm.quant_kind = QuantKind::NVFP4_G16; q_lm.rows = V_sub; q_lm.cols = D; q_lm.group_size = 16; q_lm.outer_denom = kNvfp4OuterDenom;
+
+        DeviceBuffer oq_r, or_r, og_r, os_r, ok_r, ov_r, okt_r, ovt_r, owo_r, olm_r;
+        DeviceBuffer oq_g, or_g, og_g, os_g, ok_g, ov_g, okt_g, ovt_g, owo_g, olm_g;
+        auto alloc_prefill = [&](DeviceBuffer& q, DeviceBuffer& r, DeviceBuffer& g, DeviceBuffer& sn,
+                                 DeviceBuffer& k, DeviceBuffer& v, DeviceBuffer& kt, DeviceBuffer& vt,
+                                 DeviceBuffer& wo, DeviceBuffer& lm) -> Status {
+            Status st = dev.alloc_device(T * kQDim * 2ULL, &q); if (!st.ok()) return st;
+            st = dev.alloc_device(T * kRDim * 2ULL, &r); if (!st.ok()) return st;
+            st = dev.alloc_device(T * kQDim * 2ULL, &g); if (!st.ok()) return st;
+            st = dev.alloc_device(T * kNumQHeads * 2ULL, &sn); if (!st.ok()) return st;
+            st = dev.alloc_device(T * kKVDim * 2ULL, &k); if (!st.ok()) return st;
+            st = dev.alloc_device(T * kKVDim * 2ULL, &v); if (!st.ok()) return st;
+            st = dev.alloc_device(T * kDynTapDim * 2ULL, &kt); if (!st.ok()) return st;
+            st = dev.alloc_device(T * kDynTapDim * 2ULL, &vt); if (!st.ok()) return st;
+            st = dev.alloc_device(T * D * 2ULL, &wo); if (!st.ok()) return st;
+            return dev.alloc_device(static_cast<uint64_t>(T) * V_sub * sizeof(float), &lm);
+        };
+        CHECK_STATUS(alloc_prefill(oq_r, or_r, og_r, os_r, ok_r, ov_r, okt_r, ovt_r, owo_r, olm_r), "p6c alloc ref");
+        CHECK_STATUS(alloc_prefill(oq_g, or_g, og_g, os_g, ok_g, ov_g, okt_g, ovt_g, owo_g, olm_g), "p6c alloc got");
+
+        InProjDispatch ip{};
+        ip.x_q = d_xq.view(); ip.x_k = d_xk.view(); ip.x_v = d_xv.view();
+        ip.w_main = q_wm; ip.w_r = q_wr; ip.w_sink = q_ws; ip.w_kv_taps = q_wt;
+        ip.num_rows = T; ip.is_full_layer = true; ip.split_sensitive = true;
+
+        ip.out_q = oq_r.view(); ip.out_r = or_r.view(); ip.out_gate = og_r.view(); ip.out_sink = os_r.view();
+        ip.out_k = ok_r.view(); ip.out_v = ov_r.view(); ip.out_k_taps = okt_r.view(); ip.out_v_taps = ovt_r.view();
+        ip.exact_rows = true;
+        disp.launch_in_proj(s, ip);
+
+        ip.out_q = oq_g.view(); ip.out_r = or_g.view(); ip.out_gate = og_g.view(); ip.out_sink = os_g.view();
+        ip.out_k = ok_g.view(); ip.out_v = ov_g.view(); ip.out_k_taps = okt_g.view(); ip.out_v_taps = ovt_g.view();
+        ip.exact_rows = false;
+        disp.launch_in_proj(s, ip);
+
+        WoProjDispatch wp{};
+        wp.attn_out = d_ao.view(); wp.gate = d_ag.view(); wp.w_o = q_wo;
+        wp.num_rows = T; wp.fuse_gate = true;
+        wp.out_proj = owo_r.view(); wp.exact_rows = true;
+        disp.launch_wo_proj(s, wp);
+        wp.out_proj = owo_g.view(); wp.exact_rows = false;
+        disp.launch_wo_proj(s, wp);
+
+        LmHeadFullDispatch lp{};
+        lp.hidden = d_xq.view(); lp.unembed = q_lm; lp.num_rows = T;
+        lp.out_logits = olm_r.view(); lp.exact_rows = true;
+        disp.launch_lm_head_full(s, lp);
+        lp.out_logits = olm_g.view(); lp.exact_rows = false;
+        disp.launch_lm_head_full(s, lp);
+        CHECK_STATUS(s.synchronize(), "p6c sync");
+
+        auto cmp_bf = [&](const DeviceBuffer& br, const DeviceBuffer& bg, size_t cnt, const char* tag) -> bool {
+            std::vector<uint16_t> hr, hg;
+            CHECK_STATUS(download_vec(s, br.view(), cnt, &hr), tag);
+            CHECK_STATUS(download_vec(s, bg.view(), cnt, &hg), tag);
+            for (size_t i = 0; i < cnt; ++i) {
+                CHECK(bf16_close(hg[i], double(bf2f_cpu(hr[i])), 4e-2, 2e-2),
+                      "P6 BF16-scaled hipBLASLt %s mismatch (T=%u idx=%zu): got %g ref %g",
+                      tag, T, i, double(bf2f_cpu(hg[i])), double(bf2f_cpu(hr[i])));
+            }
+            return true;
+        };
+        if (!cmp_bf(oq_r, oq_g, T * kQDim, "Q-sub4")) return false;
+        if (!cmp_bf(og_r, og_g, T * kQDim, "Gate-sub4")) return false;
+        if (!cmp_bf(ok_r, ok_g, T * kKVDim, "K-sub4")) return false;
+        if (!cmp_bf(ov_r, ov_g, T * kKVDim, "V-sub4")) return false;
+        if (!cmp_bf(or_r, or_g, T * kRDim, "R-fp8")) return false;
+        if (!cmp_bf(os_r, os_g, T * kNumQHeads, "sink-fp8")) return false;
+        if (!cmp_bf(okt_r, okt_g, T * kDynTapDim, "Kt-fp8")) return false;
+        if (!cmp_bf(ovt_r, ovt_g, T * kDynTapDim, "Vt-fp8")) return false;
+        if (!cmp_bf(owo_r, owo_g, T * D, "wo_proj-fp8")) return false;
+
+        std::vector<float> lmr, lmg;
+        CHECK_STATUS(download_vec(s, olm_r.view(), static_cast<size_t>(T) * V_sub, &lmr), "p6c dl lm r");
+        CHECK_STATUS(download_vec(s, olm_g.view(), static_cast<size_t>(T) * V_sub, &lmg), "p6c dl lm g");
+        for (size_t i = 0; i < lmr.size(); ++i) {
+            CHECK(f32_close(lmg[i], double(lmr[i]), 4e-2, 2e-2),
+                  "P6 lm_head F32 hipBLASLt mismatch (T=%u idx=%zu): got %g ref %g",
+                  T, i, double(lmg[i]), double(lmr[i]));
+        }
+    }
+
+    std::printf("  PASS\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2851,6 +3421,7 @@ int main() {
     ok &= test_phase4_batched_decode_wmma(*dev, s, disp);
     ok &= test_phase4_single_pass_t2048_moe(*dev, s, disp);
     ok &= test_phase5_coalesced_wmma_t4224_and_graph(*dev, s, disp);
+    ok &= test_phase6_union64_bf16_scaled_rsink_and_aux(*dev, s, disp);
 
     if (!ok || g_failures > 0) {
         std::fprintf(stderr, "\n[FAILED] G0 Dense & MoE suite completed with %d failure(s).\n", g_failures);

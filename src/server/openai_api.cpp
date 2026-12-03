@@ -13,6 +13,7 @@
 //                           for `localeval accuracy` KL21 gate, plus standard streaming/non-streaming)
 
 #include "server_internal.hpp"
+#include "../cache/scheduler.hpp"
 #include "../tokenizer/tokenizer_internal.hpp"
 
 #include <fmt/format.h>
@@ -1084,10 +1085,12 @@ struct OpenAiApiHandler::BurstScopeGuard {
         self->last_arrival_ns_.store(now_ns, std::memory_order_release);
         self->active_generations_.fetch_add(1, std::memory_order_acq_rel);
         self->tokenizing_requests_.fetch_add(1, std::memory_order_acq_rel);
+        cache::global_inflight_tokenizing().fetch_add(1u, std::memory_order_acq_rel);
     }
     void finish_tokenizing_and_coalesce() noexcept {
         if (!still_tokenizing) return;
         still_tokenizing = false;
+        cache::global_inflight_tokenizing().fetch_sub(1u, std::memory_order_acq_rel);
         const uint32_t rem = self->tokenizing_requests_.fetch_sub(1, std::memory_order_acq_rel) - 1u;
         if (rem == 0) {
             std::lock_guard<std::mutex> lk(self->admit_mu_);
@@ -1102,6 +1105,7 @@ struct OpenAiApiHandler::BurstScopeGuard {
     Status submit_coalesced(GenerationRequest& req, TokenCallback& cb) {
         if (still_tokenizing) {
             still_tokenizing = false;
+            cache::global_inflight_tokenizing().fetch_sub(1u, std::memory_order_acq_rel);
             self->tokenizing_requests_.fetch_sub(1, std::memory_order_acq_rel);
         }
         const auto entry_tp = Clock::now();
@@ -1110,55 +1114,56 @@ struct OpenAiApiHandler::BurstScopeGuard {
                                   .count();
         self->last_arrival_ns_.store(entry_ns, std::memory_order_release);
 
-        const uint32_t open_conns = self->active_conns_fn_ ? self->active_conns_fn_() : 0u;
-        const uint32_t act_now = self->active_generations_.load(std::memory_order_acquire);
-        const uint32_t tok_now = self->tokenizing_requests_.load(std::memory_order_acquire);
+        // Coalesce ONLY on real in-flight work: a sibling request still parsing/tokenizing on this handler,
+        // a burst batch mid-submit, or other requests already queued for a wave. Open socket counts
+        // (idle keep-alive `/metrics`, `/slots`, pooled client connections) and requests already decoding
+        // NEVER delay a solo request -> c=1 pays exactly 0 ms of coalescing wait.
+        auto has_inflight_work = [this]() noexcept {
+            return self->tokenizing_requests_.load(std::memory_order_acquire) > 0u ||
+                   cache::global_inflight_burst_submits().load(std::memory_order_acquire) > 0u;
+        };
 
-        // Zero-latency fast path for solo c=1 requests (including when 1..2 idle keep-alive
-        // monitoring sockets like `/metrics` or `/slots` remain open!). Only enter speculative
-        // burst coalescing when >= 2 generation requests are concurrently active/tokenizing OR
-        // >= 4 keep-alive sockets are open (e.g. reused c=4/c=16 benchmark connection pools).
-        if (act_now <= 1u && tok_now == 0u && open_conns < 4u) {
-            std::unique_lock<std::mutex> lk(self->admit_mu_);
-            if (self->coalesced_queue_.empty() &&
-                self->active_generations_.load(std::memory_order_acquire) <= 1u &&
-                self->tokenizing_requests_.load(std::memory_order_acquire) == 0u &&
-                (!self->active_conns_fn_ || self->active_conns_fn_() < 4u)) {
-                lk.unlock();
-                return self->engine_.submit(std::move(req), std::move(cb));
-            }
-        }
-
-        // Concurrent wave path (c >= 2): coalesce arriving requests on open sockets and submit
-        // the entire wave back-to-back under admit_mu_ so Engine::admit_requests() sees all slots at Step 0.
-        CoalescedSubmitItem item{&req, &cb, Status::Ok(), false};
         std::unique_lock<std::mutex> lk(self->admit_mu_);
+        if (self->coalesced_queue_.empty() && !has_inflight_work()) {
+            lk.unlock();
+            return self->engine_.submit(std::move(req), std::move(cb));
+        }
+        cache::global_burst_coalesce_waits().fetch_add(1u, std::memory_order_relaxed);
+
+        // Concurrent wave path: coalesce requests whose tokenization overlaps and submit the entire wave
+        // atomically under `global_inflight_burst_submits()` so `InklingEngine`'s worker loop never wakes
+        // on item 0 before items 1..N-1 are enqueued!
+        CoalescedSubmitItem item{&req, &cb, Status::Ok(), false};
         self->coalesced_queue_.push_back(&item);
         self->admit_cv_.notify_all();
 
-        const auto deadline = entry_tp + std::chrono::microseconds(2000);
+        const auto deadline = entry_tp + std::chrono::microseconds(2800);
         while (!item.submitted) {
-            const uint32_t cur_open = self->active_conns_fn_ ? self->active_conns_fn_() : 0u;
-            const uint32_t target_wave = std::min<uint32_t>(std::max<uint32_t>(cur_open, 2u), 16u);
             const uint32_t cur_tok = self->tokenizing_requests_.load(std::memory_order_acquire);
-            const uint32_t cur_act = self->active_generations_.load(std::memory_order_acquire);
-            const auto now = Clock::now();
-            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       now.time_since_epoch())
-                                       .count();
-            const int64_t last_ns = self->last_arrival_ns_.load(std::memory_order_acquire);
-            const int64_t quiet_us = (now_ns > last_ns) ? ((now_ns - last_ns) / 1000) : 0;
+            const bool wave_ready = (cur_tok == 0u) || (self->coalesced_queue_.size() >= 16u);
+            const bool timed_out  = (Clock::now() >= deadline);
 
-            const bool wave_ready = (cur_tok == 0u) && (cur_act >= target_wave);
-            const bool quiet_ready = (cur_tok == 0u) && (quiet_us >= 350);
-            const bool timed_out = (now >= deadline);
-
-            if (!self->coalesced_queue_.empty() && (wave_ready || quiet_ready || timed_out)) {
+            if (!self->coalesced_queue_.empty() && (wave_ready || timed_out)) {
                 std::vector<CoalescedSubmitItem*> batch;
                 batch.swap(self->coalesced_queue_);
                 lk.unlock();
-                for (CoalescedSubmitItem* it : batch) {
-                    it->status = self->engine_.submit(std::move(*it->req), std::move(*it->cb));
+                {
+                    struct InflightSubmitGuard {
+                        bool active = false;
+                        explicit InflightSubmitGuard(bool en) noexcept : active(en) {
+                            if (active) {
+                                cache::global_inflight_burst_submits().fetch_add(1u, std::memory_order_acq_rel);
+                            }
+                        }
+                        ~InflightSubmitGuard() {
+                            if (active) {
+                                cache::global_inflight_burst_submits().fetch_sub(1u, std::memory_order_acq_rel);
+                            }
+                        }
+                    } submit_guard(batch.size() >= 2u);
+                    for (CoalescedSubmitItem* it : batch) {
+                        it->status = self->engine_.submit(std::move(*it->req), std::move(*it->cb));
+                    }
                 }
                 lk.lock();
                 for (CoalescedSubmitItem* it : batch) {
@@ -1175,6 +1180,7 @@ struct OpenAiApiHandler::BurstScopeGuard {
     }
     ~BurstScopeGuard() {
         if (still_tokenizing) {
+            cache::global_inflight_tokenizing().fetch_sub(1u, std::memory_order_acq_rel);
             if (self->tokenizing_requests_.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
                 std::lock_guard<std::mutex> lk(self->admit_mu_);
                 self->admit_cv_.notify_all();

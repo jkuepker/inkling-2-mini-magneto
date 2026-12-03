@@ -19,6 +19,14 @@
 
 namespace magneto::cache {
 
+// Process-local atomic counters coordinating zero-solo-penalty burst coalescing between
+// HTTP handlers (`openai_api.cpp`) / batch submitters and `InklingEngine::worker_loop`.
+// Both counters are 0 on solo c=1 requests -> 0.00 ms added latency.
+std::atomic<uint32_t>& global_inflight_burst_submits() noexcept;
+std::atomic<uint32_t>& global_inflight_tokenizing() noexcept;
+// Telemetry: number of HTTP submits that entered the burst-coalescing wait path (0 for solo c=1).
+std::atomic<uint64_t>& global_burst_coalesce_waits() noexcept;
+
 enum class SeqPhase : uint8_t {
     Idle       = 0,
     Waiting    = 1,
@@ -130,6 +138,7 @@ private:
         bool              pending_snapshot           = false;
         uint32_t          decode_steps_since_prefill = 0;
         uint32_t          max_ring_offset            = 0;
+        uint32_t          prefill_skips              = 0; // whole-prompt packing skips (anti-starvation aging)
         std::vector<int32_t> generated_tokens;
         RequestMetrics    metrics{};
         std::chrono::steady_clock::time_point t_admit{};
@@ -148,6 +157,13 @@ private:
     KVCacheManager& kv_mgr_;
     HipStream&      stream_;
     uint32_t        max_chunk_rows_override_ = 0;
+
+public:
+    // A waiting prompt skipped this many times by whole-prompt packing is scheduled first next pass.
+    static constexpr uint32_t kMaxPrefillSkips = 2u;
+
+private:
+    std::vector<uint32_t>      prefill_order_; // reused per-step slot visit order (zero per-step heap churn)
 
     mutable std::mutex         mu_;
     std::vector<ActiveSlot>    slots_;

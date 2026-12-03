@@ -117,6 +117,7 @@ struct MlpMixRouteBatchedDispatch {
     uint32_t        hidden_size    = kHiddenSize;
     bool            is_block_first = false;
     bool            looped_pass    = false;
+    bool            exact_rows     = false;
 };
 
 struct NextVisitMixBatchedDispatch {
@@ -141,6 +142,7 @@ struct NextVisitMixBatchedDispatch {
     bool            next_is_looped = false;
     bool            is_final_visit = false;
     bool            export_tap     = false;
+    bool            exact_rows     = false;
 };
 
 // Extended kernel registry interface adding standalone `embed_norm`, `rmsnorm`, batched multi-slot
@@ -425,7 +427,11 @@ public:
     // Adaptive uniform draft length K for batched multi-slot DFlash2:
     //   B = 2..4 (`R <= 16` zero-waste SIMT union): B=2->K=5, B=3->K=4, B=4->K=3
     //   B = 5..16 (opt-in via MAGNETO_BATCH_DFLASH_MAX_B): B=5..8->K=5, B=9..12->K=4, B=13..16->K=3
+    //   Honors optional `MAGNETO_BATCH_DFLASH_K` env override (`1..kDFlashMaxDraft`) for A/B sweeps.
     static uint32_t choose_batch_dflash_k(uint32_t batch_size, uint32_t max_k_cap) noexcept;
+
+    // Optional env override `MAGNETO_BATCH_DFLASH_K` (`0` = adaptive default, `1..7` = fixed K override).
+    static uint32_t resolve_batch_dflash_k_override() noexcept;
 
     // Max active batch size `B` routed to batched DFlash2 (`MAGNETO_BATCH_DFLASH_MAX_B`, default 1:
     // 0 or 1 routes all B >= 2 to plain HipGraph `run_decode_batch`; set 4/8/16 to opt into batched DFlash2).
@@ -433,6 +439,11 @@ public:
 
     // Pre-allocates all activation views in `arena_` and small pinned staging rings in `device_`.
     Status init();
+
+    // Pre-warm `HipGraphCache` entries for `slot0` (`Decode` R=1 + optional `VerifyChain` R=2..8
+    // across Split-K buckets) WITHOUT incrementing cache misses or executing GPU kernels.
+    // Controlled by `MAGNETO_PREWARM_GRAPHS` (default on; set `0` to skip). Returns graphs captured.
+    uint32_t prewarm_decode_graphs(SequenceKVState& slot0, bool prewarm_verify);
 
     // Attach an initialized QAT `DFlash2Drafter` (precomputes `mask_embed` with `embed_norm`).
     Status attach_dflash(DFlash2Drafter* dflash);
@@ -444,6 +455,11 @@ public:
                               uint32_t num_commit,
                               uint32_t tap_row_offset = 0u,
                               ForwardTraceStats* out_trace = nullptr);
+
+    // Batched multi-slot target tap ingest (`DFlash2Drafter::ingest_batch`) reading directly from
+    // `tap_bufs_[0..3]` at arbitrary per-slot `tap_row_offset` (ZERO D2D copies, shared WMMA chunks!).
+    Status ingest_dflash_taps_batch(const std::vector<PendingDFlashIngest>& items,
+                                    ForwardTraceStats* out_trace = nullptr);
 
     // Launch exact 48-visit forward pass for `tokens[0..num_tokens-1]` starting at `pos0`.
     // When `step_params_override` is valid (HIP Graph capture / fixed-address decode), skips
@@ -487,10 +503,12 @@ public:
     //      Shares ALL 48 visits of `embed_norm`, `AttnRes`, `LoopBlend`, `in_proj`, `wo_proj`,
     //      `router`, `MoE`, and final-chunk `lm_head` across all `N` prompts in ONE weight read,
     //      while executing per-request causal `sconv` & `launch_attn_prefill_packed` cleanly.
+    //      When `skip_dflash_taps == true`, skips all 4 tap D2D copies & deferred DFlash2 entries.
     Status run_prefill_packed(const std::vector<PackedPrefillItem>& items,
                               PackedPrefillOutcome* out_outcome,
                               ForwardTraceStats* out_trace = nullptr,
-                              bool defer_dflash_ingest = false);
+                              bool defer_dflash_ingest = false,
+                              bool skip_dflash_taps = false);
 
     // Convenience full chunked prefill loop from `start_pos` to `total_len`.
     Status run_chunked_prefill(SequenceKVState& slot,
@@ -809,6 +827,29 @@ private:
     PinnedBuffer pinned_plp_ids_;       // max_plp_rows * 65 * sizeof(int32_t)
     PinnedBuffer pinned_plp_logprobs_;  // max_plp_rows * 65 * sizeof(float)
     PinnedBuffer pinned_plp_ranks_;     // max_plp_rows * 65 * sizeof(int32_t)
+};
+
+// Phase 6 Adaptive Batched DFlash2 Break-Even Gate (B >= 2):
+// Tracks an EMA of mean emitted tokens/step across batched DFlash2 steps (~4-step window).
+// If `accept_len` drops below the empirical break-even threshold for `batch_size`, cleanly skips
+// drafting for `kCooldownSteps` plain decode steps (keeping taps synced) and then probes again.
+struct BatchDFlashGate {
+    float    ema_accept_len  = 2.5f;
+    uint32_t active_steps    = 0u;
+    uint32_t cooldown_rem    = 0u;
+    uint32_t probe_rem       = 0u;
+    uint32_t last_batch_size = 0u;
+
+    static constexpr uint32_t kMinWarmupSteps = 4u;
+    static constexpr uint32_t kCooldownSteps  = 8u;
+    static constexpr uint32_t kProbeSteps     = 2u;
+
+    static float break_even_threshold(uint32_t batch_size) noexcept;
+    static bool  resolve_auto_enabled(uint32_t batch_dflash_max_b) noexcept;
+
+    bool should_draft(uint32_t batch_size) noexcept;
+    void record_step(uint32_t batch_size, float mean_emitted_per_slot) noexcept;
+    void reset() noexcept;
 };
 
 } // namespace magneto

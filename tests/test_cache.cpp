@@ -1543,6 +1543,253 @@ void test_phase5_even_chunking_packing_and_deferred_snapshot() {
     std::printf("  -> PASS\n");
 }
 
+void test_phase6_burst_packing_and_no_splinter() {
+    std::printf("[TEST 10] Phase 6 whole-prompt burst packing (16x1035 -> 4x4140, DP=2 8x1035 -> 2x4140, zero tiny-tail splinter)...\n");
+
+    // 10a. 16 x 1035 with busy_chunk=2048 & max_chunk_rows=4224:
+    //      Even after Batch 1 (4 x 1035) enters Decoding (is_busy=true), remaining 12 prompts MUST
+    //      pack into EXACTLY 3 more clean passes of 4 x 1035 = 4140 (4 passes total, ZERO 2048 fracturing
+    //      and ZERO 1013+22 prompt splintering!).
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs        = 16;
+        cfg.max_model_len       = 8192;
+        cfg.prefill_chunk       = 2048;
+        cfg.busy_chunk          = 2048;
+        cfg.enable_prefix_cache = false;
+
+        CpuMockHipStream      stream;
+        CpuMockKVCacheManager kv_mgr(cfg.max_num_seqs);
+        ContinuousBatchScheduler sched(cfg, kv_mgr, stream);
+        sched.set_max_chunk_rows(4224u);
+
+        auto enqueue_prompt = [&](uint64_t id, uint32_t len) {
+            GenerationRequest r{};
+            r.request_id = id;
+            r.prompt_tokens.assign(len, static_cast<int32_t>(100 + (id % 50)));
+            r.sampling.max_tokens = 16;
+            TEST_ASSERT(sched.enqueue(std::move(r), [](const TokenStreamEvent&) {}).ok(), "enqueue burst prompt");
+        };
+
+        // Wave 1: 4 x 1035 arrive first -> Pass 1 (4 x 1035 = 4140) -> enter Decoding
+        for (uint32_t i = 0u; i < 4u; ++i) enqueue_prompt(1000u + i, 1035u);
+        SchedulerStepPlan plan;
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule pass 1");
+        TEST_ASSERT(plan.decode_tasks.empty() && plan.prefill_tasks.size() == 4u, "pass 1 has 4 whole prompts");
+        for (const auto& pt : plan.prefill_tasks) {
+            TEST_ASSERT(pt.chunk_tokens == 1035u && pt.is_final_chunk, "pass 1 whole 1035");
+            TEST_ASSERT(sched.complete_prefill_chunk(pt.slot_id, pt.chunk_tokens, /*first_tok=*/77).ok(),
+                        "complete pass 1");
+            TEST_ASSERT(pt.kv_slot->seq_len == 1035u, "expected_kv_len == P after first token");
+        }
+
+        // Wave 2: remaining 12 x 1035 arrive while Batch 1 is Decoding (is_busy == true!)
+        for (uint32_t i = 4u; i < 16u; ++i) enqueue_prompt(1000u + i, 1035u);
+
+        for (uint32_t pass = 2u; pass <= 4u; ++pass) {
+            TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule busy packed pass");
+            TEST_ASSERT(plan.decode_tasks.size() == (pass - 1u) * 4u, "decoding peer count matches");
+            TEST_ASSERT(plan.prefill_tasks.size() == 4u, "busy burst must pack 4 whole 1035 prompts per pass");
+            uint32_t pass_toks = 0u;
+            for (const auto& pt : plan.prefill_tasks) {
+                TEST_ASSERT(pt.chunk_start == 0u && pt.chunk_tokens == 1035u && pt.is_final_chunk,
+                            "ZERO prompt splintering (never 1013+22!)");
+                pass_toks += pt.chunk_tokens;
+                TEST_ASSERT(sched.complete_prefill_chunk(pt.slot_id, pt.chunk_tokens, /*first_tok=*/88).ok(),
+                            "complete busy packed pass");
+                TEST_ASSERT(pt.kv_slot->seq_len == 1035u, "expected_kv_len == P preserved");
+            }
+            TEST_ASSERT(pass_toks == 4140u, "each packed pass must be exact 4 x 1035 = 4140");
+        }
+
+        // Step 5: all 16 slots are now Decoding, 0 prefill tasks left!
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule all-16 decode");
+        TEST_ASSERT(plan.prefill_tasks.empty() && plan.decode_tasks.size() == 16u,
+                    "all 16 slots decoding after exactly 4 clean passes");
+    }
+
+    // 10b. DP=2 c=16 per-card (8 x 1035) packs into EXACTLY 2 passes of 4140 even across busy boundary,
+    //      and c=4 solo wake recovery (1 decoding + 3 x 1035 = 3105) runs in ONE single clean pass!
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs        = 8;
+        cfg.max_model_len       = 8192;
+        cfg.prefill_chunk       = 2048;
+        cfg.busy_chunk          = 2048;
+        cfg.enable_prefix_cache = false;
+
+        CpuMockHipStream      stream;
+        CpuMockKVCacheManager kv_mgr(cfg.max_num_seqs);
+        ContinuousBatchScheduler sched(cfg, kv_mgr, stream);
+        sched.set_max_chunk_rows(4224u);
+
+        GenerationRequest r0{};
+        r0.request_id = 2000u;
+        r0.prompt_tokens.assign(1035u, 42);
+        r0.sampling.max_tokens = 16;
+        TEST_ASSERT(sched.enqueue(std::move(r0), [](const TokenStreamEvent&) {}).ok(), "enqueue solo r0");
+        SchedulerStepPlan plan;
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule solo r0");
+        TEST_ASSERT(plan.prefill_tasks.size() == 1u && plan.prefill_tasks[0].chunk_tokens == 1035u, "solo r0");
+        TEST_ASSERT(sched.complete_prefill_chunk(plan.prefill_tasks[0].slot_id, 1035u, 55).ok(), "finish solo r0");
+
+        // Reqs 1..3 (3 x 1035 = 3105 <= 4224) arrive while r0 is decoding -> ONE pass of 3105!
+        for (uint32_t i = 1u; i < 4u; ++i) {
+            GenerationRequest ri{};
+            ri.request_id = 2000u + i;
+            ri.prompt_tokens.assign(1035u, static_cast<int32_t>(42 + i));
+            ri.sampling.max_tokens = 16;
+            TEST_ASSERT(sched.enqueue(std::move(ri), [](const TokenStreamEvent&) {}).ok(), "enqueue r1..3");
+        }
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule r1..3 while r0 decodes");
+        TEST_ASSERT(plan.decode_tasks.size() == 1u && plan.prefill_tasks.size() == 3u,
+                    "all 3 waiting 1035 prompts pack into ONE single pass (no 2048+1057 split!)");
+        for (const auto& pt : plan.prefill_tasks) {
+            TEST_ASSERT(pt.chunk_tokens == 1035u && pt.is_final_chunk, "whole 1035 in c=4 recovery");
+            TEST_ASSERT(sched.complete_prefill_chunk(pt.slot_id, 1035u, 56).ok(), "finish r1..3");
+        }
+
+        // Remaining 4 x 1035 (DP=2 Pass 2) arrive while 4 decode -> ONE single pass of 4140!
+        for (uint32_t i = 4u; i < 8u; ++i) {
+            GenerationRequest ri{};
+            ri.request_id = 2000u + i;
+            ri.prompt_tokens.assign(1035u, static_cast<int32_t>(42 + i));
+            ri.sampling.max_tokens = 16;
+            TEST_ASSERT(sched.enqueue(std::move(ri), [](const TokenStreamEvent&) {}).ok(), "enqueue r4..7");
+        }
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule DP=2 pass 2");
+        TEST_ASSERT(plan.decode_tasks.size() == 4u && plan.prefill_tasks.size() == 4u,
+                    "DP=2 pass 2 packs all 4 x 1035 = 4140");
+        for (const auto& pt : plan.prefill_tasks) {
+            TEST_ASSERT(pt.chunk_tokens == 1035u && pt.is_final_chunk, "whole 1035 in DP=2 pass 2");
+        }
+    }
+
+    // 10c. Single giant >4224-tok prompt arriving while an interactive decode is running MUST STILL
+    //      respect busy_chunk=2048 cleanly with balanced even chunks and ZERO tiny <256-tok tails!
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs        = 4;
+        cfg.max_model_len       = 16384;
+        cfg.prefill_chunk       = 2048;
+        cfg.busy_chunk          = 2048;
+        cfg.enable_prefix_cache = false;
+
+        CpuMockHipStream      stream;
+        CpuMockKVCacheManager kv_mgr(cfg.max_num_seqs);
+        ContinuousBatchScheduler sched(cfg, kv_mgr, stream);
+        sched.set_max_chunk_rows(4224u);
+
+        GenerationRequest r_dec{};
+        r_dec.request_id = 3000u;
+        r_dec.prompt_tokens.assign(512u, 11);
+        r_dec.sampling.max_tokens = 32;
+        TEST_ASSERT(sched.enqueue(std::move(r_dec), [](const TokenStreamEvent&) {}).ok(), "enqueue interactive dec");
+        SchedulerStepPlan plan;
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "sched interactive dec");
+        TEST_ASSERT(sched.complete_prefill_chunk(plan.prefill_tasks[0].slot_id, 512u, 12).ok(), "prefill dec");
+
+        // Single giant 5000-tok prompt while r_dec is Decoding -> 3 balanced chunks <= 2048 (1667, 1667, 1666)
+        GenerationRequest r_giant{};
+        r_giant.request_id = 3001u;
+        r_giant.prompt_tokens.assign(5000u, 22);
+        r_giant.sampling.max_tokens = 4;
+        TEST_ASSERT(sched.enqueue(std::move(r_giant), [](const TokenStreamEvent&) {}).ok(), "enqueue giant 5000");
+
+        std::vector<uint32_t> giant_chunks;
+        while (true) {
+            TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule giant chunk");
+            TEST_ASSERT(plan.decode_tasks.size() == 1u && plan.prefill_tasks.size() == 1u,
+                        "giant prefill interleaves with interactive decode");
+            const auto pt = plan.prefill_tasks[0];
+            TEST_ASSERT(pt.chunk_tokens <= 2048u && pt.chunk_tokens >= 256u,
+                        "giant busy chunk must stay <= busy_chunk and avoid tiny <256 tails");
+            giant_chunks.push_back(pt.chunk_tokens);
+            TEST_ASSERT(sched.complete_prefill_chunk(pt.slot_id, pt.chunk_tokens,
+                                                     pt.is_final_chunk ? 33 : -1).ok(),
+                        "complete giant chunk");
+            if (pt.is_final_chunk) break;
+        }
+        TEST_ASSERT(giant_chunks.size() == 3u &&
+                    giant_chunks[0] == 1667u && giant_chunks[1] == 1667u && giant_chunks[2] == 1666u,
+                    "5000-tok giant while busy must split cleanly into 1667/1667/1666");
+    }
+
+    // 10d0. Anti-starvation aging: a large waiting prompt that keeps losing the whole-prompt packing race
+    //       to a steady stream of small arrivals MUST be scheduled first after `kMaxPrefillSkips` skips.
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs        = 4;
+        cfg.max_model_len       = 16384;
+        cfg.prefill_chunk       = 2048;
+        cfg.busy_chunk          = 2048;
+        cfg.enable_prefix_cache = false;
+
+        CpuMockHipStream      stream;
+        CpuMockKVCacheManager kv_mgr(cfg.max_num_seqs);
+        ContinuousBatchScheduler sched(cfg, kv_mgr, stream);
+        sched.set_max_chunk_rows(4224u);
+
+        auto enqueue = [&](uint64_t id, uint32_t len, uint32_t max_tokens) {
+            GenerationRequest r{};
+            r.request_id = id;
+            r.prompt_tokens.assign(len, static_cast<int32_t>(10 + (id % 40)));
+            r.sampling.max_tokens = max_tokens;
+            TEST_ASSERT(sched.enqueue(std::move(r), [](const TokenStreamEvent&) {}).ok(), "enqueue aging prompt");
+        };
+
+        // Slot 0: long-running interactive decode keeps `is_busy == true`.
+        enqueue(4000u, 256u, 1000u);
+        SchedulerStepPlan plan;
+        TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule interactive");
+        TEST_ASSERT(sched.complete_prefill_chunk(plan.prefill_tasks[0].slot_id, 256u, 5).ok(), "prefill interactive");
+
+        // Slots 1,2: small 1500-tok prompts (max_tokens=1 -> slot freed right after prefill);
+        // Slot 3: large 3000-tok prompt (1500 + 1500 + 3000 > 4224 -> loses the packing race).
+        constexpr uint64_t kLargeId = 4100u;
+        enqueue(4001u, 1500u, 1u);
+        enqueue(4002u, 1500u, 1u);
+        enqueue(kLargeId, 3000u, 4u);
+
+        uint64_t next_small = 4003u;
+        uint32_t large_pass = 0u;
+        for (uint32_t pass = 1u; pass <= 6u && large_pass == 0u; ++pass) {
+            TEST_ASSERT(sched.schedule_next_step(&plan).ok(), "schedule aging pass");
+            TEST_ASSERT(plan.decode_tasks.size() == 1u, "interactive decode stays active");
+            uint32_t pass_toks = 0u;
+            for (size_t ti = 0; ti < plan.prefill_tasks.size(); ++ti) {
+                const auto& pt = plan.prefill_tasks[ti];
+                pass_toks += pt.chunk_tokens;
+                if (pt.request_id == kLargeId) {
+                    large_pass = pass;
+                    TEST_ASSERT(ti == 0u, "aged large prompt must go FIRST in its pass");
+                    TEST_ASSERT(pt.chunk_tokens == 3000u && pt.is_final_chunk, "aged large prompt runs whole");
+                }
+            }
+            TEST_ASSERT(pass_toks <= 4224u, "aging pass respects max_chunk_rows budget");
+            for (const auto& pt : plan.prefill_tasks) {
+                TEST_ASSERT(sched.complete_prefill_chunk(pt.slot_id, pt.chunk_tokens,
+                                                         pt.is_final_chunk ? 6 : -1).ok(),
+                            "complete aging pass");
+            }
+            // Steady stream: refill freed slots with 2 new small prompts every pass.
+            if (large_pass == 0u) {
+                enqueue(next_small++, 1500u, 1u);
+                enqueue(next_small++, 1500u, 1u);
+            }
+        }
+        TEST_ASSERT(large_pass == ContinuousBatchScheduler::kMaxPrefillSkips + 1u,
+                    "large prompt must be scheduled right after kMaxPrefillSkips skips (no starvation)");
+    }
+
+    // 10d. Zero-solo-penalty burst coordination atomics start at 0 cleanly
+    TEST_ASSERT(global_inflight_burst_submits().load() == 0u &&
+                global_inflight_tokenizing().load() == 0u,
+                "burst coordination atomics must idle at 0");
+
+    std::printf("  -> PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1555,6 +1802,7 @@ int main() {
     test_p12_model_config_and_dynamo_parser();
     test_scheduler_seq_len_lifecycle();
     test_phase5_even_chunking_packing_and_deferred_snapshot();
+    test_phase6_burst_packing_and_no_splinter();
     std::printf("ALL CPU CACHE & MODEL TESTS PASSED!\n");
     return 0;
 }

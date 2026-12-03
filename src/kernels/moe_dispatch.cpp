@@ -62,6 +62,30 @@ void launch_mx_moe_wmma_w2_scatter(void* stream,
                                    uint32_t max_tiles, uint32_t hidden_size, uint32_t inter_size,
                                    uint32_t bm, bool use_fp8);
 
+// Phase 6: Zero-Waste `union_r64` SIMT MoE Launchers (`R = 17..64`, HipGraph-safe!)
+void launch_moe_build_union64(void* stream, const void* expert_ids, void* union64_buf, void* d_u_count,
+                              uint32_t num_rows, uint32_t num_experts, uint32_t topk);
+
+void launch_nv_moe_w13_union64(void* stream, const void* x, const void* expert_wts,
+                               const void* union64_buf, const void* d_u_count,
+                               const void* w13, const void* s13, const void* amax13,
+                               void* mid_out, uint32_t u_max, const MoeSimtParams& p);
+
+void launch_nv_moe_w2_union64(void* stream, const void* mid_in,
+                              const void* union64_buf, const void* d_u_count,
+                              const void* w2, const void* s2, const void* amax2,
+                              void* y_pair, uint32_t u_max, const MoeSimtParams& p);
+
+void launch_mx_moe_w13_union64(void* stream, const void* x, const void* expert_wts,
+                               const void* union64_buf, const void* d_u_count,
+                               const void* w13, const void* s13,
+                               void* mid_out, uint32_t u_max, const MoeSimtParams& p);
+
+void launch_mx_moe_w2_union64(void* stream, const void* mid_in,
+                              const void* union64_buf, const void* d_u_count,
+                              const void* w2, const void* s2,
+                              void* y_pair, uint32_t u_max, const MoeSimtParams& p);
+
 // Phase 4: 1-Launch HipGraph-Safe Register-Direct `BM=16` BF16 WMMA Dense Launchers (`B >= 8 && !exact_rows`)
 void launch_dense_wmma_bm16_bf16(void* stream, const void* w_bf16, const void* x, const void* gate,
                                  void* y, bool f32_out, const DenseGemvParams& p);
@@ -91,13 +115,24 @@ void launch_inproj_unified_wmma_bm16(void* stream, uint32_t quant_kind,
                                      void* out_k, void* out_v, void* out_kt, void* out_vt,
                                      const InProjParams& p);
 
+void launch_inproj_aux_simt(void* stream, QuantKind qk,
+                            const void* wr_data, const void* wr_scales, const void* wr_amax, uint32_t wr_flags, float wr_denom,
+                            const void* ws_data, const void* ws_scales, const void* ws_amax, uint32_t ws_flags, float ws_denom,
+                            const void* wt_data, const void* wt_scales, const void* wt_amax, uint32_t wt_flags, float wt_denom, bool has_taps,
+                            const void* x_q, const void* x_k, const void* x_v,
+                            void* out_r, void* out_sink, void* out_kt, void* out_vt,
+                            uint32_t num_rows, uint32_t in_cols, uint32_t x_flags);
+
 void launch_inproj_r_sink_wmma(void* stream, uint32_t quant_kind,
                                const void* wr_data, const void* wr_scales, const void* wr_amax,
                                uint32_t wr_flags, float wr_denom,
                                const void* ws_data, const void* ws_scales, const void* ws_amax,
                                uint32_t ws_flags, float ws_denom,
-                               const void* x_q, void* out_r, void* out_sink,
-                               uint32_t num_rows, uint32_t in_cols, bool x_a16);
+                               const void* wt_data, const void* wt_scales, const void* wt_amax,
+                               uint32_t wt_flags, float wt_denom, bool has_taps,
+                               const void* x_q, const void* x_k, const void* x_v,
+                               void* out_r, void* out_sink, void* out_kt, void* out_vt,
+                               uint32_t num_rows, uint32_t in_cols, uint32_t x_flags);
 
 } // namespace kernels
 
@@ -390,7 +425,8 @@ void MoeDispatcher::launch_dense_linear(HipStream& s,
         const uint64_t w_slab_bytes = align_up(static_cast<uint64_t>(max_n_slab) * row_w_b, kDeviceArenaAlign);
         const uint64_t rem_pool     = (pool.size > w_slab_bytes) ? (pool.size - w_slab_bytes) : 0ULL;
 
-        const bool direct_single_gemm = (max_n_slab == w.rows) && (is_p12 || is_mx);
+        const bool fold_scale_bf16 = !f32_out && (max_n_slab == w.rows) && (is_fp8 || is_nv);
+        const bool direct_single_gemm = (max_n_slab == w.rows) && (is_p12 || is_mx || fold_scale_bf16);
         const uint64_t x_row_need = do_gate ? row_w_b : 0ULL;
         const uint64_t y_row_need = direct_single_gemm ? 0ULL : (static_cast<uint64_t>(max_n_slab) * sizeof(float));
         const uint64_t per_m_bytes = x_row_need + y_row_need;
@@ -410,12 +446,13 @@ void MoeDispatcher::launch_dense_linear(HipStream& s,
                                                     w.rows, n0, n_cur, w.cols, w_slab.dev_ptr);
             } else if (is_fp8) {
                 kernels::launch_dequant_fp8_to_bf16(hs, w.data.dev_ptr, ptr_or_dummy(w.scales, dummy),
-                                                    (scale_mode == 2u), /*apply_scale=*/false,
+                                                    (scale_mode == 2u), /*apply_scale=*/fold_scale_bf16,
                                                     n0, n_cur, w.cols, w_slab.dev_ptr);
             } else if (is_nv) {
+                const uint32_t nv_amax_mode = (scale_mode == 5u) ? 2u : 0u;
                 kernels::launch_dequant_nvfp4_to_bf16(hs, w.data.dev_ptr, ptr_or_dummy(w.scales, dummy),
-                                                      ptr_or_dummy(w.amax, dummy), 0u,
-                                                      /*apply_global_scale=*/false, denom,
+                                                      ptr_or_dummy(w.amax, dummy), nv_amax_mode,
+                                                      /*apply_global_scale=*/fold_scale_bf16, denom,
                                                       n0, n_cur, w.cols, w_slab.dev_ptr);
             } else if (is_mx) {
                 kernels::launch_dequant_mxfp8_to_bf16(hs, w.data.dev_ptr, ptr_or_dummy(w.scales, dummy),
@@ -539,63 +576,35 @@ void MoeDispatcher::launch_in_proj_prefill(HipStream& s, const InProjDispatch& p
         const bool is_nv   = is_nvfp4(w.quant_kind);
         const float denom  = effective_outer_denom(w);
 
-        uint32_t scale_mode = 0u;
-        const void* scale_ptr = dummy.dev_ptr;
-        if (is_fp8) {
-            scale_mode = (w.scales.size >= static_cast<uint64_t>(total_rows) * sizeof(float)) ? 2u : 1u;
-            scale_ptr  = ptr_or_dummy(w.scales, dummy);
-        } else if (is_nv) {
-            scale_mode = (amax_mode == 2u) ? 5u : ((amax_mode == 1u) ? 4u : 3u);
-            scale_ptr  = ptr_or_dummy(w.amax, dummy);
-        }
-
-        const uint64_t w_bytes = align_up(static_cast<uint64_t>(total_rows) * K * sizeof(uint16_t), kDeviceArenaAlign);
+        // Phase 6 (P0): Fold FP8 per-row/scalar scale & NVFP4 global scale directly into `dequant_*_to_bf16`
+        // so ALL `in_proj` segments output BF16 directly via fast `gemm_bf16_to_bf16` (zero `scale_f32_to_bf16`,
+        // zero F32 `tmp_f32` slab, zero `MT16x16x32` F32 hipBLASLt!).
+        const bool spr = is_fp8 && (w.scales.size >= static_cast<uint64_t>(total_rows) * sizeof(float));
         DeviceView w_bf16 = w.data;
-        uint64_t f32_off  = 0ULL;
         if (!is_bf16) {
-            w_bf16  = pool.slice(0ULL, static_cast<uint64_t>(total_rows) * K * sizeof(uint16_t));
-            f32_off = w_bytes;
+            w_bf16 = pool.slice(0ULL, static_cast<uint64_t>(total_rows) * K * sizeof(uint16_t));
             if (is_p12) {
                 kernels::launch_dequant_p12_to_bf16(hs, w.data.dev_ptr, ptr_or_dummy(w.scales, dummy),
                                                     total_rows, 0u, total_rows, K, w_bf16.dev_ptr);
             } else if (is_fp8) {
                 kernels::launch_dequant_fp8_to_bf16(hs, w.data.dev_ptr, ptr_or_dummy(w.scales, dummy),
-                                                    (scale_mode == 2u), /*apply_scale=*/false,
+                                                    spr, /*apply_scale=*/true,
                                                     0u, total_rows, K, w_bf16.dev_ptr);
             } else if (is_nv) {
                 kernels::launch_dequant_nvfp4_to_bf16(hs, w.data.dev_ptr, ptr_or_dummy(w.scales, dummy),
                                                       ptr_or_dummy(w.amax, dummy), amax_mode,
-                                                      /*apply_global_scale=*/false, denom,
+                                                      /*apply_global_scale=*/true, denom,
                                                       0u, total_rows, K, w_bf16.dev_ptr);
             }
         }
 
-        const uint64_t rem_f32 = (pool.size > f32_off) ? (pool.size - f32_off) : 0ULL;
         const uint64_t x_row_b = static_cast<uint64_t>(K) * sizeof(uint16_t);
-
         for (uint32_t i = 0u; i < nsegs; ++i) {
             const Seg& sg = segs[i];
             if (sg.rows == 0u || !sg.out.valid()) continue;
             DeviceView w_seg = w_bf16.slice(static_cast<uint64_t>(sg.row_off) * x_row_b,
                                             static_cast<uint64_t>(sg.rows) * x_row_b);
-            if (is_bf16 || is_p12) {
-                (void)blas.gemm_bf16_to_bf16(s, sg.x, w_seg, sg.out, p.num_rows, sg.rows, K, false, true);
-            } else {
-                const uint64_t row_f32_b = static_cast<uint64_t>(sg.rows) * sizeof(float);
-                const uint32_t m_chunk   = std::max<uint32_t>(1u, static_cast<uint32_t>(
-                    std::min<uint64_t>(p.num_rows, rem_f32 / std::max<uint64_t>(row_f32_b, 1ULL))));
-                for (uint32_t m0 = 0u; m0 < p.num_rows; m0 += m_chunk) {
-                    const uint32_t m_cur = std::min(m_chunk, p.num_rows - m0);
-                    DeviceView x_sub   = sg.x.slice(static_cast<uint64_t>(m0) * x_row_b,
-                                                    static_cast<uint64_t>(m_cur) * x_row_b);
-                    DeviceView out_sub = sg.out.slice(static_cast<uint64_t>(m0) * sg.rows * sizeof(uint16_t),
-                                                      static_cast<uint64_t>(m_cur) * sg.rows * sizeof(uint16_t));
-                    DeviceView tmp_f32 = pool.slice(f32_off, static_cast<uint64_t>(m_cur) * row_f32_b);
-                    (void)blas.gemm_bf16_to_f32(s, x_sub, w_seg, tmp_f32, m_cur, sg.rows, K, false, true);
-                    kernels::launch_scale_f32_to_bf16(hs, tmp_f32.dev_ptr, scale_ptr, scale_mode, denom,
-                                                      m_cur, sg.rows, sg.rows, 0u, sg.row_off, out_sub.dev_ptr);
-                }
-            }
+            (void)blas.gemm_bf16_to_bf16(s, sg.x, w_seg, sg.out, p.num_rows, sg.rows, K, false, true);
         }
     };
 
@@ -618,7 +627,7 @@ void MoeDispatcher::launch_in_proj_prefill(HipStream& s, const InProjDispatch& p
     }
 
     // Split sensitive path: w_main [8192] + w_r [384] + w_sink [24] [+ w_kv_taps [64]]
-    {
+    if (p.w_main.data.valid()) {
         uint32_t amax_mode = 0u;
         if (p.w_main.amax.size >= static_cast<uint64_t>(kInProjMainRows) * sizeof(float)) amax_mode = 2u;
         else if (p.w_main.amax.size >= 4ULL * sizeof(float)) amax_mode = 1u;
@@ -657,7 +666,7 @@ void MoeDispatcher::launch_in_proj(HipStream& s, const InProjDispatch& p) {
     if (p.num_rows == 0u) return;
 
     uint32_t ip_wmma_qk = 0u;
-    const QuantWeightView& ip_w0 = p.split_sensitive ? p.w_main : p.w_unified;
+    const QuantWeightView& ip_w0 = p.split_sensitive ? (p.w_main.data.valid() ? p.w_main : p.w_r) : p.w_unified;
     const uint32_t ip_cols0      = (ip_w0.cols > 0u) ? ip_w0.cols : kHiddenSize;
     const bool can_ip_wmma = !p.exact_rows && (ip_w0.quant_kind != QuantKind::None) &&
                              (p.num_rows >= kBatchedWmmaMinRows) && (p.num_rows <= kDenseWmmaMaxRows) &&
@@ -733,7 +742,7 @@ void MoeDispatcher::launch_in_proj(HipStream& s, const InProjDispatch& p) {
     }
 
     // Split sensitive path (BM=16 WMMA when `B >= 8 && !exact_rows`, else strict 0-bit-diff SIMT)
-    {
+    if (p.w_main.data.valid()) {
         const uint32_t in_cols = (p.w_main.cols > 0u) ? p.w_main.cols : kHiddenSize;
         uint32_t amax_mode = 0u;
         if (p.w_main.amax.size >= static_cast<uint64_t>(kInProjMainRows) * sizeof(float)) amax_mode = 2u;
@@ -783,31 +792,81 @@ void MoeDispatcher::launch_in_proj(HipStream& s, const InProjDispatch& p) {
     }
 
     bool rsink_fused = false;
-    if (!p.exact_rows && (p.num_rows >= kBatchedWmmaMinRows) && (p.num_rows <= kDenseWmmaMaxRows) &&
-        p.w_r.data.valid() && p.out_r.valid() && p.w_sink.data.valid() && p.out_sink.valid() &&
+    bool taps_fused  = false;
+    if (p.w_r.data.valid() && p.out_r.valid() && p.w_sink.data.valid() && p.out_sink.valid() &&
         (p.w_r.quant_kind == p.w_sink.quant_kind)) {
         const uint32_t wr_rows = (p.w_r.rows > 0u) ? p.w_r.rows : kRDim;
         const uint32_t ws_rows = (p.w_sink.rows > 0u) ? p.w_sink.rows : kNumQHeads;
         const uint32_t wr_cols = (p.w_r.cols > 0u) ? p.w_r.cols : kHiddenSize;
         const uint32_t ws_cols = (p.w_sink.cols > 0u) ? p.w_sink.cols : kHiddenSize;
+        const bool can_fuse_taps = p.is_full_layer && p.w_kv_taps.data.valid() &&
+                                   p.out_k_taps.valid() && p.out_v_taps.valid() &&
+                                   (p.w_kv_taps.quant_kind == p.w_r.quant_kind) &&
+                                   ((p.w_kv_taps.rows == 0u) || (p.w_kv_taps.rows == 64u)) &&
+                                   ((p.w_kv_taps.cols == 0u) || (p.w_kv_taps.cols == wr_cols));
+        const uint32_t x_flags = (is_aligned16(p.x_q) ? 2u : 0u)
+                               | (is_aligned16(xk) ? 4u : 0u)
+                               | (is_aligned16(xv) ? 8u : 0u);
+        const uint32_t wr_flags = (is_aligned16(p.w_r.data) ? 4u : 0u)
+                                | ((p.w_r.amax.size >= static_cast<uint64_t>(wr_rows) * sizeof(float)) ? 16u : 0u)
+                                | ((p.w_r.scales.size >= static_cast<uint64_t>(wr_rows) * sizeof(float)) ? 32u : 0u);
+        const uint32_t ws_flags = (is_aligned16(p.w_sink.data) ? 4u : 0u)
+                                | ((p.w_sink.amax.size >= static_cast<uint64_t>(ws_rows) * sizeof(float)) ? 16u : 0u)
+                                | ((p.w_sink.scales.size >= static_cast<uint64_t>(ws_rows) * sizeof(float)) ? 32u : 0u);
+        const uint32_t wt_flags = can_fuse_taps
+                                ? ((is_aligned16(p.w_kv_taps.data) ? 4u : 0u)
+                                   | ((p.w_kv_taps.amax.size >= 64ULL * sizeof(float)) ? 16u : 0u)
+                                   | ((p.w_kv_taps.scales.size >= 64ULL * sizeof(float)) ? 32u : 0u))
+                                : 0u;
+        const float wt_denom = can_fuse_taps ? effective_outer_denom(p.w_kv_taps) : 1.0f;
+
         uint32_t rs_qk = 0u;
-        if (wr_rows == kRDim && ws_rows == kNumQHeads && wr_cols == ws_cols &&
-            dense_wmma_quant_supported(p.w_r.quant_kind, wr_cols, rs_qk)) {
-            const uint32_t wr_flags = (is_aligned16(p.w_r.data) ? 4u : 0u)
-                                    | ((p.w_r.amax.size >= static_cast<uint64_t>(wr_rows) * sizeof(float)) ? 16u : 0u)
-                                    | ((p.w_r.scales.size >= static_cast<uint64_t>(wr_rows) * sizeof(float)) ? 32u : 0u);
-            const uint32_t ws_flags = (is_aligned16(p.w_sink.data) ? 4u : 0u)
-                                    | ((p.w_sink.amax.size >= static_cast<uint64_t>(ws_rows) * sizeof(float)) ? 16u : 0u)
-                                    | ((p.w_sink.scales.size >= static_cast<uint64_t>(ws_rows) * sizeof(float)) ? 32u : 0u);
-            kernels::launch_inproj_r_sink_wmma(
-                hs, rs_qk,
-                p.w_r.data.dev_ptr, ptr_or_dummy(p.w_r.scales, dummy), ptr_or_dummy(p.w_r.amax, dummy),
-                wr_flags, effective_outer_denom(p.w_r),
-                p.w_sink.data.dev_ptr, ptr_or_dummy(p.w_sink.scales, dummy), ptr_or_dummy(p.w_sink.amax, dummy),
-                ws_flags, effective_outer_denom(p.w_sink),
-                p.x_q.dev_ptr, p.out_r.dev_ptr, p.out_sink.dev_ptr,
-                p.num_rows, wr_cols, is_aligned16(p.x_q));
-            rsink_fused = true;
+        if (wr_rows == kRDim && ws_rows == kNumQHeads && wr_cols == ws_cols) {
+            if (!p.exact_rows && (p.num_rows >= kBatchedWmmaMinRows) && (p.num_rows <= kDenseWmmaMaxRows) &&
+                dense_wmma_quant_supported(p.w_r.quant_kind, wr_cols, rs_qk)) {
+                kernels::launch_inproj_r_sink_wmma(
+                    hs, rs_qk,
+                    p.w_r.data.dev_ptr, ptr_or_dummy(p.w_r.scales, dummy), ptr_or_dummy(p.w_r.amax, dummy),
+                    wr_flags, effective_outer_denom(p.w_r),
+                    p.w_sink.data.dev_ptr, ptr_or_dummy(p.w_sink.scales, dummy), ptr_or_dummy(p.w_sink.amax, dummy),
+                    ws_flags, effective_outer_denom(p.w_sink),
+                    can_fuse_taps ? p.w_kv_taps.data.dev_ptr : dummy.dev_ptr,
+                    can_fuse_taps ? ptr_or_dummy(p.w_kv_taps.scales, dummy) : dummy.dev_ptr,
+                    can_fuse_taps ? ptr_or_dummy(p.w_kv_taps.amax, dummy) : dummy.dev_ptr,
+                    wt_flags, wt_denom, can_fuse_taps,
+                    p.x_q.dev_ptr, xk.dev_ptr, xv.dev_ptr,
+                    p.out_r.dev_ptr, p.out_sink.dev_ptr,
+                    mut_ptr_or_dummy(p.out_k_taps, dummy),
+                    mut_ptr_or_dummy(p.out_v_taps, dummy),
+                    p.num_rows, wr_cols, x_flags);
+                rsink_fused = true;
+                taps_fused  = can_fuse_taps;
+            } else if ((p.num_rows <= kDenseWmmaMaxRows) &&
+                       (p.w_r.quant_kind == QuantKind::None ||
+                        p.w_r.quant_kind == QuantKind::P12_Lossless ||
+                        p.w_r.quant_kind == QuantKind::FP8_PerRow ||
+                        p.w_r.quant_kind == QuantKind::NVFP4_G16 ||
+                        p.w_r.quant_kind == QuantKind::NVFP4_AWQ_GPTQ)) {
+                // Phase 6: Fuse c=1/R<=64 exact SIMT `w_r + w_sink [+ w_kv_taps]` into ONE launch!
+                // Eliminates 56-104 kernel launches/step with guaranteed 0-bit-diff `rows_exact`.
+                kernels::launch_inproj_aux_simt(
+                    hs, p.w_r.quant_kind,
+                    p.w_r.data.dev_ptr, ptr_or_dummy(p.w_r.scales, dummy), ptr_or_dummy(p.w_r.amax, dummy),
+                    wr_flags, effective_outer_denom(p.w_r),
+                    p.w_sink.data.dev_ptr, ptr_or_dummy(p.w_sink.scales, dummy), ptr_or_dummy(p.w_sink.amax, dummy),
+                    ws_flags, effective_outer_denom(p.w_sink),
+                    can_fuse_taps ? p.w_kv_taps.data.dev_ptr : dummy.dev_ptr,
+                    can_fuse_taps ? ptr_or_dummy(p.w_kv_taps.scales, dummy) : dummy.dev_ptr,
+                    can_fuse_taps ? ptr_or_dummy(p.w_kv_taps.amax, dummy) : dummy.dev_ptr,
+                    wt_flags, wt_denom, can_fuse_taps,
+                    p.x_q.dev_ptr, xk.dev_ptr, xv.dev_ptr,
+                    p.out_r.dev_ptr, p.out_sink.dev_ptr,
+                    mut_ptr_or_dummy(p.out_k_taps, dummy),
+                    mut_ptr_or_dummy(p.out_v_taps, dummy),
+                    p.num_rows, wr_cols, x_flags);
+                rsink_fused = true;
+                taps_fused  = can_fuse_taps;
+            }
         }
     }
     if (!rsink_fused) {
@@ -824,7 +883,7 @@ void MoeDispatcher::launch_in_proj(HipStream& s, const InProjDispatch& p) {
             launch_dense_linear(s, ws, p.x_q, DeviceView{}, p.out_sink, DeviceView{}, p.num_rows, false, false, p.exact_rows);
         }
     }
-    if (p.is_full_layer && p.w_kv_taps.data.valid()) {
+    if (!taps_fused && p.is_full_layer && p.w_kv_taps.data.valid()) {
         const uint32_t in_cols   = (p.w_kv_taps.cols > 0u) ? p.w_kv_taps.cols : kHiddenSize;
         const uint32_t amax_mode = (p.w_kv_taps.amax.size >= 64ULL * sizeof(float)) ? 2u : 0u;
         const bool spr           = (p.w_kv_taps.scales.size >= 64ULL * sizeof(float));
@@ -986,7 +1045,7 @@ void MoeDispatcher::launch_moe_simt_slice(HipStream& s,
                 kernels::launch_moe_build_union(hs, expert_ids.dev_ptr, u_tbl.dev_ptr, u_cnt.dev_ptr,
                                                 R, num_experts, topk);
             }
-            const uint32_t u_max    = std::min<uint32_t>(num_experts, R * topk);
+            const uint32_t u_max    = std::min<uint32_t>(128u, R * topk);
             const uint32_t hdr_flag = u_has_hdr ? 64u : 0u;
             ep.flags = (base_tail_flags & ~64u) | hdr_flag;
 
@@ -1079,7 +1138,9 @@ void MoeDispatcher::launch_moe_simt_slice(HipStream& s,
             kernels::launch_moe_build_union(hs, expert_ids.dev_ptr, u_tbl.dev_ptr, u_cnt.dev_ptr,
                                             R, num_experts, topk);
         }
-        const uint32_t u_max = std::min<uint32_t>(num_experts, R * topk);
+        // Note: `moe_build_union_kernel` emits duplicate-expert overflow entries beyond `num_experts`
+        // (up to `min(128, R * topk)` total entries), so `u_max` MUST NOT clamp to `num_experts`!
+        const uint32_t u_max = std::min<uint32_t>(128u, R * topk);
         const uint32_t hdr_flag = u_has_hdr ? 64u : 0u;
 
         sp.flags = (base_tail_flags & ~64u) | hdr_flag
@@ -1126,6 +1187,76 @@ void MoeDispatcher::launch_moe_simt_slice(HipStream& s,
         mut_ptr_or_dummy(partial, dummy),
         step_params.valid() ? step_params.dev_ptr : nullptr,
         sp);
+}
+
+void MoeDispatcher::launch_moe_union64(HipStream& s, const MoeExpertDispatch& p,
+                                       uint32_t num_experts, uint32_t topk,
+                                       uint32_t hidden_size, uint32_t inter_size) {
+    void* hs = s.native_handle();
+    const DeviceView dummy = dummy_buf_.view();
+    const bool is_mx       = (p.w13.quant_kind == QuantKind::MXFP8_G32);
+    const uint32_t R       = p.num_rows;
+    const uint32_t u_max   = std::min<uint32_t>(num_experts, std::min<uint32_t>(128u, R * topk));
+
+    // Compact 2,576 B Union64Table + d_u_count in an 8-slot ring inside `kAuxPrefillMeta` (32 KiB total, HipGraph-safe!)
+    const uint32_t slot = (ring_idx_++) & 7u;
+    const uint64_t base = kAuxPrefillMeta + static_cast<uint64_t>(slot) * 4096ULL;
+    DeviceView u_tbl    = aux_buf_.view(base, 2576ULL);
+    DeviceView u_cnt    = aux_buf_.view(base + 2592ULL, sizeof(uint32_t));
+
+    const DeviceView pool = (p.scratch_deq.size >= deq_scratch_buf_.size())
+                          ? p.scratch_deq
+                          : deq_scratch_buf_.view();
+    const uint64_t mid_bytes   = static_cast<uint64_t>(R) * topk * inter_size * sizeof(uint16_t);
+    const uint64_t ypair_bytes = static_cast<uint64_t>(R) * topk * hidden_size * sizeof(uint16_t);
+    DeviceView mid_view = pool.slice(0ULL, mid_bytes);
+    DeviceView yp_view  = pool.slice(align_up(mid_bytes, kDeviceArenaAlign), ypair_bytes);
+
+    kernels::launch_moe_build_union64(hs, p.expert_ids.dev_ptr, u_tbl.dev_ptr, u_cnt.dev_ptr,
+                                      R, num_experts, topk);
+
+    kernels::MoeSimtParams sp{};
+    sp.num_rows    = R;
+    sp.num_experts = num_experts;
+    sp.topk        = topk;
+    sp.hidden_size = hidden_size;
+    sp.inter_size  = inter_size;
+    sp.outer_denom = effective_outer_denom(p.w13);
+    sp.gate_cap    = kMlpGateSoftcap;
+    sp.up_cap      = kMlpUpSoftcap;
+
+    const bool amax_pair = (!is_mx) && (p.w13.amax.size >= static_cast<uint64_t>(num_experts) * 2ULL * sizeof(float));
+    sp.flags = (is_aligned16(p.mlp_in) ? 4u : 0u)
+             | (is_aligned16(p.w13.data) ? 8u : 0u)
+             | (amax_pair ? 16u : 0u);
+    if (is_mx) {
+        kernels::launch_mx_moe_w13_union64(hs, p.mlp_in.dev_ptr, p.expert_wts.dev_ptr,
+                                           u_tbl.dev_ptr, u_cnt.dev_ptr,
+                                           p.w13.data.dev_ptr, ptr_or_dummy(p.w13.scales, dummy),
+                                           mid_view.dev_ptr, u_max, sp);
+    } else {
+        kernels::launch_nv_moe_w13_union64(hs, p.mlp_in.dev_ptr, p.expert_wts.dev_ptr,
+                                           u_tbl.dev_ptr, u_cnt.dev_ptr,
+                                           p.w13.data.dev_ptr, ptr_or_dummy(p.w13.scales, dummy),
+                                           ptr_or_dummy(p.w13.amax, dummy), mid_view.dev_ptr, u_max, sp);
+    }
+
+    sp.flags       = (is_aligned16(mid_view) ? 4u : 0u) | (is_aligned16(p.w2.data) ? 8u : 0u);
+    sp.outer_denom = effective_outer_denom(p.w2);
+    if (is_mx) {
+        kernels::launch_mx_moe_w2_union64(hs, mid_view.dev_ptr,
+                                          u_tbl.dev_ptr, u_cnt.dev_ptr,
+                                          p.w2.data.dev_ptr, ptr_or_dummy(p.w2.scales, dummy),
+                                          yp_view.dev_ptr, u_max, sp);
+    } else {
+        kernels::launch_nv_moe_w2_union64(hs, mid_view.dev_ptr,
+                                          u_tbl.dev_ptr, u_cnt.dev_ptr,
+                                          p.w2.data.dev_ptr, ptr_or_dummy(p.w2.scales, dummy),
+                                          ptr_or_dummy(p.w2.amax, dummy), yp_view.dev_ptr, u_max, sp);
+    }
+
+    kernels::launch_moe_combine_prefill(hs, yp_view.dev_ptr, p.expert_ids.dev_ptr, p.out_moe.dev_ptr,
+                                        R, hidden_size, num_experts, topk);
 }
 
 void MoeDispatcher::launch_moe_prefill_wmma(HipStream& s, const MoeExpertDispatch& p,
@@ -1447,12 +1578,13 @@ void MoeDispatcher::launch_moe(HipStream& s, const MoeExpertDispatch& p) {
     infer_moe_dims(p.w13, p.w2, E, H, I);
     const uint32_t K = kTopKExperts;
 
-    // Phase 4b:
+    // Phase 6:
     //   - EXL3 MoE (`num_rows >= 8 && !exact_rows`): `BM=16` FP16 WMMA (`409 tok/s` @ c=16!) & `BM=64` prefill!
     //   - NVFP4 / MXFP8 MoE:
-    //     * `num_rows <= 16`: zero-LDS `<=92`-VGPR coalesced SIMT `union` (100% HipGraph-safe via `*d_u_count`,
-    //       zero 15/16 row waste when avg tokens/active expert is ~1..2 at `c=8..16`!)
-    //     * `num_rows >= 17`: grouped BF16 WMMA (`BM=32/64/128`, single-pass `T=2048`!)
+    //     * `num_rows <= 16`: zero-LDS `<=92`-VGPR coalesced SIMT `union` (100% HipGraph-safe via `*d_u_count`)
+    //     * `num_rows in [17..64]` (`!exact_rows && !use_fp8`): zero-waste SIMT `union_r64` (1x GDDR6 weight read
+    //       up to 8 rows/expert, 0% M-padding waste, 100% HipGraph-safe!)
+    //     * `num_rows >= 65` (or explicit FP8 WMMA): grouped BF16/FP8 WMMA (`BM=32/64/128`, single-pass `T<=4224`!)
     const bool     is_exl3_m     = is_exl3(p.w13.quant_kind) || is_exl3(p.w2.quant_kind);
     const uint32_t wmma_min_rows = is_exl3_m ? kBatchedWmmaMinRows : kPrefillMinRows;
     if (!p.exact_rows && (p.num_rows >= wmma_min_rows) && (device_ != nullptr)) {
@@ -1460,6 +1592,17 @@ void MoeDispatcher::launch_moe(HipStream& s, const MoeExpertDispatch& p) {
             const char* v = std::getenv("MAGNETO_MOE_FORCE_BLASLT");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
+        static const bool kEnvMoeFp8 = []() {
+            const char* v = std::getenv("MAGNETO_MOE_FP8");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const bool use_fp8 = p.use_wmma_fp8 || kEnvMoeFp8;
+        if (!is_exl3_m && !kForceBlasLt && !use_fp8 &&
+            p.num_rows >= 17u && p.num_rows <= 64u &&
+            (p.num_rows * K <= 512u) && (E <= 128u)) {
+            launch_moe_union64(s, p, E, K, H, I);
+            return;
+        }
         const bool align_ok  = is_exl3_m
                              ? (((H & 127u) == 0u) && ((I & 127u) == 0u))
                              : (((H & 31u) == 0u) && ((I & 31u) == 0u));

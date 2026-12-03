@@ -178,6 +178,22 @@ void hip_launch_loop_blend_apply_f32_gf_norm(void* hip_stream,
                                              uint32_t Sd,
                                              float eps);
 
+// Phase 6 Prefill Fused BF16-WMMA LoopBlend (`h @ W_gain^T`, `h @ W_forget^T`, blend + RMSNorm in 1 launch!).
+void hip_launch_loop_blend_gf_wmma_norm(void* hip_stream,
+                                        const void* dest_f32,
+                                        const void* msg_f32,
+                                        const void* h_bf16,
+                                        const void* w_gain_bf16,
+                                        const void* w_forget_bf16,
+                                        const void* norm_w,
+                                        void* y_scratch_f32,
+                                        void* out_x_bf16,
+                                        uint32_t num_rows,
+                                        uint32_t hidden_size,
+                                        uint32_t stream_idx,
+                                        uint32_t Sd,
+                                        float eps);
+
 // Binary-identical POD mirror of `magneto::BatchSlotDesc` (96 B) for HIP kernels (zero HIP headers).
 struct alignas(16) BatchSlotDescDev {
     uint64_t swa_k_ptr          = 0ULL;
@@ -201,6 +217,47 @@ struct SconvTreeParent {
     uint32_t pk[4]  = {};
     bool     active = false;
 };
+
+// Phase 6 Zero-`global_inv` 1-WG-per-Row Vertical Fusion A:
+// Fuses `k_sconv_static_vec8` (+ optional residual update) + `k_attnres_mix_d2304` (+ norm or pair_bf16)!
+struct SconvAttnResLaunchArgs {
+    // SConv inputs/outputs
+    const void*       sconv_x          = nullptr; // [T, D] BF16 (attn_proj or moe_out)
+    const void*       sconv_w          = nullptr; // [4, D] BF16
+    void*             sconv_ring       = nullptr; // [Rr, D] BF16
+    void*             sconv_out        = nullptr; // Optional [T, D] BF16 (out_attn_conv for attn_sconv)
+    const void*       attn_out         = nullptr; // [T, D] BF16 (used when update_residual)
+    const void*       step_params      = nullptr;
+    SconvTreeParent   tree_parent      = {};
+    uint32_t          Rr               = 19u;
+    uint32_t          pos0             = 0u;
+    uint32_t          sconv_flags      = 0u; // bit0=write_ring_in_kernel, bit2=res_first, bit3=res_non_first
+    float             cscale           = 0.44721359549995793f;
+    // AttnResMix inputs/outputs
+    void*             blocks           = nullptr; // [N, T, D] BF16 (read + optional write at num_blocks if res_first)
+    void*             partial          = nullptr; // [T, D] BF16 (read + optional write if res_first|res_non_first)
+    const void*       queries          = nullptr; // [Q, D] F32
+    const void*       norm_w0          = nullptr;
+    const void*       norm_w1          = nullptr;
+    const void*       norm_w2          = nullptr;
+    const void*       msgs_f32         = nullptr; // [S_pair, T, D] F32
+    void*             out_x0           = nullptr;
+    void*             out_x1           = nullptr;
+    void*             out_x2           = nullptr;
+    void*             out_f32          = nullptr;
+    void*             out_pair_bf16    = nullptr;
+    void*             out_tap          = nullptr;
+    uint32_t          num_rows         = 0u;
+    uint32_t          hidden_size      = kHiddenSize;
+    uint32_t          num_blocks       = 0u; // Pre-update num_blocks (if res_first, AttnRes sees num_blocks + 1!)
+    uint32_t          Q                = 1u;
+    uint32_t          S_pair           = 0u;
+    uint32_t          mix_flags        = 0u; // bit0=has_addend, bit1=has_norm, bit2=is_block_first, bit4=export_tap, bit5=mirror_q1_to_kv
+    float             eps              = kRmsNormEps;
+    float             src_eps          = kSrcEps;
+};
+
+void hip_launch_sconv_attnres_mix(void* hip_stream, const SconvAttnResLaunchArgs& a);
 
 struct SconvBatchSlotDev {
     uint64_t ring_ptr = 0ULL;
@@ -398,6 +455,7 @@ struct AttnDecodeLaunchArgs {
     bool        open_verify    = false;
     bool        exact_rows     = true;
     bool        has_hot_bf16   = false;
+    bool        use_shared_rb4 = false;
 };
 
 void hip_launch_attn_decode_fused(void* hip_stream, const AttnDecodeLaunchArgs& a);

@@ -69,6 +69,83 @@ float AdaptiveSpecState::recommended_cut(const SpecConfig& cfg) const noexcept {
 }
 
 // ============================================================================
+// Phase 6 Adaptive Batched DFlash2 Break-Even Gate (`B >= 2`)
+// ============================================================================
+float BatchDFlashGate::break_even_threshold(uint32_t batch_size) noexcept {
+    if (const char* env = std::getenv("MAGNETO_BATCH_DFLASH_MIN_ACCEPT");
+        env != nullptr && env[0] != '\0') {
+        char* endp = nullptr;
+        const float v = std::strtof(env, &endp);
+        if (endp != env && *endp == '\0' && std::isfinite(v) && v >= 1.0f && v <= 8.0f) {
+            return v;
+        }
+    }
+    if (batch_size <= 4u) return 1.45f;
+    if (batch_size <= 8u) return 1.70f;
+    return 1.95f;
+}
+
+bool BatchDFlashGate::resolve_auto_enabled(uint32_t batch_dflash_max_b) noexcept {
+    if (batch_dflash_max_b <= 1u) return false;
+    if (const char* env = std::getenv("MAGNETO_BATCH_DFLASH_AUTO");
+        env != nullptr && env[0] != '\0') {
+        return env[0] != '0';
+    }
+    return true;
+}
+
+bool BatchDFlashGate::should_draft(uint32_t batch_size) noexcept {
+    if (batch_size <= 1u) return true;
+    if (last_batch_size != 0u &&
+        ((last_batch_size <= 4u) != (batch_size <= 4u) ||
+         (last_batch_size <= 8u) != (batch_size <= 8u))) {
+        reset();
+    }
+    last_batch_size = batch_size;
+    if (cooldown_rem > 0u) {
+        --cooldown_rem;
+        if (cooldown_rem == 0u) {
+            probe_rem = kProbeSteps;
+        }
+        return false;
+    }
+    return true;
+}
+
+void BatchDFlashGate::record_step(uint32_t batch_size, float mean_emitted_per_slot) noexcept {
+    if (batch_size <= 1u || !std::isfinite(mean_emitted_per_slot) || mean_emitted_per_slot < 1.0f) {
+        return;
+    }
+    constexpr float kAlpha = 0.40f; // ~4-step EMA window
+    if (active_steps == 0u) {
+        ema_accept_len = mean_emitted_per_slot;
+    } else if (probe_rem > 0u) {
+        ema_accept_len = 0.40f * ema_accept_len + 0.60f * mean_emitted_per_slot;
+    } else {
+        ema_accept_len = (1.0f - kAlpha) * ema_accept_len + kAlpha * mean_emitted_per_slot;
+    }
+    ++active_steps;
+    if (probe_rem > 0u) {
+        --probe_rem;
+        if (probe_rem == 0u && ema_accept_len < break_even_threshold(batch_size)) {
+            cooldown_rem = kCooldownSteps;
+        }
+        return;
+    }
+    if (active_steps >= kMinWarmupSteps && ema_accept_len < break_even_threshold(batch_size)) {
+        cooldown_rem = kCooldownSteps;
+    }
+}
+
+void BatchDFlashGate::reset() noexcept {
+    ema_accept_len  = 2.5f;
+    active_steps    = 0u;
+    cooldown_rem    = 0u;
+    probe_rem       = 0u;
+    last_batch_size = 0u;
+}
+
+// ============================================================================
 // InklingEngine Implementation
 // ============================================================================
 namespace {
@@ -151,6 +228,34 @@ public:
             cfg_, *deps_.kv_mgr, deps_.device->compute_stream());
         scheduler_->set_max_chunk_rows(graph_->max_chunk_rows());
         batch_dflash_max_b_ = InklingGraph::resolve_batch_dflash_max_b();
+        batch_dflash_auto_  = BatchDFlashGate::resolve_auto_enabled(batch_dflash_max_b_);
+
+        // Pre-reserve reusable hot-path worker vectors (zero runtime heap churn in serving!).
+        packed_items_.reserve(InklingGraph::kMaxBatchDecode);
+        valid_deferred_df_.reserve(InklingGraph::kMaxBatchDecode);
+        dflash_batch_items_.reserve(InklingGraph::kMaxBatchDecode);
+        batch_decode_items_.reserve(InklingGraph::kMaxBatchDecode);
+        batch_decode_indices_.reserve(InklingGraph::kMaxBatchDecode);
+
+        // Pre-warm HipGraphCache for slot 0 (`Decode` R=1 + `VerifyChain` R=2..8 across Split-K
+        // buckets) so c=1 DFlash2 achieves >= 96-100% HipGraph hit rate from Token 1 with 0 cold
+        // capture stalls! Captures do not execute kernels; temp slot 0 is cleanly released after.
+        if (cfg_.use_hip_graphs && graph_->hip_graphs_enabled()) {
+            constexpr uint32_t kPrewarmSeqId = 0x7FFFFFFEu;
+            SequenceKVState* pre_slot = nullptr;
+            if (deps_.kv_mgr->acquire_slot(kPrewarmSeqId, &pre_slot).ok() && pre_slot != nullptr) {
+                if (deps_.kv_mgr->ensure_capacity(*pre_slot, deps_.device->compute_stream(), 1u).ok()) {
+                    const bool want_verify =
+                        runtime_spec_enabled_.load(std::memory_order_relaxed) &&
+                        deps_.dflash != nullptr && deps_.dflash->is_ready() &&
+                        (cfg_.spec.mode == SpecMode::DFlash2 ||
+                         cfg_.spec.mode == SpecMode::DFlash2Tree ||
+                         cfg_.spec.mode == SpecMode::Cascade);
+                    (void)graph_->prewarm_decode_graphs(*pre_slot, want_verify);
+                }
+                deps_.kv_mgr->release_slot(kPrewarmSeqId);
+            }
+        }
 
         const uint32_t max_seqs = std::max<uint32_t>(1u, cfg_.max_num_seqs);
         sidecars_.resize(max_seqs);
@@ -554,7 +659,38 @@ private:
                 continue;
             }
 
-            // 2. Schedule next continuous-batching GPU step
+            // 2. Zero-solo-penalty burst drain before scheduling:
+            //    When requests are waiting AND another thread is actively mid-batch-submit
+            //    (`global_inflight_burst_submits > 0`) or (while idle) actively tokenizing a sibling
+            //    HTTP request (`global_inflight_tokenizing > 0`), briefly yield (<= 2.5 ms) so c=4/c=16
+            //    bursts pack into ONE Step-0 `4 x 1035` prefill pass. Solo c=1 sees both == 0 -> 0.00 ms!
+            if (scheduler_->num_waiting() > 0u) {
+                uint32_t in_sub = cache::global_inflight_burst_submits().load(std::memory_order_acquire);
+                uint32_t in_tok = (scheduler_->num_running() == 0u)
+                                      ? cache::global_inflight_tokenizing().load(std::memory_order_acquire)
+                                      : 0u;
+                if (in_sub > 0u || in_tok > 0u) {
+                    const auto wait_deadline = std::chrono::steady_clock::now() +
+                                               std::chrono::microseconds(2500);
+                    uint32_t spins = 0u;
+                    while (!stop_requested_.load(std::memory_order_acquire) &&
+                           std::chrono::steady_clock::now() < wait_deadline) {
+                        in_sub = cache::global_inflight_burst_submits().load(std::memory_order_acquire);
+                        in_tok = (scheduler_->num_running() == 0u)
+                                     ? cache::global_inflight_tokenizing().load(std::memory_order_acquire)
+                                     : 0u;
+                        if (in_sub == 0u && in_tok == 0u) break;
+                        if (in_sub > 0u && spins < 64u) {
+                            ++spins;
+                            std::this_thread::yield();
+                        } else {
+                            std::this_thread::sleep_for(std::chrono::microseconds(75));
+                        }
+                    }
+                }
+            }
+
+            // Schedule next continuous-batching GPU step
             Status st = scheduler_->schedule_next_step(&plan);
             if (!st.ok() || plan.empty()) {
                 std::unique_lock<std::mutex> lk(wake_mu_);
@@ -641,8 +777,7 @@ private:
 
                     const size_t group_n = end - idx;
                     if (group_n >= 2u && !cfg_.strict_rows_exact) {
-                        std::vector<PackedPrefillItem> items;
-                        items.reserve(group_n);
+                        packed_items_.clear();
                         for (size_t k = idx; k < end; ++k) {
                             const auto& p = prepared[k];
                             PackedPrefillItem it{};
@@ -656,12 +791,22 @@ private:
                             it.grammar_mask_host  = p.gmask_ptr;
                             it.grammar_mask_words = p.gmask_words;
                             it.generated_so_far   = 0u;
-                            items.push_back(it);
+                            packed_items_.push_back(it);
                         }
+
+                        // When a packed burst exceeds `batch_dflash_max_b_` (and won't capture a DFlash2
+                        // ring snapshot: `kv_pool` skips ring snapshots for `active_slots >= 4`), skip BOTH
+                        // the 4x19 MiB tap D2D copies inside `run_prefill_packed` AND DFlash2 prompt ingest!
+                        const bool skip_packed_dflash_burst =
+                            (group_n >= 2u) &&
+                            (group_n > static_cast<size_t>(batch_dflash_max_b_)) &&
+                            (!cfg_.enable_prefix_cache || group_n >= 4u);
 
                         PackedPrefillOutcome pout{};
                         Status pst = graph_->run_prefill_packed(
-                            items, &pout, /*out_trace=*/nullptr, /*defer_dflash_ingest=*/true);
+                            packed_items_, &pout, /*out_trace=*/nullptr,
+                            /*defer_dflash_ingest=*/true,
+                            /*skip_dflash_taps=*/skip_packed_dflash_burst);
                         if (!pst.ok()) {
                             for (size_t k = idx; k < end; ++k) {
                                 fail_request(prepared[k].pt.request_id, pst);
@@ -680,16 +825,14 @@ private:
                         }
                         const auto t_post0 = std::chrono::steady_clock::now();
 
-                        // When a large packed burst (`group_n >= 4`) exceeds `batch_dflash_max_b_`, all slots
-                        // will decode in plain `run_decode_batch` AND `kv_pool` skips ring snapshots for
-                        // `active_slots >= 4`, so skip wasted DFlash2 prompt ingest and mark desynced cleanly!
-                        const bool skip_packed_dflash_burst =
-                            (group_n >= 4u) && (group_n > static_cast<size_t>(batch_dflash_max_b_));
                         if (skip_packed_dflash_burst) {
                             for (size_t gi = 0u; gi < group_n; ++gi) {
                                 sidecars_[prepared[idx + gi].pt.slot_id].dflash_desynced = true;
                             }
-                        } else {
+                        } else if (!pout.deferred_dflash.empty()) {
+                            // Phase 6: Run ONE batched `ingest_dflash_taps_batch` across all packed
+                            // prompts instead of N sequential prompt ingests (eliminates +305 ms max_ttft!).
+                            valid_deferred_df_.clear();
                             for (const auto& df : pout.deferred_dflash) {
                                 if (df.slot == nullptr || df.num_commit == 0u) continue;
                                 bool skip_dead = false;
@@ -703,14 +846,19 @@ private:
                                         }
                                     }
                                 }
-                                if (skip_dead) continue;
-                                Status dst = graph_->ingest_dflash_taps(
-                                    *df.slot, df.pos0, df.num_commit, df.tap_row_offset);
+                                if (!skip_dead) {
+                                    valid_deferred_df_.push_back(df);
+                                }
+                            }
+                            if (!valid_deferred_df_.empty()) {
+                                Status dst = graph_->ingest_dflash_taps_batch(valid_deferred_df_);
                                 if (!dst.ok()) {
-                                    for (size_t gi = 0u; gi < group_n; ++gi) {
-                                        if (prepared[idx + gi].pt.kv_slot == df.slot) {
-                                            sidecars_[prepared[idx + gi].pt.slot_id].dflash_desynced = true;
-                                            break;
+                                    for (const auto& df : valid_deferred_df_) {
+                                        for (size_t gi = 0u; gi < group_n; ++gi) {
+                                            if (prepared[idx + gi].pt.kv_slot == df.slot) {
+                                                sidecars_[prepared[idx + gi].pt.slot_id].dflash_desynced = true;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -890,15 +1038,23 @@ private:
                     else       plain_slots.push_back(pd);
                 }
 
-                // Wave 5d Smart Batched DFlash2 Routing (`MAGNETO_BATCH_DFLASH_MAX_B`, default 1):
+                // Wave 5d + Phase 6 Smart Batched DFlash2 Routing (`MAGNETO_BATCH_DFLASH_MAX_B`, default 1):
                 // Default 1 routes all B >= 2 through ONE HipGraph `run_decode_batch` pass (`capture_taps = false`);
-                // opt-in `4|8|16` keeps B=2..4 inside zero-waste `R <= 16` SIMT union (`B=2->K=5, B=3->K=4, B=4->K=3`).
+                // opt-in `4|8|16` runs batched DFlash2 with optional adaptive EMA break-even gating
+                // (`MAGNETO_BATCH_DFLASH_AUTO`, default on when `MAX_B > 1`; skips drafting cleanly for
+                // `kCooldownSteps` plain steps while keeping taps synced, then probes again!).
                 const size_t active_decode_b = df_slots.size() + plain_slots.size();
                 const bool high_concurrency_plain =
                     (active_decode_b >= 2u) &&
                     ((batch_dflash_max_b_ <= 1u) ||
                      (active_decode_b > static_cast<size_t>(batch_dflash_max_b_)));
-                if (high_concurrency_plain && !df_slots.empty()) {
+                bool adaptive_cooldown_plain = false;
+                if (!high_concurrency_plain && batch_dflash_auto_ && df_slots.size() >= 2u) {
+                    if (!batch_dflash_gate_.should_draft(static_cast<uint32_t>(df_slots.size()))) {
+                        adaptive_cooldown_plain = true;
+                    }
+                }
+                if ((high_concurrency_plain || adaptive_cooldown_plain) && !df_slots.empty()) {
                     for (const auto& pd : df_slots) {
                         plain_slots.push_back(pd);
                     }
@@ -909,7 +1065,7 @@ private:
                               });
                 }
 
-                // 4a. Execute batched multi-slot DFlash2 (`B = 2..batch_dflash_max_b_`, R <= 16 SIMT for B <= 4)
+                // 4a. Execute batched multi-slot DFlash2 (`B = 2..batch_dflash_max_b_`)
                 if (!df_slots.empty()) {
                     const float cut_ov  = runtime_cut_override_.load(std::memory_order_relaxed);
                     const float eff_cut = (cut_ov >= 0.0f) ? cut_ov : adaptive_spec_.recommended_cut(cfg_.spec);
@@ -948,8 +1104,7 @@ private:
                             continue;
                         }
 
-                        std::vector<DFlashBatchItem> df_items;
-                        df_items.reserve(grp);
+                        dflash_batch_items_.clear();
                         uint32_t max_k_cap = std::min<uint32_t>(cfg_.spec.max_draft_k, kDFlashMaxDraft);
                         for (size_t gi = base; gi < end; ++gi) {
                             const auto& pd = df_slots[gi];
@@ -968,12 +1123,12 @@ private:
                             item.grammar_mask_host  = pd.gmask_ptr;
                             item.grammar_mask_words = pd.gmask_words;
                             item.generated_so_far   = sc.generated_tokens;
-                            df_items.push_back(item);
+                            dflash_batch_items_.push_back(item);
                         }
 
                         DFlashBatchOutcome df_out{};
                         Status dst = graph_->run_dflash_batch(
-                            df_items, max_k_cap, cfg_.spec.per_step_tau, eff_cut, &df_out);
+                            dflash_batch_items_, max_k_cap, cfg_.spec.per_step_tau, eff_cut, &df_out);
                         if (!dst.ok()) {
                             for (size_t gi = base; gi < end; ++gi) {
                                 fail_request(plan.decode_tasks[df_slots[gi].plan_idx].request_id, dst);
@@ -981,11 +1136,13 @@ private:
                             continue;
                         }
                         adaptive_spec_.update(df_out.uniform_draft_k + 1u, df_out.step_ms);
+                        uint32_t sum_emitted = 0u;
                         for (size_t bi = 0u; bi < grp; ++bi) {
                             const auto& dt = plan.decode_tasks[df_slots[base + bi].plan_idx];
                             auto& sc = sidecars_[dt.slot_id];
                             const auto& toks = df_out.emitted_tokens[bi];
                             if (toks.empty()) continue;
+                            sum_emitted += static_cast<uint32_t>(toks.size());
                             advance_sidecar_tokens(sc, toks.data(), static_cast<uint32_t>(toks.size()));
                             (void)scheduler_->commit_decode_tokens(
                                 dt.slot_id, toks.data(), static_cast<uint32_t>(toks.size()),
@@ -993,16 +1150,19 @@ private:
                                 /*from_suffix_automaton=*/false,
                                 df_out.ring_rows_written);
                         }
+                        if (batch_dflash_auto_ && grp >= 2u && df_out.uniform_draft_k > 0u) {
+                            const float mean_emitted =
+                                static_cast<float>(sum_emitted) / static_cast<float>(grp);
+                            batch_dflash_gate_.record_step(static_cast<uint32_t>(grp), mean_emitted);
+                        }
                     }
                 }
 
-                // 4b. Execute remaining plain-only slots via batched decode (preserving DFlash2 KV sync on mixed slots!)
+                // 4b. Execute remaining plain-only slots via batched decode (preserving DFlash2 KV sync on mixed/cooldown slots!)
                 for (size_t base = 0u; base < plain_slots.size(); base += InklingGraph::kMaxBatchDecode) {
                     const size_t end = std::min<size_t>(plain_slots.size(), base + InklingGraph::kMaxBatchDecode);
-                    std::vector<DecodeBatchItem> batch_items;
-                    std::vector<size_t>          batch_indices;
-                    batch_items.reserve(end - base);
-                    batch_indices.reserve(end - base);
+                    batch_decode_items_.clear();
+                    batch_decode_indices_.clear();
 
                     for (size_t gi = base; gi < end; ++gi) {
                         const auto& pd = plain_slots[gi];
@@ -1020,8 +1180,8 @@ private:
                         // When `high_concurrency_plain` is active (`B > batch_dflash_max_b_` or `max_b <= 1`),
                         // skip tap capture so `run_decode_batch` stays on 1-launch HipGraph and mark ONLY slots
                         // that ran plain steps as `dflash_desynced` so dropping back to `c=1` stays clean.
-                        // Otherwise keep temporarily plain-only slots (grammar/logit_bias/min_tokens straddle)
-                        // synced with DFlash2 without disabling batched DFlash2 for peers.
+                        // Otherwise (mixed plain slots OR adaptive cooldown steps!) keep DFlash2 KV synced via
+                        // batched tap ingest so probing/resuming batched DFlash2 stays 100% bit-exact!
                         if (high_concurrency_plain) {
                             item.capture_taps = false;
                             if (allow_dflash) {
@@ -1031,22 +1191,22 @@ private:
                             item.capture_taps = allow_dflash && !sc.dflash_desynced &&
                                                 dt.kv_slot->dflash_kv_rings.valid() && (pd.gen_rem > 1u);
                         }
-                        batch_items.push_back(item);
-                        batch_indices.push_back(pd.plan_idx);
+                        batch_decode_items_.push_back(item);
+                        batch_decode_indices_.push_back(pd.plan_idx);
                     }
 
-                    if (batch_items.empty()) continue;
+                    if (batch_decode_items_.empty()) continue;
 
                     DecodeBatchOutcome bout{};
-                    Status bst = graph_->run_decode_batch(batch_items, &bout);
+                    Status bst = graph_->run_decode_batch(batch_decode_items_, &bout);
                     if (!bst.ok()) {
-                        for (size_t idx : batch_indices) {
+                        for (size_t idx : batch_decode_indices_) {
                             fail_request(plan.decode_tasks[idx].request_id, bst);
                         }
                         continue;
                     }
-                    for (size_t bi = 0u; bi < batch_indices.size(); ++bi) {
-                        const auto& dt = plan.decode_tasks[batch_indices[bi]];
+                    for (size_t bi = 0u; bi < batch_decode_indices_.size(); ++bi) {
+                        const auto& dt = plan.decode_tasks[batch_decode_indices_[bi]];
                         auto& sc = sidecars_[dt.slot_id];
                         const int32_t next_tok = bout.next_tokens[bi];
                         advance_sidecar_tokens(sc, &next_tok, 1u);
@@ -1206,7 +1366,14 @@ private:
     std::vector<SlotSidecar>                           sidecars_;
     ServerInfo                                         server_info_{};
     AdaptiveSpecState                                  adaptive_spec_{};
+    BatchDFlashGate                                    batch_dflash_gate_{};
     uint32_t                                           batch_dflash_max_b_{InklingGraph::kDefaultBatchDFlashMaxB};
+    bool                                               batch_dflash_auto_{false};
+    std::vector<PackedPrefillItem>                     packed_items_;
+    std::vector<PendingDFlashIngest>                   valid_deferred_df_;
+    std::vector<DFlashBatchItem>                       dflash_batch_items_;
+    std::vector<DecodeBatchItem>                       batch_decode_items_;
+    std::vector<size_t>                                batch_decode_indices_;
 
     std::atomic<bool>     ready_{false};
     std::atomic<bool>     running_{false};

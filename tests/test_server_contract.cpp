@@ -22,6 +22,7 @@
 
 #include "magneto/engine.hpp"
 #include "magneto/tokenizer.hpp"
+#include "../src/cache/scheduler.hpp"
 #include "../src/server/dp_router_engine.hpp"
 #include "../src/server/server_internal.hpp"
 #include "../src/tokenizer/tokenizer_internal.hpp"
@@ -1097,6 +1098,44 @@ void test_http_server_contract(const magneto::Tokenizer& tok, const std::string&
         const double med_ms = lat_ms[lat_ms.size() / 2];
         fmt::print("  [server] Solo SSE keep-alive latency with idle /metrics socket: {:.3f} ms\n", med_ms);
         CHECK(med_ms < 25.0);
+
+        // 10b2. Solo request with 3 idle keep-alive sockets open MUST never enter burst coalescing
+        //       (idle sockets are not in-flight work -> exactly 0 ms coalescing wait at c=1).
+        {
+            int idle_fds[2] = {-1, -1};
+            for (int k = 0; k < 2; ++k) {
+                idle_fds[k] = connect_local(port);
+                CHECK(idle_fds[k] >= 0);
+                std::string lo;
+                RawHttpResponse r;
+                CHECK(send_all(idle_fds[k],
+                               fmt::format("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n",
+                                           port)));
+                CHECK(read_http_response(idle_fds[k], &r, &lo));
+                CHECK_EQ(r.status, 200);
+            }
+            // idle_metrics + 2 more idle keep-alive sockets = 3 idle sockets, plus the active chat socket.
+            const uint64_t waits_before = magneto::cache::global_burst_coalesce_waits().load();
+            std::vector<double> lat3_ms;
+            for (int rep = 0; rep < 5; ++rep) {
+                RawHttpResponse sr;
+                auto t0 = std::chrono::steady_clock::now();
+                CHECK(send_all(chat_fd, sse_req));
+                CHECK(read_http_response(chat_fd, &sr, &c_leftover));
+                lat3_ms.push_back(std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count());
+                CHECK_EQ(sr.status, 200);
+                CHECK(!sr.sse_events.empty() && sr.sse_events.back() == "[DONE]");
+            }
+            const uint64_t waits_after = magneto::cache::global_burst_coalesce_waits().load();
+            CHECK_EQ(waits_after, waits_before);
+            std::sort(lat3_ms.begin(), lat3_ms.end());
+            fmt::print("  [server] Solo SSE with 3 idle keep-alive sockets: {:.3f} ms, coalesce waits +{}\n",
+                       lat3_ms[lat3_ms.size() / 2], waits_after - waits_before);
+            CHECK(lat3_ms[lat3_ms.size() / 2] < 25.0);
+            for (int k = 0; k < 2; ++k) ::close(idle_fds[k]);
+        }
 
         ::close(chat_fd);
         ::close(idle_metrics);

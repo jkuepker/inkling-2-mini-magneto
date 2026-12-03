@@ -61,18 +61,23 @@ inline bool hits_2048_wave_stall(uint32_t total_waves) noexcept {
     return (rem <= 64u) || (rem >= 1984u);
 }
 
-inline uint32_t choose_decode_splits(const AttnDecodeFusedDispatch& p,
-                                     uint32_t max_splits,
-                                     bool has_tree = false) noexcept {
+struct DecodeSplitPlan {
+    uint32_t num_splits     = 1u;
+    bool     use_shared_rb4 = false;
+};
+
+inline DecodeSplitPlan choose_decode_splits(const AttnDecodeFusedDispatch& p,
+                                            uint32_t max_splits,
+                                            bool has_tree = false) noexcept {
     const uint32_t R = std::clamp(p.num_rows, 1u, AttnDispatcher::kMaxDecodeRows);
     uint32_t sp = 1u;
 
     if (p.step_params.valid()) {
-        // Match InklingGraph::split_k_bucket_for_pos (`<512`, `<2048`, `<8192`, `>=8192`) so
-        // short-context bucket-0 graphs never waste 16 splits on Full or 4 on SWA while
-        // preserving exact 0-bit-diff reduction trees across bucket boundaries!
+        // Match InklingGraph::split_k_bucket_for_pos (`<512`, `<2048`, `<8192`, `>=8192`).
+        // Bucket 0 (`pos0 < 512`) uses `sp = 1` with exact outer `sp_stride` group merge + fused
+        // sink/sigmoid(gate) epilogue -> skips all 48 `k_attn_decode_combine` launches/step with 0-bit-diff!
         if (p.pos0 < 512u) {
-            sp = std::min(max_splits, (R == 1u) ? 2u : 3u);
+            sp = 1u;
         } else if (!p.is_full_visit) {
             sp = std::min(max_splits, 4u); // 4 * 256 = 1024 covers full SWA window
         } else if (p.pos0 < 2048u) {
@@ -89,22 +94,28 @@ inline uint32_t choose_decode_splits(const AttnDecodeFusedDispatch& p,
             if (pr > max_pos) max_pos = pr;
         }
         const uint32_t max_vis = p.is_full_visit ? (max_pos + 1u) : std::min(kSlidingWindow, max_pos + 1u);
-        sp = std::clamp(ceil_div_u32(max_vis, 256u), 1u, max_splits);
+        sp = (max_vis <= 512u) ? 1u : std::clamp(ceil_div_u32(max_vis, 256u), 1u, max_splits);
     }
 
+    // Keep all c=1 / linear decode & DFlash2 verify (`R=1..16`) on the high-occupancy (4 WGs/CU,
+    // 2 KB LDS, L2-grouped `(3*R, Hk=8, num_splits)` grid!) `k_attn_decode_exact_s1` kernel!
+    // Option B `RB=4` shared-KV core (`V=206, 20 KB LDS` = 1 WG/CU) stays strictly on batched
+    // `launch_attn_decode_batch` (`R_s >= 2`) where `B * Hk * sp` already saturates all 64 CUs!
     (void)has_tree;
+    constexpr bool use_shared_rb4 = false;
+
     const uint32_t waves_per_split = p.exact_rows ? (kNumQHeads * 4u * R) : (kNumKVHeads * 4u);
     if (hits_2048_wave_stall(sp * waves_per_split)) {
         // Nudging UP keeps exact_rows 100% 0-bit-diff (extra splits are no-ops).
         for (uint32_t d = 1u; d <= 3u && sp + d <= max_splits; ++d) {
             if (!hits_2048_wave_stall((sp + d) * waves_per_split)) {
-                return sp + d;
+                return {sp + d, use_shared_rb4};
             }
         }
         if (!p.exact_rows) {
             for (uint32_t d = 1u; d <= 3u && sp > d; ++d) {
                 if (!hits_2048_wave_stall((sp - d) * waves_per_split)) {
-                    return sp - d;
+                    return {sp - d, use_shared_rb4};
                 }
             }
         } else if (sp > 58u) {
@@ -112,12 +123,12 @@ inline uint32_t choose_decode_splits(const AttnDecodeFusedDispatch& p,
             // nudging down to 59 or 58 keeps exact_rows 100% 0-bit-diff (dodges R=16, sp=60 stall!).
             for (uint32_t d = 1u; d <= 2u && sp - d >= 58u; ++d) {
                 if (!hits_2048_wave_stall((sp - d) * waves_per_split)) {
-                    return sp - d;
+                    return {sp - d, use_shared_rb4};
                 }
             }
         }
     }
-    return sp;
+    return {sp, use_shared_rb4};
 }
 
 // Compute the unified transient work_buf_ layout offsets for a given `T` (<= max_rows_).
@@ -549,8 +560,13 @@ void AttnDispatcher::run_loop_blend(HipStream& s,
                 break;
             }
         }
-        // Pass 2: pair_ws is now dead across all streams; run gain/forget GEMMs + apply_f32_gf_norm!
+        // Pass 2: pair_ws is now dead across all streams; run Phase 6 fused BF16-WMMA LoopBlend
+        // (eliminating 72 MB/call of F32 gn/fg DRAM roundtrips & 192 launches), with clean fallback!
         if (ok_down_all) {
+            constexpr uint64_t kWgBytes    = static_cast<uint64_t>(kHiddenSize) * kGateRank * sizeof(uint16_t);
+            const uint64_t     kWgAligned  = align_up(kWgBytes);
+            const bool         can_wmma_gf = (kHiddenSize == 2304u) && (kGateRank == 64u) &&
+                                             gn_ws.valid() && (gn_ws.size >= f32_stream_bytes);
             for (uint32_t si = 0u; si < S; ++si) {
                 if (!out_x[si].valid()) continue;
                 const uint32_t   ds     = (Sd == 1u) ? 0u : si;
@@ -558,6 +574,38 @@ void AttnDispatcher::run_loop_blend(HipStream& s,
                 const DeviceView msg_s  = msgs_f32.slice(si * f32_stream_bytes, f32_stream_bytes);
                 const DeviceView h_s    = h_ws.slice(si * h_stream_bytes, h_stream_bytes);
                 const DeviceView nw_s   = norm_w[si].valid() ? norm_w[si] : norm_w[0];
+
+                const bool need_deq_g = (ctrl_gain[si].quant_kind != QuantKind::None);
+                const bool need_deq_f = (ctrl_forget[si].quant_kind != QuantKind::None);
+                const uint64_t deq_need = (need_deq_g && need_deq_f) ? (2ULL * kWgAligned)
+                                        : ((need_deq_g || need_deq_f) ? kWgBytes : 0ULL);
+                const bool wmma_ok = can_wmma_gf &&
+                                     ctrl_gain[si].data.valid() && ctrl_forget[si].data.valid() &&
+                                     (ctrl_gain[si].rows == kHiddenSize) && (ctrl_gain[si].cols == kGateRank) &&
+                                     (ctrl_forget[si].rows == kHiddenSize) && (ctrl_forget[si].cols == kGateRank) &&
+                                     (deq_need == 0ULL || (deq_ws.valid() && deq_ws.size >= deq_need));
+                if (wmma_ok) {
+                    const void* wg_ptr = ctrl_gain[si].data.dev_ptr;
+                    const void* wf_ptr = ctrl_forget[si].data.dev_ptr;
+                    if (need_deq_g) {
+                        const DeviceView g_buf = deq_ws.slice(0ULL, kWgBytes);
+                        k_attn::hip_launch_dequant_weight_bf16(
+                            st, k_attn::to_qw_args(ctrl_gain[si]), g_buf.dev_ptr, 0u, kHiddenSize);
+                        wg_ptr = g_buf.dev_ptr;
+                    }
+                    if (need_deq_f) {
+                        const DeviceView f_buf = deq_ws.slice(need_deq_g ? kWgAligned : 0ULL, kWgBytes);
+                        k_attn::hip_launch_dequant_weight_bf16(
+                            st, k_attn::to_qw_args(ctrl_forget[si]), f_buf.dev_ptr, 0u, kHiddenSize);
+                        wf_ptr = f_buf.dev_ptr;
+                    }
+                    k_attn::hip_launch_loop_blend_gf_wmma_norm(
+                        st, dest_s.dev_ptr, msg_s.dev_ptr, h_s.dev_ptr,
+                        wg_ptr, wf_ptr, nw_s.dev_ptr, gn_ws.dev_ptr, out_x[si].dev_ptr,
+                        num_rows, kHiddenSize, 0u, 1u, kRmsNormEps);
+                    continue;
+                }
+
                 const bool ok_gn = run_dense_gemm_f32(
                     s, h_s, ctrl_gain[si], kHiddenSize, kGateRank, gn_ws, num_rows, deq_ws);
                 const bool ok_fg = ok_gn && run_dense_gemm_f32(
@@ -798,64 +846,126 @@ void AttnDispatcher::launch_mix_route_fused(HipStream& s, const MixRouteFusedDis
     void* st = s.native_handle();
     const uint32_t T = p.num_rows;
 
-    // 1. Attention output static K=4 short-conv (in-kernel ring write for T<=16, deferred for T>16)
+    // 1+2. Attention output static K=4 short-conv + MLP AttnResMix (+ optional fused LoopBlend Pair RMSNorm)
     const bool in_kernel_ring = (T <= kRingMargin);
     k_attn::SconvTreeParent tp{};
     if (tree_active_ && T == tree_rows_) {
         tp.active = true;
         for (uint32_t i = 0u; i < 4u; ++i) tp.pk[i] = tree_parent_pk_[i];
     }
-    k_attn::hip_launch_sconv_static(
-        st,
-        p.attn_proj.dev_ptr, p.attn_sconv_w.dev_ptr, p.attn_conv_ring.dev_ptr,
-        p.out_attn_conv.dev_ptr,
-        nullptr, nullptr, nullptr,
-        p.step_params.dev_ptr,
-        T, kHiddenSize, kSConvRingRows, p.pos0, 0u,
-        in_kernel_ring ? 1u : 0u, kSConvInvSqrt5,
-        tp.active ? &tp : nullptr);
-    if (!in_kernel_ring && p.attn_conv_ring.valid()) {
-        k_attn::hip_launch_sconv_ring_write(
-            st, p.attn_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
-            p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
-    }
-
-    // 2. MLP AttnResMix (+ optional fused LoopBlend Pair RMSNorm) -> out_mlp_in
     const WorkLayout wl         = compute_work_layout(std::min(T, max_rows_));
     const uint32_t   base_flags = p.is_block_first ? 4u : 1u; // bit2=is_block_first, bit0=has_addend (unrounded F32)
-    if (!p.looped_pass) {
-        k_attn::hip_launch_attnres_mix(
-            st,
-            p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
-            p.mlp_query.dev_ptr,
-            p.mlp_norm_w.dev_ptr, nullptr, nullptr,
-            p.out_mlp_in.dev_ptr, nullptr, nullptr,
-            nullptr, nullptr,
-            T, kHiddenSize, p.num_blocks, 1u,
-            base_flags | 2u, // bit1 = has_norm
-            kRmsNormEps, kSrcEps);
+
+    if (p.num_blocks <= 4u) {
+        // Phase 6 Zero-`global_inv` 1-WG-per-Row Vertical Fusion A: sconv + attnres (+ norm or pair) in 1 launch!
+        k_attn::SconvAttnResLaunchArgs fa{};
+        fa.sconv_x     = p.attn_proj.dev_ptr;
+        fa.sconv_w     = p.attn_sconv_w.dev_ptr;
+        fa.sconv_ring  = p.attn_conv_ring.dev_ptr;
+        fa.sconv_out   = p.out_attn_conv.dev_ptr;
+        fa.step_params = p.step_params.dev_ptr;
+        fa.tree_parent = tp;
+        fa.Rr          = kSConvRingRows;
+        fa.pos0        = p.pos0;
+        fa.sconv_flags = in_kernel_ring ? 1u : 0u;
+        fa.cscale      = kSConvInvSqrt5;
+        fa.blocks      = p.blocks.dev_ptr;
+        fa.partial     = p.partial.dev_ptr;
+        fa.queries     = p.mlp_query.dev_ptr;
+        fa.num_rows    = T;
+        fa.hidden_size = kHiddenSize;
+        fa.num_blocks  = p.num_blocks;
+        fa.Q           = 1u;
+        fa.eps         = kRmsNormEps;
+        fa.src_eps     = kSrcEps;
+
+        if (!p.looped_pass) {
+            fa.norm_w0   = p.mlp_norm_w.dev_ptr;
+            fa.out_x0    = p.out_mlp_in.dev_ptr;
+            fa.mix_flags = base_flags | 2u; // bit1 = has_norm
+            k_attn::hip_launch_sconv_attnres_mix(st, fa);
+            if (!in_kernel_ring && p.attn_conv_ring.valid()) {
+                k_attn::hip_launch_sconv_ring_write(
+                    st, p.attn_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
+                    p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+            }
+        } else {
+            const DeviceView dest_ws    = work_buf_.view(wl.dest_f32_off, static_cast<uint64_t>(T) * kHiddenSize * sizeof(float));
+            const DeviceView pair_ws    = work_buf_.view(wl.phase_off, wl.pair_bytes);
+            const DeviceView h_ws       = work_buf_.view(wl.h_bf16_off, wl.h_bf16_bytes);
+            const DeviceView gn_ws      = work_buf_.view(wl.phase_off, wl.gn_bytes);
+            const DeviceView fg_ws      = work_buf_.view(wl.phase_off + align_up(wl.gn_bytes), wl.fg_bytes);
+            const DeviceView part_ss_ws = work_buf_.view(wl.part_ss_off, wl.part_ss_bytes);
+            const DeviceView deq_ws     = work_buf_.view(wl.deq_bf16_off, wl.deq_bf16_bytes);
+
+            fa.msgs_f32      = p.msg_mlp.dev_ptr;
+            fa.out_f32       = dest_ws.dev_ptr;
+            fa.out_pair_bf16 = pair_ws.dev_ptr;
+            fa.S_pair        = 1u;
+            fa.mix_flags     = base_flags;
+            k_attn::hip_launch_sconv_attnres_mix(st, fa);
+            if (!in_kernel_ring && p.attn_conv_ring.valid()) {
+                k_attn::hip_launch_sconv_ring_write(
+                    st, p.attn_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
+                    p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+            }
+
+            run_loop_blend(s, dest_ws, p.msg_mlp,
+                           &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget,
+                           &p.mlp_norm_w, &p.out_mlp_in,
+                           T, /*S=*/1u, /*Sd=*/1u, p.exact_rows, /*pair_already_built=*/true,
+                           pair_ws, h_ws, gn_ws, fg_ws, part_ss_ws, deq_ws);
+        }
     } else {
-        const DeviceView dest_ws    = work_buf_.view(wl.dest_f32_off, static_cast<uint64_t>(T) * kHiddenSize * sizeof(float));
-        const DeviceView pair_ws    = work_buf_.view(wl.phase_off, wl.pair_bytes);
-        const DeviceView h_ws       = work_buf_.view(wl.h_bf16_off, wl.h_bf16_bytes);
-        const DeviceView gn_ws      = work_buf_.view(wl.phase_off, wl.gn_bytes);
-        const DeviceView fg_ws      = work_buf_.view(wl.phase_off + align_up(wl.gn_bytes), wl.fg_bytes);
-        const DeviceView part_ss_ws = work_buf_.view(wl.part_ss_off, wl.part_ss_bytes);
-        const DeviceView deq_ws     = work_buf_.view(wl.deq_bf16_off, wl.deq_bf16_bytes);
-
-        k_attn::hip_launch_attnres_mix_pair(
+        k_attn::hip_launch_sconv_static(
             st,
-            p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
-            p.mlp_query.dev_ptr, p.msg_mlp.dev_ptr,
-            dest_ws.dev_ptr, pair_ws.dev_ptr, nullptr,
-            T, kHiddenSize, p.num_blocks, /*Q=*/1u, /*S_pair=*/1u,
-            base_flags, kSrcEps);
+            p.attn_proj.dev_ptr, p.attn_sconv_w.dev_ptr, p.attn_conv_ring.dev_ptr,
+            p.out_attn_conv.dev_ptr,
+            nullptr, nullptr, nullptr,
+            p.step_params.dev_ptr,
+            T, kHiddenSize, kSConvRingRows, p.pos0, 0u,
+            in_kernel_ring ? 1u : 0u, kSConvInvSqrt5,
+            tp.active ? &tp : nullptr);
+        if (!in_kernel_ring && p.attn_conv_ring.valid()) {
+            k_attn::hip_launch_sconv_ring_write(
+                st, p.attn_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
+                p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+        }
 
-        run_loop_blend(s, dest_ws, p.msg_mlp,
-                       &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget,
-                       &p.mlp_norm_w, &p.out_mlp_in,
-                       T, /*S=*/1u, /*Sd=*/1u, p.exact_rows, /*pair_already_built=*/true,
-                       pair_ws, h_ws, gn_ws, fg_ws, part_ss_ws, deq_ws);
+        if (!p.looped_pass) {
+            k_attn::hip_launch_attnres_mix(
+                st,
+                p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
+                p.mlp_query.dev_ptr,
+                p.mlp_norm_w.dev_ptr, nullptr, nullptr,
+                p.out_mlp_in.dev_ptr, nullptr, nullptr,
+                nullptr, nullptr,
+                T, kHiddenSize, p.num_blocks, 1u,
+                base_flags | 2u, // bit1 = has_norm
+                kRmsNormEps, kSrcEps);
+        } else {
+            const DeviceView dest_ws    = work_buf_.view(wl.dest_f32_off, static_cast<uint64_t>(T) * kHiddenSize * sizeof(float));
+            const DeviceView pair_ws    = work_buf_.view(wl.phase_off, wl.pair_bytes);
+            const DeviceView h_ws       = work_buf_.view(wl.h_bf16_off, wl.h_bf16_bytes);
+            const DeviceView gn_ws      = work_buf_.view(wl.phase_off, wl.gn_bytes);
+            const DeviceView fg_ws      = work_buf_.view(wl.phase_off + align_up(wl.gn_bytes), wl.fg_bytes);
+            const DeviceView part_ss_ws = work_buf_.view(wl.part_ss_off, wl.part_ss_bytes);
+            const DeviceView deq_ws     = work_buf_.view(wl.deq_bf16_off, wl.deq_bf16_bytes);
+
+            k_attn::hip_launch_attnres_mix_pair(
+                st,
+                p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
+                p.mlp_query.dev_ptr, p.msg_mlp.dev_ptr,
+                dest_ws.dev_ptr, pair_ws.dev_ptr, nullptr,
+                T, kHiddenSize, p.num_blocks, /*Q=*/1u, /*S_pair=*/1u,
+                base_flags, kSrcEps);
+
+            run_loop_blend(s, dest_ws, p.msg_mlp,
+                           &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget,
+                           &p.mlp_norm_w, &p.out_mlp_in,
+                           T, /*S=*/1u, /*Sd=*/1u, p.exact_rows, /*pair_already_built=*/true,
+                           pair_ws, h_ws, gn_ws, fg_ws, part_ss_ws, deq_ws);
+        }
     }
 
     // 3. MoE Router Top-8: use lossless hipBLASLt BF16->F32 GEMM + fast Top-8 select for prefill (T >= 32, !exact_rows)
@@ -901,7 +1011,7 @@ void AttnDispatcher::launch_conv_next_mix_fused(HipStream& s, const ConvNextMixF
     void* st = s.native_handle();
     const uint32_t T = p.num_rows;
 
-    // 1. MLP static K=4 short-conv + exact block residual update (blocks/partial)
+    // 1+2. MLP static K=4 short-conv + residual update + Next-visit AttnResMix (+ tap + norm/mirror or pair)
     const bool     in_kernel_ring = (T <= kRingMargin);
     const uint32_t res_flag       = p.is_block_first ? 4u : 8u; // bit2=res_first, bit3=res_non_first
     k_attn::SconvTreeParent tp{};
@@ -909,6 +1019,84 @@ void AttnDispatcher::launch_conv_next_mix_fused(HipStream& s, const ConvNextMixF
         tp.active = true;
         for (uint32_t i = 0u; i < 4u; ++i) tp.pk[i] = tree_parent_pk_[i];
     }
+
+    const uint32_t next_blocks = p.num_blocks + (p.is_block_first ? 1u : 0u);
+    if (p.next_attn_q.valid() && next_blocks <= 4u) {
+        // Phase 6 Zero-`global_inv` 1-WG-per-Row Vertical Fusion A:
+        // Fuses MLP sconv + residual update + next-visit AttnResMix (+ Q=1 KV mirror or Pair) in ONE launch!
+        const uint32_t Q        = (!p.is_final_visit && p.next_is_full) ? 3u : 1u;
+        const uint32_t tap_flag = (p.export_tap && p.out_tap.valid()) ? 16u : 0u;
+
+        k_attn::SconvAttnResLaunchArgs fa{};
+        fa.sconv_x     = p.moe_out.dev_ptr;
+        fa.sconv_w     = p.mlp_sconv_w.dev_ptr;
+        fa.sconv_ring  = p.mlp_conv_ring.dev_ptr;
+        fa.sconv_out   = nullptr;
+        fa.attn_out    = p.attn_out.dev_ptr;
+        fa.step_params = p.step_params.dev_ptr;
+        fa.tree_parent = tp;
+        fa.Rr          = kSConvRingRows;
+        fa.pos0        = p.pos0;
+        fa.sconv_flags = (in_kernel_ring ? 1u : 0u) | res_flag;
+        fa.cscale      = kSConvInvSqrt5;
+        fa.blocks      = p.blocks.dev_ptr;
+        fa.partial     = p.partial.dev_ptr;
+        fa.queries     = p.next_attn_q.dev_ptr;
+        fa.out_tap     = p.out_tap.dev_ptr;
+        fa.num_rows    = T;
+        fa.hidden_size = kHiddenSize;
+        fa.num_blocks  = p.num_blocks;
+        fa.Q           = Q;
+        fa.eps         = kRmsNormEps;
+        fa.src_eps     = kSrcEps;
+
+        if (!p.next_is_looped || p.is_final_visit) {
+            const uint32_t mirror_flag = (Q == 1u && !p.is_final_visit) ? 32u : 0u;
+            fa.norm_w0   = p.next_norm_w[0].dev_ptr;
+            fa.norm_w1   = p.next_norm_w[1].dev_ptr;
+            fa.norm_w2   = p.next_norm_w[2].dev_ptr;
+            fa.out_x0    = p.out_x_q.dev_ptr;
+            fa.out_x1    = p.out_x_k.dev_ptr;
+            fa.out_x2    = p.out_x_v.dev_ptr;
+            fa.mix_flags = 2u | tap_flag | mirror_flag;
+            k_attn::hip_launch_sconv_attnres_mix(st, fa);
+            if (!in_kernel_ring && p.mlp_conv_ring.valid()) {
+                k_attn::hip_launch_sconv_ring_write(
+                    st, p.moe_out.dev_ptr, p.mlp_conv_ring.dev_ptr,
+                    p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+            }
+        } else {
+            const WorkLayout wl         = compute_work_layout(std::min(T, max_rows_));
+            const DeviceView dest_ws    = work_buf_.view(wl.dest_f32_off, static_cast<uint64_t>(Q) * T * kHiddenSize * sizeof(float));
+            const DeviceView pair_ws    = work_buf_.view(wl.phase_off, wl.pair_bytes);
+            const DeviceView h_ws       = work_buf_.view(wl.h_bf16_off, wl.h_bf16_bytes);
+            const DeviceView gn_ws      = work_buf_.view(wl.phase_off, wl.gn_bytes);
+            const DeviceView fg_ws      = work_buf_.view(wl.phase_off + align_up(wl.gn_bytes), wl.fg_bytes);
+            const DeviceView part_ss_ws = work_buf_.view(wl.part_ss_off, wl.part_ss_bytes);
+            const DeviceView deq_ws     = work_buf_.view(wl.deq_bf16_off, wl.deq_bf16_bytes);
+
+            fa.msgs_f32      = p.next_msgs_qkv.dev_ptr;
+            fa.out_f32       = dest_ws.dev_ptr;
+            fa.out_pair_bf16 = pair_ws.dev_ptr;
+            fa.S_pair        = 3u;
+            fa.mix_flags     = tap_flag;
+            k_attn::hip_launch_sconv_attnres_mix(st, fa);
+            if (!in_kernel_ring && p.mlp_conv_ring.valid()) {
+                k_attn::hip_launch_sconv_ring_write(
+                    st, p.moe_out.dev_ptr, p.mlp_conv_ring.dev_ptr,
+                    p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+            }
+
+            const DeviceView outs[3] = {p.out_x_q, p.out_x_k, p.out_x_v};
+            run_loop_blend(s, dest_ws, p.next_msgs_qkv,
+                           p.ctrl_down, p.ctrl_gain, p.ctrl_forget,
+                           p.next_norm_w, outs,
+                           T, /*S=*/3u, /*Sd=*/Q, p.exact_rows, /*pair_already_built=*/true,
+                           pair_ws, h_ws, gn_ws, fg_ws, part_ss_ws, deq_ws);
+        }
+        return;
+    }
+
     k_attn::hip_launch_sconv_static(
         st,
         p.moe_out.dev_ptr, p.mlp_sconv_w.dev_ptr, p.mlp_conv_ring.dev_ptr,
@@ -926,10 +1114,9 @@ void AttnDispatcher::launch_conv_next_mix_fused(HipStream& s, const ConvNextMixF
 
     if (!p.next_attn_q.valid()) return;
 
-    // 2. Next-visit AttnResMix (+ optional tap export + optional fused LoopBlend Pair RMSNorm)
-    const uint32_t next_blocks = p.num_blocks + (p.is_block_first ? 1u : 0u);
-    const uint32_t Q           = (!p.is_final_visit && p.next_is_full) ? 3u : 1u;
-    const uint32_t tap_flag    = (p.export_tap && p.out_tap.valid()) ? 16u : 0u;
+    // 2. Fallback Next-visit AttnResMix for next_blocks > 4
+    const uint32_t Q        = (!p.is_final_visit && p.next_is_full) ? 3u : 1u;
+    const uint32_t tap_flag = (p.export_tap && p.out_tap.valid()) ? 16u : 0u;
 
     if (!p.next_is_looped || p.is_final_visit) {
         k_attn::hip_launch_attnres_mix(
@@ -1078,68 +1265,133 @@ void AttnDispatcher::launch_wo_postnorm_route(HipStream& s, const WoPostNormRout
     const uint64_t   wo_bytes = static_cast<uint64_t>(T) * kHiddenSize * sizeof(uint16_t);
     WoProjDispatch   wo_cmd   = p.wo;
     if (!wo_cmd.out_proj.valid()) {
-        // Place temporary wo output in dest_f32_off (unused until after sconv reads it)
-        wo_cmd.out_proj = work_buf_.view(wl.dest_f32_off, wo_bytes);
+        // Place temporary wo output in tmp_x_off when looped & !fuse_gate so it NEVER aliases dest_f32_off
+        // during Phase 6 Fusion A (when fuse_gate is set, keep dest_f32_off and guard Fusion A below).
+        const uint64_t wo_off = (p.looped_pass && !p.wo.fuse_gate) ? wl.tmp_x_off : wl.dest_f32_off;
+        wo_cmd.out_proj = work_buf_.view(wo_off, wo_bytes);
     }
     launch_wo_proj(s, wo_cmd);
 
-    // 2. Attention short-conv -> out_attn_conv (now tmp wo_cmd.out_proj is dead!)
+    // 2+3. Attention short-conv + MLP AttnResMix (+ optional fused LoopBlend Pair RMSNorm) -> out_mlp_in
     const bool in_kernel_ring = (T <= kRingMargin);
     k_attn::SconvTreeParent tp{};
     if (tree_active_ && T == tree_rows_) {
         tp.active = true;
         for (uint32_t i = 0u; i < 4u; ++i) tp.pk[i] = tree_parent_pk_[i];
     }
-    k_attn::hip_launch_sconv_static(
-        st,
-        wo_cmd.out_proj.dev_ptr, p.attn_sconv_w.dev_ptr, p.attn_conv_ring.dev_ptr,
-        p.out_attn_conv.dev_ptr,
-        nullptr, nullptr, nullptr,
-        p.step_params.dev_ptr,
-        T, kHiddenSize, kSConvRingRows, p.pos0, 0u,
-        in_kernel_ring ? 1u : 0u, kSConvInvSqrt5,
-        tp.active ? &tp : nullptr);
-    if (!in_kernel_ring && p.attn_conv_ring.valid()) {
-        k_attn::hip_launch_sconv_ring_write(
-            st, wo_cmd.out_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
-            p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
-    }
+    const uint32_t   base_flags = p.is_block_first ? 4u : 1u;
+    const DeviceView dest_ws    = work_buf_.view(wl.dest_f32_off, static_cast<uint64_t>(T) * kHiddenSize * sizeof(float));
+    const bool       can_fuse   = (p.num_blocks <= 4u) &&
+                                  (!p.looped_pass || wo_cmd.out_proj.dev_ptr != dest_ws.dev_ptr);
 
-    // 3. MLP AttnResMix (+ optional fused LoopBlend Pair RMSNorm) -> out_mlp_in
-    const uint32_t base_flags = p.is_block_first ? 4u : 1u;
-    if (!p.looped_pass) {
-        k_attn::hip_launch_attnres_mix(
-            st,
-            p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
-            p.mlp_query.dev_ptr,
-            p.mlp_norm_w.dev_ptr, nullptr, nullptr,
-            p.out_mlp_in.dev_ptr, nullptr, nullptr,
-            nullptr, nullptr,
-            T, kHiddenSize, p.num_blocks, 1u,
-            base_flags | 2u,
-            kRmsNormEps, kSrcEps);
+    if (can_fuse) {
+        // Phase 6 Zero-`global_inv` 1-WG-per-Row Vertical Fusion A (all 48 visits, 0-bit-diff!)
+        k_attn::SconvAttnResLaunchArgs fa{};
+        fa.sconv_x     = wo_cmd.out_proj.dev_ptr;
+        fa.sconv_w     = p.attn_sconv_w.dev_ptr;
+        fa.sconv_ring  = p.attn_conv_ring.dev_ptr;
+        fa.sconv_out   = p.out_attn_conv.dev_ptr;
+        fa.step_params = p.step_params.dev_ptr;
+        fa.tree_parent = tp;
+        fa.Rr          = kSConvRingRows;
+        fa.pos0        = p.pos0;
+        fa.sconv_flags = in_kernel_ring ? 1u : 0u;
+        fa.cscale      = kSConvInvSqrt5;
+        fa.blocks      = p.blocks.dev_ptr;
+        fa.partial     = p.partial.dev_ptr;
+        fa.queries     = p.mlp_query.dev_ptr;
+        fa.num_rows    = T;
+        fa.hidden_size = kHiddenSize;
+        fa.num_blocks  = p.num_blocks;
+        fa.Q           = 1u;
+        fa.eps         = kRmsNormEps;
+        fa.src_eps     = kSrcEps;
+
+        if (!p.looped_pass) {
+            fa.norm_w0   = p.mlp_norm_w.dev_ptr;
+            fa.out_x0    = p.out_mlp_in.dev_ptr;
+            fa.mix_flags = base_flags | 2u;
+            k_attn::hip_launch_sconv_attnres_mix(st, fa);
+            if (!in_kernel_ring && p.attn_conv_ring.valid()) {
+                k_attn::hip_launch_sconv_ring_write(
+                    st, wo_cmd.out_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
+                    p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+            }
+        } else {
+            const DeviceView pair_ws    = work_buf_.view(wl.phase_off, wl.pair_bytes);
+            const DeviceView h_ws       = work_buf_.view(wl.h_bf16_off, wl.h_bf16_bytes);
+            const DeviceView gn_ws      = work_buf_.view(wl.phase_off, wl.gn_bytes);
+            const DeviceView fg_ws      = work_buf_.view(wl.phase_off + align_up(wl.gn_bytes), wl.fg_bytes);
+            const DeviceView part_ss_ws = work_buf_.view(wl.part_ss_off, wl.part_ss_bytes);
+            const DeviceView deq_ws     = work_buf_.view(wl.deq_bf16_off, wl.deq_bf16_bytes);
+
+            fa.msgs_f32      = p.msg_mlp.dev_ptr;
+            fa.out_f32       = dest_ws.dev_ptr;
+            fa.out_pair_bf16 = pair_ws.dev_ptr;
+            fa.S_pair        = 1u;
+            fa.mix_flags     = base_flags;
+            k_attn::hip_launch_sconv_attnres_mix(st, fa);
+            if (!in_kernel_ring && p.attn_conv_ring.valid()) {
+                k_attn::hip_launch_sconv_ring_write(
+                    st, wo_cmd.out_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
+                    p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+            }
+
+            run_loop_blend(s, dest_ws, p.msg_mlp,
+                           &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget,
+                           &p.mlp_norm_w, &p.out_mlp_in,
+                           T, /*S=*/1u, /*Sd=*/1u, p.wo.exact_rows, /*pair_already_built=*/true,
+                           pair_ws, h_ws, gn_ws, fg_ws, part_ss_ws, deq_ws);
+        }
     } else {
-        const DeviceView dest_ws    = work_buf_.view(wl.dest_f32_off, static_cast<uint64_t>(T) * kHiddenSize * sizeof(float));
-        const DeviceView pair_ws    = work_buf_.view(wl.phase_off, wl.pair_bytes);
-        const DeviceView h_ws       = work_buf_.view(wl.h_bf16_off, wl.h_bf16_bytes);
-        const DeviceView gn_ws      = work_buf_.view(wl.phase_off, wl.gn_bytes);
-        const DeviceView fg_ws      = work_buf_.view(wl.phase_off + align_up(wl.gn_bytes), wl.fg_bytes);
-        const DeviceView part_ss_ws = work_buf_.view(wl.part_ss_off, wl.part_ss_bytes);
-        const DeviceView deq_ws     = work_buf_.view(wl.deq_bf16_off, wl.deq_bf16_bytes);
-
-        k_attn::hip_launch_attnres_mix_pair(
+        k_attn::hip_launch_sconv_static(
             st,
-            p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
-            p.mlp_query.dev_ptr, p.msg_mlp.dev_ptr,
-            dest_ws.dev_ptr, pair_ws.dev_ptr, nullptr,
-            T, kHiddenSize, p.num_blocks, /*Q=*/1u, /*S_pair=*/1u,
-            base_flags, kSrcEps);
+            wo_cmd.out_proj.dev_ptr, p.attn_sconv_w.dev_ptr, p.attn_conv_ring.dev_ptr,
+            p.out_attn_conv.dev_ptr,
+            nullptr, nullptr, nullptr,
+            p.step_params.dev_ptr,
+            T, kHiddenSize, kSConvRingRows, p.pos0, 0u,
+            in_kernel_ring ? 1u : 0u, kSConvInvSqrt5,
+            tp.active ? &tp : nullptr);
+        if (!in_kernel_ring && p.attn_conv_ring.valid()) {
+            k_attn::hip_launch_sconv_ring_write(
+                st, wo_cmd.out_proj.dev_ptr, p.attn_conv_ring.dev_ptr,
+                p.step_params.dev_ptr, T, kHiddenSize, kSConvRingRows, p.pos0);
+        }
 
-        run_loop_blend(s, dest_ws, p.msg_mlp,
-                       &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget,
-                       &p.mlp_norm_w, &p.out_mlp_in,
-                       T, /*S=*/1u, /*Sd=*/1u, p.wo.exact_rows, /*pair_already_built=*/true,
-                       pair_ws, h_ws, gn_ws, fg_ws, part_ss_ws, deq_ws);
+        if (!p.looped_pass) {
+            k_attn::hip_launch_attnres_mix(
+                st,
+                p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
+                p.mlp_query.dev_ptr,
+                p.mlp_norm_w.dev_ptr, nullptr, nullptr,
+                p.out_mlp_in.dev_ptr, nullptr, nullptr,
+                nullptr, nullptr,
+                T, kHiddenSize, p.num_blocks, 1u,
+                base_flags | 2u,
+                kRmsNormEps, kSrcEps);
+        } else {
+            const DeviceView pair_ws    = work_buf_.view(wl.phase_off, wl.pair_bytes);
+            const DeviceView h_ws       = work_buf_.view(wl.h_bf16_off, wl.h_bf16_bytes);
+            const DeviceView gn_ws      = work_buf_.view(wl.phase_off, wl.gn_bytes);
+            const DeviceView fg_ws      = work_buf_.view(wl.phase_off + align_up(wl.gn_bytes), wl.fg_bytes);
+            const DeviceView part_ss_ws = work_buf_.view(wl.part_ss_off, wl.part_ss_bytes);
+            const DeviceView deq_ws     = work_buf_.view(wl.deq_bf16_off, wl.deq_bf16_bytes);
+
+            k_attn::hip_launch_attnres_mix_pair(
+                st,
+                p.blocks.dev_ptr, p.partial.dev_ptr, p.out_attn_conv.dev_ptr,
+                p.mlp_query.dev_ptr, p.msg_mlp.dev_ptr,
+                dest_ws.dev_ptr, pair_ws.dev_ptr, nullptr,
+                T, kHiddenSize, p.num_blocks, /*Q=*/1u, /*S_pair=*/1u,
+                base_flags, kSrcEps);
+
+            run_loop_blend(s, dest_ws, p.msg_mlp,
+                           &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget,
+                           &p.mlp_norm_w, &p.out_mlp_in,
+                           T, /*S=*/1u, /*Sd=*/1u, p.wo.exact_rows, /*pair_already_built=*/true,
+                           pair_ws, h_ws, gn_ws, fg_ws, part_ss_ws, deq_ws);
+        }
     }
 
     // 4+5. MoE Router Top-8 (+ Fused Option A GPU Expert Union Builder for T <= 16)
@@ -1188,9 +1440,13 @@ void AttnDispatcher::launch_wo_postnorm_route(HipStream& s, const WoPostNormRout
 void AttnDispatcher::launch_attn_decode_fused(HipStream& s, const AttnDecodeFusedDispatch& p) {
 #ifdef MAGNETO_ENABLE_HIP
     if (p.num_rows == 0u) return;
-    const uint32_t R          = std::clamp(p.num_rows, 1u, kMaxDecodeRows);
-    const bool     has_tree   = tree_active_ && (tree_rows_ == R);
-    const uint32_t num_splits = choose_decode_splits(p, kMaxDecodeSplits, has_tree);
+    const uint32_t R = std::clamp(p.num_rows, 1u, kMaxDecodeRows);
+    bool has_tree = tree_active_ && (tree_rows_ == R);
+    for (uint32_t r = 0u; r < R && !has_tree; ++r) {
+        if (p.ancestor_mask[r] != 0u || p.pos_lane[r] != 0u) has_tree = true;
+    }
+    const DecodeSplitPlan plan = choose_decode_splits(p, kMaxDecodeSplits, has_tree);
+    const uint32_t num_splits  = plan.num_splits;
 
     const DecodeScratchLayout dl = compute_decode_layout(R, num_splits);
     const DeviceView ws = (p.scratch_split_kv.valid() && p.scratch_split_kv.size >= dl.total_bytes)
@@ -1242,6 +1498,7 @@ void AttnDispatcher::launch_attn_decode_fused(HipStream& s, const AttnDecodeFuse
     a.open_verify    = p.open_verify;
     a.exact_rows     = p.exact_rows;
     a.has_hot_bf16   = p.kv_hot_bf16.valid();
+    a.use_shared_rb4 = plan.use_shared_rb4;
 
     k_attn::hip_launch_attn_decode_fused(s.native_handle(), a);
 #else
@@ -1269,9 +1526,21 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
     uint32_t num_splits = 1u;
     if (!p.slots_dev.valid() || p.max_pos > 0u) {
         const uint32_t max_vis = p.is_full_visit ? (max_pos_eff + 1u) : std::min(kSlidingWindow, max_pos_eff + 1u);
-        num_splits = std::clamp(ceil_div_u32(max_vis, 256u), 1u, kMaxDecodeSplits);
+        if (R_s == 1u && ((max_vis <= 256u) ||
+                          (B >= 8u && (!p.is_full_visit || max_vis <= 1024u)) ||
+                          (B >= 4u && max_vis <= 512u))) {
+            // `H=24 * B >= 192` WGs (3-6 WGs/CU!) saturates all 64 CUs with `num_splits = 1`,
+            // skipping 40-48 `k_attn_decode_batch_combine` launches/step with 0-bit-diff!
+            num_splits = 1u;
+        } else {
+            num_splits = std::clamp(ceil_div_u32(max_vis, 256u), 1u, kMaxDecodeSplits);
+        }
     } else {
-        num_splits = p.is_full_visit ? kMaxDecodeSplits : std::min(kMaxDecodeSplits, 4u);
+        if (R_s == 1u && !p.is_full_visit && B >= 8u) {
+            num_splits = 1u;
+        } else {
+            num_splits = p.is_full_visit ? kMaxDecodeSplits : std::min(kMaxDecodeSplits, 4u);
+        }
     }
 
     // Clamp `num_splits` so `compute_decode_layout(M, num_splits)` fits cleanly inside scratch!
@@ -1284,7 +1553,7 @@ void AttnDispatcher::launch_attn_decode_batch(HipStream& s, const AttnDecodeBatc
 
     const uint32_t waves_per_split = (R_s == 1u)
         ? (kNumQHeads * 4u * B)
-        : (kNumKVHeads * 4u * B * ceil_div_u32(R_s, 2u));
+        : (kNumKVHeads * 4u * B * ceil_div_u32(R_s, 4u));
     if (hits_2048_wave_stall(num_splits * waves_per_split)) {
         bool fixed = false;
         for (uint32_t d = 1u; d <= 3u && num_splits + d <= kMaxDecodeSplits; ++d) {

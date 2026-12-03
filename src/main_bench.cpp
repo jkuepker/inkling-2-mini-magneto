@@ -10,6 +10,7 @@
 //   - `speed`         Combined speed sweep (and `--abba` paired A/B mode)
 //   - `g0`            Quick live GPU smoke check
 
+#include "cache/scheduler.hpp"
 #include "magneto/engine.hpp"
 #include "magneto/format.hpp"
 #include "magneto/tokenizer.hpp"
@@ -33,6 +34,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -636,13 +638,15 @@ struct BatchOutcome {
     std::string   error;
 };
 
-// Submits all `batch` requests synchronously in one tight burst (eliminating `std::async`
-// thread-spawn stagger so all `B` slots enter continuous batching together) and measures BOTH
+// Submits all `batch` requests synchronously in one tight burst (holding `global_inflight_burst_submits()`
+// when `stagger_ms == 0` so all `B` slots enter continuous batching together at Step 0, or sleeping
+// `stagger_ms` between submits to emulate realistic HTTP arrival jitter) and measures BOTH
 // end-to-end wall time AND strictly post-prefill sustained concurrent decode throughput!
 BatchOutcome run_batch_requests(magneto::Engine& engine,
                                 uint64_t& next_req_id,
                                 std::vector<std::vector<int32_t>> prompts,
-                                const magneto::SamplingParams& sampling) {
+                                const magneto::SamplingParams& sampling,
+                                double stagger_ms = 0.0) {
     const uint32_t batch = static_cast<uint32_t>(prompts.size());
     BatchOutcome bout{};
     if (batch == 0u) return bout;
@@ -668,83 +672,103 @@ BatchOutcome run_batch_requests(magneto::Engine& engine,
     slots.reserve(batch);
 
     sync->t_submit = Clock::now();
-    for (uint32_t s = 0u; s < batch; ++s) {
-        magneto::GenerationRequest req;
-        req.request_id    = next_req_id++;
-        req.prompt_tokens = std::move(prompts[s]);
-        req.sampling      = sampling;
-        req.stream        = true;
-
-        auto prom      = std::make_shared<std::promise<RunOutcome>>();
-        auto fut       = prom->get_future();
-        auto saw_first = std::make_shared<std::atomic<bool>>(false);
-        auto ttft_ms   = std::make_shared<std::atomic<double>>(0.0);
-        auto gen_cnt   = std::make_shared<std::atomic<uint32_t>>(0);
-        auto completed = std::make_shared<std::atomic<bool>>(false);
-        auto tok_buf   = std::make_shared<std::vector<int32_t>>();
-        tok_buf->reserve(sampling.max_tokens);
-
-        const magneto::Status st = engine.submit(
-            std::move(req),
-            [sync, prom, saw_first, ttft_ms, gen_cnt, completed, tok_buf](const magneto::TokenStreamEvent& ev) {
-                const auto now = Clock::now();
-                if (!ev.token_ids.empty()) {
-                    const uint32_t n_toks = static_cast<uint32_t>(ev.token_ids.size());
-                    tok_buf->insert(tok_buf->end(), ev.token_ids.begin(), ev.token_ids.end());
-                    bool expected = false;
-                    if (saw_first->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-                        const double ms = std::chrono::duration<double, std::milli>(now - sync->t_submit).count();
-                        ttft_ms->store(ms, std::memory_order_relaxed);
-                        if (sync->prefilled_cnt.fetch_add(1u, std::memory_order_acq_rel) + 1u == sync->batch_size) {
-                            std::lock_guard<std::mutex> lk(sync->timing_mu);
-                            sync->t_decode_start = now;
-                            sync->decode_started.store(true, std::memory_order_release);
-                        }
-                        // Any extra tokens bundled with token 0 after all slots prefilled count in decode window
-                        if (n_toks > 1u && sync->decode_started.load(std::memory_order_acquire)) {
-                            sync->decode_window_tokens.fetch_add(n_toks - 1u, std::memory_order_relaxed);
-                        }
-                    } else if (sync->decode_started.load(std::memory_order_acquire)) {
-                        sync->decode_window_tokens.fetch_add(n_toks, std::memory_order_relaxed);
-                    }
-                    gen_cnt->fetch_add(n_toks, std::memory_order_relaxed);
+    {
+        struct BurstSubmitGuard {
+            bool active = false;
+            explicit BurstSubmitGuard(bool en) noexcept : active(en) {
+                if (active) {
+                    magneto::cache::global_inflight_burst_submits().fetch_add(1u, std::memory_order_acq_rel);
                 }
-
-                if (ev.finish_reason != magneto::FinishReason::None) {
-                    if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                        {
-                            std::lock_guard<std::mutex> lk(sync->timing_mu);
-                            sync->t_last_done = now;
-                        }
-                        RunOutcome out;
-                        out.metrics          = ev.metrics;
-                        out.token_ids        = std::move(*tok_buf);
-                        out.total_ms         = std::chrono::duration<double, std::milli>(now - sync->t_submit).count();
-                        out.ttft_ms          = saw_first->load(std::memory_order_relaxed)
-                                                   ? ttft_ms->load(std::memory_order_relaxed)
-                                                   : out.total_ms;
-                        out.generated_tokens = std::max(ev.metrics.completion_tokens,
-                                                        gen_cnt->load(std::memory_order_relaxed));
-                        const double d_ms    = (ev.metrics.decode_ms > 0.0)
-                                                   ? ev.metrics.decode_ms
-                                                   : std::max(0.0, out.total_ms - out.ttft_ms);
-                        out.decode_tok_s     = (d_ms > 0.0 && out.generated_tokens > 1u)
-                                                   ? (1000.0 * static_cast<double>(out.generated_tokens - 1u) / d_ms)
-                                                   : 0.0;
-                        out.finish           = ev.finish_reason;
-                        out.error            = ev.error_message;
-                        prom->set_value(std::move(out));
-                    }
+            }
+            ~BurstSubmitGuard() {
+                if (active) {
+                    magneto::cache::global_inflight_burst_submits().fetch_sub(1u, std::memory_order_acq_rel);
                 }
-            });
+            }
+        } burst_guard(batch >= 2u && stagger_ms <= 0.0);
 
-        if (!st.ok()) {
-            RunOutcome fail;
-            fail.finish = magneto::FinishReason::Error;
-            fail.error  = st.message;
-            prom->set_value(std::move(fail));
+        for (uint32_t s = 0u; s < batch; ++s) {
+            if (s > 0u && stagger_ms > 0.0) {
+                std::this_thread::sleep_for(
+                    std::chrono::microseconds(static_cast<int64_t>(stagger_ms * 1000.0)));
+            }
+            magneto::GenerationRequest req;
+            req.request_id    = next_req_id++;
+            req.prompt_tokens = std::move(prompts[s]);
+            req.sampling      = sampling;
+            req.stream        = true;
+
+            auto prom      = std::make_shared<std::promise<RunOutcome>>();
+            auto fut       = prom->get_future();
+            auto saw_first = std::make_shared<std::atomic<bool>>(false);
+            auto ttft_ms   = std::make_shared<std::atomic<double>>(0.0);
+            auto gen_cnt   = std::make_shared<std::atomic<uint32_t>>(0);
+            auto completed = std::make_shared<std::atomic<bool>>(false);
+            auto tok_buf   = std::make_shared<std::vector<int32_t>>();
+            tok_buf->reserve(sampling.max_tokens);
+
+            const magneto::Status st = engine.submit(
+                std::move(req),
+                [sync, prom, saw_first, ttft_ms, gen_cnt, completed, tok_buf](const magneto::TokenStreamEvent& ev) {
+                    const auto now = Clock::now();
+                    if (!ev.token_ids.empty()) {
+                        const uint32_t n_toks = static_cast<uint32_t>(ev.token_ids.size());
+                        tok_buf->insert(tok_buf->end(), ev.token_ids.begin(), ev.token_ids.end());
+                        bool expected = false;
+                        if (saw_first->compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                            const double ms = std::chrono::duration<double, std::milli>(now - sync->t_submit).count();
+                            ttft_ms->store(ms, std::memory_order_relaxed);
+                            if (sync->prefilled_cnt.fetch_add(1u, std::memory_order_acq_rel) + 1u == sync->batch_size) {
+                                std::lock_guard<std::mutex> lk(sync->timing_mu);
+                                sync->t_decode_start = now;
+                                sync->decode_started.store(true, std::memory_order_release);
+                            }
+                            // Any extra tokens bundled with token 0 after all slots prefilled count in decode window
+                            if (n_toks > 1u && sync->decode_started.load(std::memory_order_acquire)) {
+                                sync->decode_window_tokens.fetch_add(n_toks - 1u, std::memory_order_relaxed);
+                            }
+                        } else if (sync->decode_started.load(std::memory_order_acquire)) {
+                            sync->decode_window_tokens.fetch_add(n_toks, std::memory_order_relaxed);
+                        }
+                        gen_cnt->fetch_add(n_toks, std::memory_order_relaxed);
+                    }
+
+                    if (ev.finish_reason != magneto::FinishReason::None) {
+                        if (!completed->exchange(true, std::memory_order_acq_rel)) {
+                            {
+                                std::lock_guard<std::mutex> lk(sync->timing_mu);
+                                sync->t_last_done = now;
+                            }
+                            RunOutcome out;
+                            out.metrics          = ev.metrics;
+                            out.token_ids        = std::move(*tok_buf);
+                            out.total_ms         = std::chrono::duration<double, std::milli>(now - sync->t_submit).count();
+                            out.ttft_ms          = saw_first->load(std::memory_order_relaxed)
+                                                       ? ttft_ms->load(std::memory_order_relaxed)
+                                                       : out.total_ms;
+                            out.generated_tokens = std::max(ev.metrics.completion_tokens,
+                                                            gen_cnt->load(std::memory_order_relaxed));
+                            const double d_ms    = (ev.metrics.decode_ms > 0.0)
+                                                       ? ev.metrics.decode_ms
+                                                       : std::max(0.0, out.total_ms - out.ttft_ms);
+                            out.decode_tok_s     = (d_ms > 0.0 && out.generated_tokens > 1u)
+                                                       ? (1000.0 * static_cast<double>(out.generated_tokens - 1u) / d_ms)
+                                                       : 0.0;
+                            out.finish           = ev.finish_reason;
+                            out.error            = ev.error_message;
+                            prom->set_value(std::move(out));
+                        }
+                    }
+                });
+
+            if (!st.ok()) {
+                RunOutcome fail;
+                fail.finish = magneto::FinishReason::Error;
+                fail.error  = st.message;
+                prom->set_value(std::move(fail));
+            }
+            slots.push_back(SlotFuture{std::move(prom), std::move(fut)});
         }
-        slots.push_back(SlotFuture{std::move(prom), std::move(fut)});
     }
 
     double sum_ttft = 0.0, max_ttft = 0.0, sum_stream_dec = 0.0;
@@ -821,6 +845,7 @@ struct BenchCli {
     float                 arm_b_cut = 0.50f;
     float                 temperature = 0.0f;
     uint64_t              seed = 42;
+    double                stagger_ms = 0.0;
     std::string           prompt_style = "realistic"; // realistic | synthetic
     std::string           golden_path;
     std::string           prompt_ids_csv;
@@ -864,6 +889,9 @@ void print_usage() {
         << "  --draft-tier bf16|fp8|nvfp4_sidecar  --spec-k <N>  --max-tree-rows <N>  --cut <f>  --no-adaptive-cut\n"
         << "  --contexts <csv>             Prompt lengths (alias: `--sizes`; decode: 128,1024,4096,16384)\n"
         << "  --batch <csv>                Batch/concurrency list (alias: --concurrency, e.g. 1,4,16)\n"
+        << "  --batch-dflash-max-b <N>     Set MAGNETO_BATCH_DFLASH_MAX_B (1|4|8|16) for A/B sweeps\n"
+        << "  --batch-dflash-k <K>         Set MAGNETO_BATCH_DFLASH_K (1..7) for uniform K A/B sweeps\n"
+        << "  --stagger-ms <f>             Optional inter-request arrival stagger in ms (default: 0.0)\n"
         << "  --gen-tokens <N>             Tokens to generate per trial (alias: `--gen`; decode: 128; parity: 32)\n"
         << "  --reps <N>                   Measured repetitions after 1 warmup (default: 3)\n"
         << "  --prefill-chunk <N>          Prefill chunk size (default: 2048)\n"
@@ -992,6 +1020,14 @@ BenchCli parse_cli(int argc, char** argv) {
             c.batches = parse_u32_list(need(i, a.c_str()));
             if (c.batches.empty()) c.batches = {1};
             c.batches_explicit = true;
+        } else if (a == "--batch-dflash-max-b") {
+            const std::string v = need(i, "--batch-dflash-max-b");
+            ::setenv("MAGNETO_BATCH_DFLASH_MAX_B", v.c_str(), 1);
+        } else if (a == "--batch-dflash-k") {
+            const std::string v = need(i, "--batch-dflash-k");
+            ::setenv("MAGNETO_BATCH_DFLASH_K", v.c_str(), 1);
+        } else if (a == "--stagger-ms") {
+            c.stagger_ms = std::max(0.0, std::stod(need(i, "--stagger-ms")));
         } else if (a == "--gen" || a == "--gen-tokens") {
             c.gen_tokens = static_cast<uint32_t>(std::stoul(need(i, a.c_str())));
             c.gen_explicit = true;
@@ -1348,6 +1384,8 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
     sp.ignore_eos  = true;
 
     const auto info = engine.server_info();
+    const uint32_t active_max_b = magneto::InklingGraph::resolve_batch_dflash_max_b();
+    const uint32_t active_k_ov  = magneto::InklingGraph::resolve_batch_dflash_k_override();
     std::cout << "BENCH config mode=" << cli.mode
               << " tier=" << info.weight_tier
               << " kv=" << info.kv_dtype
@@ -1355,6 +1393,9 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
               << " hip_graphs=" << (info.hip_graphs_enabled ? "on" : "off")
               << " prefill_chunk=" << info.prefill_chunk
               << " max_model_len=" << info.max_model_len
+              << " batch_dflash_max_b=" << active_max_b
+              << " batch_dflash_k=" << active_k_ov
+              << " stagger_ms=" << std::fixed << std::setprecision(2) << cli.stagger_ms
               << " prompt_style=" << pb.style();
     if (!pb.tokenizer_dir().empty()) {
         std::cout << " tokenizer=" << pb.tokenizer_dir();
@@ -1372,6 +1413,9 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
          << "  \"prompt_style\": \"" << json_escape(pb.style()) << "\",\n"
          << "  \"prefill_chunk\": " << info.prefill_chunk << ",\n"
          << "  \"max_model_len\": " << info.max_model_len << ",\n"
+         << "  \"batch_dflash_max_b\": " << active_max_b << ",\n"
+         << "  \"batch_dflash_k_override\": " << active_k_ov << ",\n"
+         << "  \"stagger_ms\": " << cli.stagger_ms << ",\n"
          << "  \"hip_graphs\": " << (info.hip_graphs_enabled ? "true" : "false") << ",\n"
          << "  \"runs\": [\n";
 
@@ -1396,6 +1440,7 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
 
             for (uint32_t rep = 0; rep <= cli.reps; ++rep) {
                 auto prompt = pb.make_prompt(sz, cli.seed + req_id * 101ULL);
+                const auto pre_snap = engine.metrics_snapshot();
                 const RunOutcome r = run_sync_request(engine, req_id++, std::move(prompt), sp);
                 if (r.finish == magneto::FinishReason::Error) {
                     std::cerr << "Benchmark request failed (size=" << sz << "): " << r.error << "\n";
@@ -1406,6 +1451,13 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                 const SpecTelemetry st = compute_spec_telemetry(
                     r.metrics.spec_proposed, r.metrics.spec_accepted, r.metrics.spec_steps);
                 const auto snap = engine.metrics_snapshot();
+                const uint64_t dh = (snap.hip_graph_hits_total >= pre_snap.hip_graph_hits_total)
+                                        ? (snap.hip_graph_hits_total - pre_snap.hip_graph_hits_total) : 0ULL;
+                const uint64_t dm = (snap.hip_graph_misses_total >= pre_snap.hip_graph_misses_total)
+                                        ? (snap.hip_graph_misses_total - pre_snap.hip_graph_misses_total) : 0ULL;
+                const double hit_pct = (dh + dm > 0ULL)
+                                           ? (100.0 * static_cast<double>(dh) / static_cast<double>(dh + dm))
+                                           : 100.0;
 
                 std::cout << "size=" << sz << " batch=1 rep=" << rep << (is_warmup ? " (warmup)" : "")
                           << " [" << regime << "]"
@@ -1413,8 +1465,8 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                           << " prefill=" << std::setprecision(1) << r.prefill_tok_s << "tok/s"
                           << " decode=" << r.decode_tok_s << "tok/s"
                           << " accept_len=" << std::setprecision(2) << st.effective_tok_per_step
-                          << " hip_graph=" << snap.hip_graph_hits_total << "/"
-                          << (snap.hip_graph_hits_total + snap.hip_graph_misses_total)
+                          << " hip_graph=" << dh << "/" << (dh + dm)
+                          << " (" << std::setprecision(1) << hit_pct << "%)"
                           << " spec_acc=" << st.spec_accepted << "/" << st.spec_proposed << "\n";
 
                 if (!is_warmup) {
@@ -1443,6 +1495,9 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                          << ",\"generated_tokens\":" << r.generated_tokens
                          << ",\"hip_graph_hits\":" << snap.hip_graph_hits_total
                          << ",\"hip_graph_misses\":" << snap.hip_graph_misses_total
+                         << ",\"hip_graph_delta_hits\":" << dh
+                         << ",\"hip_graph_delta_misses\":" << dm
+                         << ",\"hip_graph_hit_pct\":" << hit_pct
                          << ",\"spec_proposed\":" << st.spec_proposed
                          << ",\"spec_accepted\":" << st.spec_accepted
                          << ",\"effective_tok_per_step\":" << st.effective_tok_per_step << "}";
@@ -1479,12 +1534,17 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
         }
     }
 
-    // Batched / concurrent sweeps (`--batch 4,16`) — all B requests submitted together in one tight burst;
-    // `agg_decode` measures strictly post-prefill sustained concurrent decode throughput (matching `localeval speed`)!
+    // Batched / concurrent sweeps (`--batch 4,16`) — all B requests submitted together in one tight burst
+    // (or staggered via `--stagger-ms`); reports both `e2e_tok_s` and post-prefill `pure_decode_tok_s`!
     for (const uint32_t batch : cli.batches) {
         if (batch <= 1u) continue;
         for (const uint32_t sz : cli.sizes) {
             if (sz >= cli.engine_cfg.max_model_len) continue;
+            double sum_mean_ttft = 0.0, sum_max_ttft = 0.0, sum_pure_dec = 0.0, sum_e2e = 0.0;
+            uint64_t sum_dh = 0ULL, sum_dm = 0ULL;
+            uint64_t b_prop = 0ULL, b_acc = 0ULL, b_steps = 0ULL;
+            uint32_t meas_reps = 0u;
+
             for (uint32_t rep = 0; rep <= cli.reps; ++rep) {
                 std::vector<std::vector<int32_t>> prompts;
                 prompts.reserve(batch);
@@ -1493,7 +1553,8 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                     prompts.push_back(pb.make_prompt(sz, seed_s));
                 }
 
-                const BatchOutcome bo = run_batch_requests(engine, req_id, std::move(prompts), sp);
+                const auto pre_bsnap = engine.metrics_snapshot();
+                const BatchOutcome bo = run_batch_requests(engine, req_id, std::move(prompts), sp, cli.stagger_ms);
                 if (!bo.ok) {
                     std::cerr << "Batch request failed (batch=" << batch << " size=" << sz
                               << "): " << bo.error << "\n";
@@ -1501,20 +1562,39 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                 }
                 const bool is_warmup = (rep == 0u);
                 const auto bsnap = engine.metrics_snapshot();
+                const uint64_t dh = (bsnap.hip_graph_hits_total >= pre_bsnap.hip_graph_hits_total)
+                                        ? (bsnap.hip_graph_hits_total - pre_bsnap.hip_graph_hits_total) : 0ULL;
+                const uint64_t dm = (bsnap.hip_graph_misses_total >= pre_bsnap.hip_graph_misses_total)
+                                        ? (bsnap.hip_graph_misses_total - pre_bsnap.hip_graph_misses_total) : 0ULL;
+                const double hit_pct = (dh + dm > 0ULL)
+                                           ? (100.0 * static_cast<double>(dh) / static_cast<double>(dh + dm))
+                                           : 100.0;
+
                 std::cout << "batch=" << batch << " size=" << sz << " rep=" << rep
                           << (is_warmup ? " (warmup)" : "")
                           << " mean_ttft=" << std::fixed << std::setprecision(2) << bo.mean_ttft_ms << "ms"
                           << " max_ttft=" << bo.max_ttft_ms << "ms"
                           << " dec_ms=" << bo.decode_wall_ms << "ms"
                           << " stream_decode=" << std::setprecision(1) << bo.mean_stream_dec << "tok/s"
-                          << " agg_decode=" << bo.agg_decode_tok_s << "tok/s"
+                          << " pure_decode=" << bo.agg_decode_tok_s << "tok/s"
                           << " e2e=" << bo.e2e_tok_s << "tok/s"
                           << " accept_len=" << std::setprecision(2) << bo.spec.effective_tok_per_step
-                          << " hip_graph=" << bsnap.hip_graph_hits_total << "/"
-                          << (bsnap.hip_graph_hits_total + bsnap.hip_graph_misses_total)
+                          << " hip_graph=" << dh << "/" << (dh + dm)
+                          << " (" << std::setprecision(1) << hit_pct << "%)"
                           << " spec_acc=" << bo.spec.spec_accepted << "/" << bo.spec.spec_proposed << "\n";
 
                 if (!is_warmup) {
+                    sum_mean_ttft += bo.mean_ttft_ms;
+                    sum_max_ttft  += bo.max_ttft_ms;
+                    sum_pure_dec  += bo.agg_decode_tok_s;
+                    sum_e2e       += bo.e2e_tok_s;
+                    sum_dh        += dh;
+                    sum_dm        += dm;
+                    b_prop        += bo.spec.spec_proposed;
+                    b_acc         += bo.spec.spec_accepted;
+                    b_steps       += bo.spec.spec_steps;
+                    ++meas_reps;
+
                     if (!first_conc) conc_json << ",\n";
                     first_conc = false;
                     conc_json << "    {\"batch\":" << batch
@@ -1527,14 +1607,35 @@ int run_speed_sweep(magneto::Engine& engine, const BenchCli& cli, const PromptBu
                               << ",\"max_ttft_ms\":" << bo.max_ttft_ms
                               << ",\"mean_stream_decode_tok_s\":" << bo.mean_stream_dec
                               << ",\"agg_decode_tok_s\":" << bo.agg_decode_tok_s
+                              << ",\"pure_decode_tok_s\":" << bo.agg_decode_tok_s
                               << ",\"e2e_tok_s\":" << bo.e2e_tok_s
                               << ",\"total_generated_tokens\":" << bo.total_gen
                               << ",\"hip_graph_hits\":" << bsnap.hip_graph_hits_total
                               << ",\"hip_graph_misses\":" << bsnap.hip_graph_misses_total
+                              << ",\"hip_graph_delta_hits\":" << dh
+                              << ",\"hip_graph_delta_misses\":" << dm
+                              << ",\"hip_graph_hit_pct\":" << hit_pct
                               << ",\"spec_proposed\":" << bo.spec.spec_proposed
                               << ",\"spec_accepted\":" << bo.spec.spec_accepted
                               << ",\"effective_tok_per_step\":" << bo.spec.effective_tok_per_step << "}";
                 }
+            }
+
+            if (meas_reps > 0u) {
+                const SpecTelemetry b_agg = compute_spec_telemetry(
+                    static_cast<uint32_t>(b_prop), static_cast<uint32_t>(b_acc), static_cast<uint32_t>(b_steps));
+                const double agg_hit_pct = (sum_dh + sum_dm > 0ULL)
+                                               ? (100.0 * static_cast<double>(sum_dh) / static_cast<double>(sum_dh + sum_dm))
+                                               : 100.0;
+                std::cout << "BATCH_SUMMARY batch=" << batch << " size=" << sz
+                          << " max_b=" << active_max_b
+                          << " k_ov=" << active_k_ov
+                          << " mean_ttft=" << std::fixed << std::setprecision(2) << (sum_mean_ttft / meas_reps) << "ms"
+                          << " max_ttft=" << (sum_max_ttft / meas_reps) << "ms"
+                          << " pure_decode=" << std::setprecision(1) << (sum_pure_dec / meas_reps) << "tok/s"
+                          << " e2e=" << (sum_e2e / meas_reps) << "tok/s"
+                          << " accept_len=" << std::setprecision(2) << b_agg.effective_tok_per_step
+                          << " hip_graph_hit_pct=" << std::setprecision(1) << agg_hit_pct << "%\n";
             }
         }
     }

@@ -1826,15 +1826,24 @@ Status DFlash2Drafter::draft_batch(HipStream& s, const DFlashDraftBatchDispatch&
         }
 
         // Bound Split-K splits cleanly within pre-allocated `scratch_attn_ml_`/`scratch_attn_acc_`
-        // (`kMaxAttnSplitRows = 512`: e.g. B=16,T=4 -> up to 8 splits = 1024 WGs!).
+        // (`kMaxAttnSplitRows = 512`) and avoid `ROCm/TheRock#8634` `2048 * k +/- 64` wave stalls
+        // (e.g. `B=16, T=4, splits=4 -> 4096 waves` nudged to `3` = 3072 waves + 2x in-WG wave-split!).
         const uint32_t max_splits_mem = std::max<uint32_t>(1u, std::min<uint32_t>(kMaxSplits, kMaxAttnSplitRows / M_total));
+        const uint32_t base_wgs       = cfg_.num_kv_heads * sub_B * ceil_div_u32(T_slot, 8u);
         uint32_t eff_splits = 1u;
         if (max_tot_k > 32u) {
             const uint32_t target_wgs = 128u; // >= 2 WGs/CU across 64 CUs
-            const uint32_t base_wgs   = cfg_.num_kv_heads * sub_B * ceil_div_u32(T_slot, 8u);
             const uint32_t want       = (base_wgs > 0u) ? ceil_div_u32(target_wgs, base_wgs) : 1u;
             eff_splits                = std::clamp<uint32_t>(std::max<uint32_t>(want, 2u), 1u, max_splits_mem);
             if (max_tot_k > 256u) eff_splits = std::min<uint32_t>(max_splits_mem, std::max<uint32_t>(eff_splits, 4u));
+            auto hits_stall = [](uint32_t waves) noexcept -> bool {
+                if (waves < 1984u) return false;
+                const uint32_t rem = waves & 2047u;
+                return (rem <= 64u) || (rem >= 1984u);
+            };
+            while (eff_splits > 1u && hits_stall(base_wgs * eff_splits * 8u)) {
+                --eff_splits;
+            }
         }
 
         // Upload sub_B anchor token IDs asynchronously through rotating 64 B pinned ring slot.

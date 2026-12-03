@@ -260,10 +260,24 @@ uint32_t InklingGraph::resolve_max_chunk_rows_for_vram(const ModelConfig& mcfg,
     return desired;
 }
 
+uint32_t InklingGraph::resolve_batch_dflash_k_override() noexcept {
+    if (const char* env = std::getenv("MAGNETO_BATCH_DFLASH_K"); env != nullptr && env[0] != '\0') {
+        char* endp = nullptr;
+        const long v = std::strtol(env, &endp, 10);
+        if (endp != env && *endp == '\0' && v >= 1l) {
+            return static_cast<uint32_t>(std::min<long>(v, static_cast<long>(kDFlashMaxDraft)));
+        }
+    }
+    return 0u;
+}
+
 uint32_t InklingGraph::choose_batch_dflash_k(uint32_t batch_size, uint32_t max_k_cap) noexcept {
     if (batch_size == 0u || max_k_cap == 0u) return 0u;
     const uint32_t cap = std::min<uint32_t>(max_k_cap, kDFlashMaxDraft);
     if (batch_size == 1u) return cap;
+    if (const uint32_t k_override = resolve_batch_dflash_k_override(); k_override > 0u) {
+        return std::min<uint32_t>(cap, k_override);
+    }
     // Adaptive uniform draft length:
     //   - B = 2..4 stays strictly within `R = B * (K + 1) <= 16` so MoE hits zero-waste
     //     Option-A `nv_moe_union` SIMT (zero padded BM=16 WMMA overhead!):
@@ -554,6 +568,205 @@ Status InklingGraph::ingest_dflash_taps(SequenceKVState& slot,
     return st;
 }
 
+Status InklingGraph::ingest_dflash_taps_batch(const std::vector<PendingDFlashIngest>& items,
+                                              ForwardTraceStats* out_trace) {
+    if (dflash_ == nullptr || !dflash_->is_ready() || items.empty()) {
+        return Status::Ok();
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(weights_.config().dims.hidden_size) * sizeof(uint16_t);
+    for (int t = 0; t < 4; ++t) {
+        if (!tap_bufs_[t].valid()) {
+            return Status::Err(ErrorCode::InvalidArgument, "ingest_dflash_taps_batch: invalid tap buffer");
+        }
+    }
+
+    size_t idx = 0u;
+    while (idx < items.size()) {
+        DFlashIngestBatchDispatch ibd{};
+        for (int t = 0; t < 4; ++t) {
+            ibd.tap_bufs[t] = tap_bufs_[t];
+        }
+        uint32_t batch_cnt  = 0u;
+        uint32_t total_rows = 0u;
+        while (idx < items.size() && batch_cnt < DFlashIngestBatchDispatch::kMaxBatchSlots) {
+            const auto& it = items[idx++];
+            if (it.slot == nullptr || it.num_commit == 0u || !it.slot->dflash_kv_rings.valid()) continue;
+            const uint64_t end_bytes = (static_cast<uint64_t>(it.tap_row_offset) + it.num_commit) * row_bytes;
+            if (end_bytes > tap_bufs_[0].size) {
+                return Status::Err(ErrorCode::InvalidArgument,
+                                   "ingest_dflash_taps_batch: tap slice out of range");
+            }
+            auto& sl           = ibd.slots[batch_cnt++];
+            sl.dflash_kv_rings = it.slot->dflash_kv_rings;
+            sl.slot_idx        = it.slot->slot_index;
+            sl.pos0            = it.pos0;
+            sl.row_offset      = it.tap_row_offset;
+            sl.num_commit      = it.num_commit;
+            total_rows        += it.num_commit;
+        }
+        if (batch_cnt == 0u || total_rows == 0u) continue;
+        ibd.batch_size = batch_cnt;
+        ibd.total_rows = total_rows;
+
+        Status st = dflash_->ingest_batch(stream_, ibd);
+        if (!st.ok()) return st;
+        if (out_trace != nullptr) {
+            ++out_trace->dflash_ingest_calls;
+        }
+    }
+    return Status::Ok();
+}
+
+uint32_t InklingGraph::prewarm_decode_graphs(SequenceKVState& slot0, bool prewarm_verify) {
+    if (const char* env = std::getenv("MAGNETO_PREWARM_GRAPHS");
+        env != nullptr && env[0] == '0' && env[1] == '\0') {
+        return 0u;
+    }
+    if (!initialized_ || !hip_graphs_enabled_.load(std::memory_order_relaxed) || graph_cache_ == nullptr) {
+        return 0u;
+    }
+
+    const uint32_t D = weights_.config().dims.hidden_size;
+    const uint32_t max_len = cfg_.max_model_len;
+    // Representative positions covering Split-K buckets 0 (<512), 1 (<2048), 2 (<8192), 3 (<65536).
+    constexpr uint32_t kBucketPos[4] = {128u, 1024u, 4096u, 16384u};
+    uint32_t active_buckets[4]{};
+    uint32_t n_buckets = 0u;
+    for (uint32_t p : kBucketPos) {
+        if (p < max_len) {
+            active_buckets[n_buckets++] = p;
+        }
+    }
+    if (n_buckets == 0u) {
+        active_buckets[n_buckets++] = 0u;
+    }
+
+    uint32_t captured = 0u;
+
+    auto capture_one = [&](const HipGraphKey& key, auto&& emit_fn) -> bool {
+        Status cap_st = stream_.begin_capture();
+        if (!cap_st.ok()) return false;
+        cap_st = emit_fn();
+        std::unique_ptr<HipGraphExec> exec;
+        Status end_st = stream_.end_capture(&exec);
+        if (cap_st.ok() && end_st.ok() && exec && exec->valid() && exec->node_count() > 0u) {
+            // Insert directly without calling `find()` so pre-warming adds 0 misses!
+            if (graph_cache_->insert(key, std::move(exec)) != nullptr) {
+                ++captured;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Pre-warm `GraphMode::Decode` (R=1 greedy) for slot 0 across active Split-K buckets.
+    SamplingParams sp_greedy{};
+    sp_greedy.temperature = 0.0f;
+    const bool use_hs   = can_use_head_screen(sp_greedy, false);
+    const bool cap_taps = prewarm_verify;
+    const uint32_t dec_ign_variants = use_hs ? 1u : 2u;
+
+    for (uint32_t bi = 0u; bi < n_buckets; ++bi) {
+        const uint32_t pos0 = active_buckets[bi];
+        for (uint32_t iv = 0u; iv < dec_ign_variants; ++iv) {
+            const bool eff_ignore_eos = (iv == 1u);
+            SamplingParams sp_i = sp_greedy;
+            sp_i.ignore_eos = eff_ignore_eos;
+            const DeviceView head_sp = (!use_hs) ? DeviceView{} : d_step_params_;
+
+            HipGraphKey key{};
+            key.mode           = GraphMode::Decode;
+            key.num_rows       = 1u;
+            key.split_k_bucket = static_cast<uint16_t>(split_k_bucket_for_pos(pos0));
+            key.head_mode      = use_hs ? 1u : 0u;
+            key.temp_zero      = 1u;
+            key.kv_dtype       = static_cast<uint8_t>(slot0.kv_dtype);
+            key.flags          = static_cast<uint8_t>((cfg_.enable_macro_fused ? 2u : 0u) |
+                                                      (cap_taps ? 4u : 0u) |
+                                                      (cfg_.strict_rows_exact ? 8u : 0u) |
+                                                      ((!use_hs && eff_ignore_eos) ? 16u : 0u));
+            key.extra          = slot0.slot_index;
+
+            const bool ok = capture_one(key, [&]() -> Status {
+                Status st = launch_forward_48_visits(slot0, nullptr, 1u, pos0,
+                                                     /*open_verify=*/false, cap_taps,
+                                                     /*out_trace=*/nullptr,
+                                                     /*force_exact_rows=*/true,
+                                                     d_step_params_);
+                if (!st.ok()) return st;
+                launch_head_and_sample(h_final_buf_.slice(0, static_cast<uint64_t>(D) * 2ULL),
+                                       1u, pos0, sp_i,
+                                       DeviceView{}, DeviceView{}, DeviceView{}, 0u,
+                                       0u, /*is_verify_step=*/false,
+                                       DeviceView{}, DeviceView{}, head_sp,
+                                       use_hs, /*out_trace=*/nullptr);
+                return Status::Ok();
+            });
+            // If first capture failed (e.g. CPU mock stream / unsupported capture), stop early cleanly.
+            if (!ok && captured == 0u) {
+                return 0u;
+            }
+        }
+    }
+
+    // 2. Pre-warm `GraphMode::VerifyChain` (`R = 2..min(8, max_draft_k + 1)`) for slot 0 across
+    //    active Split-K buckets & both `ignore_eos = false` (HTTP/localeval) and `true` (bench),
+    //    lifting c=1 DFlash2 HipGraph hit rate from 86-87% -> >= 98-100% from Token 1!
+    if (prewarm_verify) {
+        const uint32_t max_r = std::min<uint32_t>(8u, std::min<uint32_t>(cfg_.spec.max_draft_k, kDFlashMaxDraft) + 1u);
+        const bool use_open  = cfg_.spec.use_open_verify;
+        for (uint32_t bi = 0u; bi < n_buckets; ++bi) {
+            const uint32_t pos0 = active_buckets[bi];
+            for (uint32_t R = 2u; R <= max_r; ++R) {
+                const uint32_t draft_k     = R - 1u;
+                const bool     force_exact = cfg_.strict_rows_exact || (R <= 8u);
+                const DeviceView h_rows    = h_final_buf_.slice(0, static_cast<uint64_t>(R) * D * 2ULL);
+                const DeviceView did_view  = d_draft_ids_.slice(0, static_cast<uint64_t>(draft_k) * sizeof(int32_t));
+
+                for (uint32_t iv = 0u; iv < 2u; ++iv) {
+                    const bool eff_ignore_eos = (iv == 1u);
+                    SamplingParams sp_i = sp_greedy;
+                    sp_i.ignore_eos = eff_ignore_eos;
+
+                    HipGraphKey key{};
+                    key.mode           = GraphMode::VerifyChain;
+                    key.num_rows       = static_cast<uint16_t>(R);
+                    key.split_k_bucket = static_cast<uint16_t>(split_k_bucket_for_pos(pos0));
+                    key.head_mode      = 0u;
+                    key.temp_zero      = 1u;
+                    key.kv_dtype       = static_cast<uint8_t>(slot0.kv_dtype);
+                    key.flags          = static_cast<uint8_t>((use_open ? 1u : 0u) |
+                                                              (cfg_.enable_macro_fused ? 2u : 0u) |
+                                                              4u | // export_taps = true
+                                                              (force_exact ? 8u : 0u) |
+                                                              (eff_ignore_eos ? 16u : 0u));
+                    key.extra          = slot0.slot_index;
+
+                    (void)capture_one(key, [&]() -> Status {
+                        Status st = launch_forward_48_visits(slot0, nullptr, R, pos0,
+                                                             use_open, /*export_taps=*/true,
+                                                             /*out_trace=*/nullptr,
+                                                             force_exact, d_step_params_);
+                        if (!st.ok()) return st;
+                        launch_head_and_sample(h_rows, R, pos0, sp_i,
+                                               DeviceView{}, DeviceView{}, DeviceView{}, 0u,
+                                               0u, /*is_verify_step=*/true,
+                                               did_view, DeviceView{},
+                                               /*head_sp=*/DeviceView{},
+                                               /*use_head_screen=*/false,
+                                               /*out_trace=*/nullptr,
+                                               DeviceView{}, DeviceView{}, 0u,
+                                               0ULL, /*has_seed_override=*/true);
+                        return Status::Ok();
+                    });
+                }
+            }
+        }
+    }
+
+    return captured;
+}
+
 bool InklingGraph::can_use_head_screen(const SamplingParams& sp,
                                        bool has_grammar) const noexcept {
     // Exact FP8 HeadScreen MUST ONLY be used on greedy 1-row steps with no mask/bias.
@@ -667,12 +880,6 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
     const bool exact_rows = is_prefill
                                 ? false
                                 : (num_tokens == 1u || open_verify || force_exact_rows || cfg_.strict_rows_exact);
-
-    // Zero atomic WG barrier counter once before macro-fused Launch 3
-    if (use_macro) {
-        Status st = stream_.memset_async(scratch_wg_counter_.slice(0, 64), 0u, 64u);
-        if (!st.ok()) return st;
-    }
 
     const uint32_t prelude_blocks = mcfg.dims.core_start / mcfg.dims.attn_res_block_size;
     const uint32_t bank0_block_idx = prelude_blocks + 1u; // = 2 for Inkling-2-Mini (blocks[2] = P(6..11))
@@ -929,19 +1136,22 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
                 lp4.fuse_tail      = true;
                 kernels_.launch_moe_fused_tail(stream_, lp4);
             } else {
-                MoeExpertDispatch moe_d{};
-                moe_d.mlp_in        = scratch_mlp_in_;
-                moe_d.expert_ids    = scratch_expert_ids_;
-                moe_d.expert_wts    = scratch_expert_wts_;
-                moe_d.w13           = lw.w13;
-                moe_d.w2            = lw.w2;
-                moe_d.scratch_union = scratch_union_table_;
-                moe_d.scratch_mid   = scratch_moe_mid_;
-                moe_d.scratch_deq   = scratch_deq_;
-                moe_d.out_moe       = scratch_moe_out_;
-                moe_d.num_rows      = num_tokens;
-                moe_d.exact_rows    = exact_rows;
-                kernels_.launch_moe(stream_, moe_d);
+                // Reuse `lp3`'s already-built Option-A `UnionTable` + `d_u_count_` on final visit v47
+                // (`fuse_tail = false`, `partial = scratch_moe_out_`) instead of rebuilding the union!
+                MoeFusedTailDispatch lp4_last{};
+                lp4_last.mlp_in      = scratch_mlp_in_;
+                lp4_last.expert_ids  = scratch_expert_ids_;
+                lp4_last.expert_wts  = scratch_expert_wts_;
+                lp4_last.union_table = scratch_union_table_;
+                lp4_last.d_u_count   = d_u_count_;
+                lp4_last.w13         = lw.w13;
+                lp4_last.w2          = lw.w2;
+                lp4_last.scratch_mid = scratch_moe_mid_;
+                lp4_last.partial     = scratch_moe_out_; // `out_moe` destination when `fuse_tail == false`
+                lp4_last.num_rows    = num_tokens;
+                lp4_last.open_verify = open_verify;
+                lp4_last.fuse_tail   = false;
+                kernels_.launch_moe_fused_tail(stream_, lp4_last);
 
                 ConvNextMixFusedDispatch fin{};
                 fin.moe_out        = scratch_moe_out_;
@@ -1583,7 +1793,8 @@ Status InklingGraph::run_chunked_prefill(SequenceKVState& slot,
 Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& items,
                                         PackedPrefillOutcome* out_outcome,
                                         ForwardTraceStats* out_trace,
-                                        bool defer_dflash_ingest) {
+                                        bool defer_dflash_ingest,
+                                        bool skip_dflash_taps) {
     if (!initialized_ || out_outcome == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "InklingGraph::run_prefill_packed: invalid state");
     }
@@ -1681,8 +1892,10 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
     const uint64_t T_d_bf16   = static_cast<uint64_t>(total_T) * row_d_bf16;
     const uint64_t T_d_f32    = static_cast<uint64_t>(total_T) * D * sizeof(float);
 
-    // 1. Ensure KV capacity for all N sequences & compute per-sequence DFlash2 tap overlap.
-    const bool df_active = (dflash_ != nullptr && dflash_->is_ready() &&
+    // 1. Ensure KV capacity for all N sequences, pack tokens directly into pinned ring (zero heap
+    //    allocation & single memcpy!), and compute per-sequence DFlash2 tap overlap.
+    const bool df_active = !skip_dflash_taps &&
+                           (dflash_ != nullptr && dflash_->is_ready() &&
                             dflash_ingest_enabled_.load(std::memory_order_relaxed));
     const uint32_t df_win = df_active ? dflash_->config().sliding_window : kDFlashSlidingWindow;
     bool     need_df_ingest[kMaxBatchDecode]{};
@@ -1690,15 +1903,26 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
     uint32_t df_ov_hi[kMaxBatchDecode]{};
     bool     any_need_taps = false;
 
-    std::vector<int32_t> concat_tokens;
-    concat_tokens.reserve(total_T);
+    if (unsynced_token_uploads_ >= kTokenIdsRingDepth) {
+        Status sst = sync_stream();
+        if (!sst.ok()) return sst;
+    }
+    const uint64_t slot_stride = static_cast<uint64_t>(max_chunk_rows_) * sizeof(int32_t);
+    const uint64_t ring_slot   = token_ids_ring_idx_++ % kTokenIdsRingDepth;
+    const uint64_t tok_bytes   = static_cast<uint64_t>(total_T) * sizeof(int32_t);
+    const PinnedView hv        = pinned_token_ids_.view(ring_slot * slot_stride, tok_bytes);
+    auto* dst_toks             = hv.as<int32_t>();
+    uint32_t dst_cursor        = 0u;
+
     for (uint32_t i = 0u; i < N; ++i) {
         const auto& it = items[i];
         const uint32_t end_i = it.pos + tok_lens[i];
         Status st = kv_mgr_.ensure_capacity(*it.slot, stream_, end_i);
         if (!st.ok()) return st;
 
-        concat_tokens.insert(concat_tokens.end(), it.all_tokens + it.pos, it.all_tokens + end_i);
+        std::memcpy(dst_toks + dst_cursor, it.all_tokens + it.pos,
+                    static_cast<size_t>(tok_lens[i]) * sizeof(int32_t));
+        dst_cursor += tok_lens[i];
 
         const uint32_t df_lo_prompt = (it.total_len > df_win) ? (it.total_len - df_win) : 0u;
         const uint32_t df_valid_lo  = df_active
@@ -1714,8 +1938,9 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
     }
 
     // 2. Upload all T packed token IDs in ONE async H2D & run ONE `embed_norm` across all T tokens!
-    Status st = upload_token_ids_ring(concat_tokens.data(), total_T);
+    Status st = stream_.upload_async(hv, d_token_ids_.slice(0, tok_bytes), tok_bytes);
     if (!st.ok()) return st;
+    ++unsynced_token_uploads_;
 
     ext_kernels_->launch_embed_norm(stream_,
                                     d_token_ids_,
@@ -1977,6 +2202,7 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             mr.hidden_size     = D;
             mr.is_block_first  = ve.is_block_first;
             mr.looped_pass     = ve.is_looped;
+            mr.exact_rows      = packed_exact_rows;
             ext_kernels_->launch_mlp_mix_route_batched(stream_, mr);
         }
 
@@ -2041,6 +2267,7 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             nm.hidden_size    = D;
             nm.is_final_visit = is_last;
             nm.export_tap     = false;
+            nm.exact_rows     = packed_exact_rows;
 
             if (is_last) {
                 nm.next_attn_q    = gw.output_query;
@@ -2099,6 +2326,8 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             out_trace->tap_visit_ids[3] = num_visits;
         }
         const bool do_defer_df = defer_dflash_ingest && (M_fin > 0u);
+        std::vector<PendingDFlashIngest> inline_df;
+        if (!do_defer_df) inline_df.reserve(N);
         for (uint32_t i = 0u; i < N; ++i) {
             if (!need_df_ingest[i]) continue;
             const uint32_t tap_off_i = tok_offsets[i] + (df_ov_lo[i] - items[i].pos);
@@ -2107,9 +2336,12 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
                 out_outcome->deferred_dflash.push_back(
                     PendingDFlashIngest{items[i].slot, df_ov_lo[i], n_commit, tap_off_i});
             } else {
-                st = ingest_dflash_taps(*items[i].slot, df_ov_lo[i], n_commit, tap_off_i, out_trace);
-                if (!st.ok()) return st;
+                inline_df.push_back(PendingDFlashIngest{items[i].slot, df_ov_lo[i], n_commit, tap_off_i});
             }
+        }
+        if (!inline_df.empty()) {
+            st = ingest_dflash_taps_batch(inline_df, out_trace);
+            if (!st.ok()) return st;
         }
     }
 
@@ -2969,6 +3201,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                 mr.hidden_size     = D;
                 mr.is_block_first  = ve.is_block_first;
                 mr.looped_pass     = ve.is_looped;
+                mr.exact_rows      = batch_exact_rows;
                 ext_kernels_->launch_mlp_mix_route_batched(stream_, mr);
             } else {
                 for (uint32_t b = 0; b < B; ++b) {
@@ -3084,6 +3317,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                     nm.hidden_size    = D;
                     nm.is_final_visit = is_last;
                     nm.export_tap     = false;
+                    nm.exact_rows     = batch_exact_rows;
 
                     if (is_last) {
                         nm.next_attn_q    = gw.output_query;
@@ -3185,11 +3419,16 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                 }
                 if (dflash_ != nullptr && dflash_->is_ready() &&
                     dflash_ingest_enabled_.load(std::memory_order_relaxed)) {
+                    std::vector<PendingDFlashIngest> batch_df;
+                    batch_df.reserve(B);
                     for (uint32_t b = 0; b < B; ++b) {
                         if (items[b].capture_taps) {
-                            cst = ingest_dflash_taps(*items[b].slot, items[b].pos, 1u, b, out_trace);
-                            if (!cst.ok()) return cst;
+                            batch_df.push_back(PendingDFlashIngest{items[b].slot, items[b].pos, 1u, b});
                         }
+                    }
+                    if (!batch_df.empty()) {
+                        cst = ingest_dflash_taps_batch(batch_df, out_trace);
+                        if (!cst.ok()) return cst;
                     }
                 }
             }
@@ -4825,6 +5064,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
                 mr.hidden_size     = D;
                 mr.is_block_first  = ve.is_block_first;
                 mr.looped_pass     = ve.is_looped;
+                mr.exact_rows      = batch_verify_exact;
                 ext_kernels_->launch_mlp_mix_route_batched(stream_, mr);
             }
 
@@ -4902,6 +5142,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
                 nm.hidden_size    = D;
                 nm.is_final_visit = is_last;
                 nm.export_tap     = false;
+                nm.exact_rows     = batch_verify_exact;
 
                 if (is_last) {
                     nm.next_attn_q    = gw.output_query;
@@ -5136,10 +5377,9 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
     out_outcome->uniform_draft_k   = K;
     out_outcome->ring_rows_written = R_s;
 
-    // 6. Advance each slot's committed KV/conv/DFlash2 cursor (`commit_open`) & compact committed taps!
+    // 6. Advance each slot's committed KV/conv/DFlash2 cursor (`commit_open`) & collect committed tap counts!
     uint32_t committed_per_slot[kMaxBatchDecode]{};
     uint32_t total_committed = 0u;
-    bool     all_full_commit = true;
 
     for (uint32_t b = 0u; b < B; ++b) {
         const auto& it   = items[b];
@@ -5167,7 +5407,6 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
         const uint32_t committed = static_cast<uint32_t>(out_toks.size());
         committed_per_slot[b] = committed;
         total_committed      += committed;
-        if (committed != R_s) all_full_commit = false;
 
         if (use_open) {
             kv_mgr_.commit_open(*it.slot, committed);
@@ -5182,44 +5421,23 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
         out_outcome->eos_hits[b]       = hit_eos;
     }
 
-    // 7. Pack newly committed tap rows `[0 .. committed_b)` per slot into contiguous `[0 .. total_committed)`
-    //    (using dead scratch buffers when non-contiguous so zero overlap & zero extra VRAM!) -> ONE `ingest_batch`!
+    // 7. Ingest newly committed tap rows `[0 .. committed_b)` per slot directly from `tap_bufs_[0..3]`
+    //    at `row_offset = b * R_s` via ONE `ingest_batch` call (ZERO intermediate D2D copies!).
     if (total_committed > 0u && dflash_ingest_enabled_.load(std::memory_order_relaxed)) {
         DFlashIngestBatchDispatch ibd{};
         ibd.batch_size = B;
         ibd.total_rows = total_committed;
-
-        const DeviceView compact_bufs[4] = {scratch_x_q_, scratch_x_k_, scratch_x_v_, scratch_mlp_in_};
-        const uint64_t total_tap_bytes   = static_cast<uint64_t>(total_committed) * row_d_bf16;
-
-        uint32_t packed_row = 0u;
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            ibd.tap_bufs[t] = tap_bufs_[t];
+        }
         for (uint32_t b = 0u; b < B; ++b) {
-            const uint32_t c_b = committed_per_slot[b];
-            auto& sl = ibd.slots[b];
+            auto& sl           = ibd.slots[b];
             sl.dflash_kv_rings = items[b].slot->dflash_kv_rings;
             sl.slot_idx        = items[b].slot->slot_index;
             sl.pos0            = items[b].pos0;
-            sl.row_offset      = packed_row;
-            sl.num_commit      = c_b;
-
-            if (!all_full_commit && c_b > 0u) {
-                const uint64_t src_off = static_cast<uint64_t>(b) * R_s * row_d_bf16;
-                const uint64_t dst_off = static_cast<uint64_t>(packed_row) * row_d_bf16;
-                const uint64_t c_bytes = static_cast<uint64_t>(c_b) * row_d_bf16;
-                for (uint32_t t = 0u; t < 4u; ++t) {
-                    st = stream_.copy_d2d_async(tap_bufs_[t].slice(src_off, c_bytes),
-                                                compact_bufs[t].slice(dst_off, c_bytes),
-                                                c_bytes);
-                    if (!st.ok()) return st;
-                }
-            }
-            packed_row += c_b;
+            sl.row_offset      = b * R_s;
+            sl.num_commit      = committed_per_slot[b];
         }
-
-        for (uint32_t t = 0u; t < 4u; ++t) {
-            ibd.tap_bufs[t] = (all_full_commit ? tap_bufs_[t] : compact_bufs[t]).slice(0, total_tap_bytes);
-        }
-
         if (out_trace) ++out_trace->dflash_ingest_calls;
         st = dflash_->ingest_batch(stream_, ibd);
         if (!st.ok()) return st;
