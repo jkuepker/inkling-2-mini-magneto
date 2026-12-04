@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -802,6 +803,30 @@ Status DynamoWeightsVram::load(const std::string& path,
                                std::unique_ptr<DynamoWeightsVram>* out) {
     if (!out) {
         return Status::Err(ErrorCode::InvalidArgument, "DynamoWeightsVram::load: null out pointer");
+    }
+
+    // Auto-detect native FITQ v1.0 container (either a `.fitq` file, a directory containing a `.fitq`
+    // checkpoint, or any file starting with magic bytes "FITQ").
+    {
+        std::error_code ec;
+        bool looks_fitq = std::filesystem::is_directory(path, ec);
+        if (!looks_fitq && path.size() >= 5 && path.compare(path.size() - 5, 5, ".fitq") == 0) {
+            looks_fitq = true;
+        }
+        if (!looks_fitq) {
+            int probe_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (probe_fd >= 0) {
+                char magic[4]{};
+                if (::pread(probe_fd, magic, 4, 0) == 4 &&
+                    magic[0] == 'F' && magic[1] == 'I' && magic[2] == 'T' && magic[3] == 'Q') {
+                    looks_fitq = true;
+                }
+                ::close(probe_fd);
+            }
+        }
+        if (looks_fitq) {
+            return DynamoWeightsVram::load_fitq(path, device, opts, out);
+        }
     }
 
     ScopedFd sfd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));

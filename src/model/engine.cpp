@@ -152,9 +152,22 @@ namespace {
 
 bool is_valid_dflash_dir(const std::filesystem::path& p) noexcept {
     std::error_code ec;
-    return !p.empty() &&
-           std::filesystem::exists(p / "config.json", ec) &&
-           std::filesystem::exists(p / "model.safetensors", ec);
+    if (p.empty()) return false;
+    if (std::filesystem::is_regular_file(p, ec)) {
+        return p.extension() == ".fitq";
+    }
+    if (std::filesystem::exists(p / "config.json", ec) &&
+        std::filesystem::exists(p / "model.safetensors", ec)) {
+        return true;
+    }
+    if (std::filesystem::is_directory(p, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".fitq") {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::string resolve_dflash_model_dir(const EngineConfig& cfg) {
@@ -284,7 +297,9 @@ public:
         server_info_.spec_mode          = spec_mode_name(cfg_.spec.mode);
         server_info_.dflash_model       = cfg_.dflash_model_dir;
         server_info_.dflash_prec        = (deps_.dflash && deps_.dflash->is_ready())
-                                              ? (deps_.dflash->loaded_nvfp4_qat() ? "nvfp4_qat" : "bf16")
+                                              ? (deps_.dflash->loaded_fitq()
+                                                     ? "fitq_t6"
+                                                     : (deps_.dflash->loaded_nvfp4_qat() ? "nvfp4_qat" : "bf16"))
                                               : "";
         server_info_.max_model_len      = cfg_.max_model_len;
         server_info_.max_num_seqs       = cfg_.max_num_seqs;
@@ -1473,7 +1488,9 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
         return (env != nullptr && env[0] == '1' && env[1] == '\0');
     }();
     const uint64_t nvfp4_hs_est     = want_nvfp4_hs ? (260ULL << 20) : 0ULL;
-    const uint64_t dflash_est       = wants_dflash ? (448ULL << 20) : 0ULL;
+    const uint64_t dflash_est       = wants_dflash
+                                          ? ((deps.weights->is_fitq() ? 920ULL : 448ULL) << 20)
+                                          : 0ULL;
     const uint64_t reserved_extra   =
         slots_fixed_total + ring_snap_est + kv_auto_headroom + moe_disp_est + nvfp4_hs_est + dflash_est;
     const uint32_t eff_chunk_rows = InklingGraph::resolve_max_chunk_rows_for_vram(
@@ -1499,7 +1516,16 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
         } else {
             const GlobalWeights& gw = deps.weights->globals();
             const ModelConfig& mcfg = deps.weights->config();
-            if (gw.has_head_screen && gw.screen_fp8.valid() && gw.screen_scale.valid()) {
+            if (deps.weights->is_fitq()) {
+                QuantWeightView fp8_head{};
+                Status hst = deps.weights->build_fitq_dflash_fp8_head(
+                    *deps.device, deps.device->compute_stream(), &fp8_head);
+                if (!hst.ok()) {
+                    if (require_dflash) return hst;
+                } else {
+                    df->bind_target_head(fp8_head);
+                }
+            } else if (gw.has_head_screen && gw.screen_fp8.valid() && gw.screen_scale.valid()) {
                 QuantWeightView fp8_head{};
                 fp8_head.data       = gw.screen_fp8;
                 fp8_head.scales     = gw.screen_scale;

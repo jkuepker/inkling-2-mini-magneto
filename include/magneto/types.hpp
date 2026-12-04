@@ -213,6 +213,7 @@ enum class WeightTier : uint8_t {
     FP8Attn = 2,  // Tier 2a: Per-row FP8 on main attn/unembed, P12 ctrl, BF16/P12 sensitive
     Turbo   = 3,  // Tier 2b: AWQ+GPTQ NVFP4 main attn (+ opt NVFP4 L20-23) + Per-row FP8 sensitive/head/ctrl
     EXL3    = 4,  // EXL3 2.5 bpw mcg trellis MoE experts + Per-row FP8 dense/unembed
+    FITQ    = 5,  // Native FITQ v1.0 trellis MoE experts (t2..t6) + Plain8 dense/unembed
 };
 
 enum class DraftWeightTier : uint8_t {

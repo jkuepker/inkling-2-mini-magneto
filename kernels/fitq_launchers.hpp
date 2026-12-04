@@ -19,15 +19,25 @@
 namespace magneto::kernels {
 
 struct FitqDenseParams {
-    uint32_t M       = 1;   // token rows
-    uint32_t N       = 0;   // output features (multiple of 16)
-    uint32_t K       = 0;   // input features (multiple of 16)
-    uint32_t rot_in  = 1;   // power of 2 in [1..4096]
-    uint32_t rot_out = 1;   // power of 2 in [1..128]
-    float    unit    = 1.0f;// per-record fp32 unit (ignored for Plain8)
+    uint32_t M          = 1;   // token rows
+    uint32_t N          = 0;   // output features (any positive N for Plain8; multiple of 16 for Packed)
+    uint32_t K          = 0;   // input features (multiple of 16)
+    uint32_t rot_in     = 1;   // power of 2 in [1..4096]
+    uint32_t rot_out    = 1;   // power of 2 in [1..128]
+    float    unit       = 1.0f;// per-record fp32 unit (ignored for Plain8)
     FitqStorageKind kind = FitqStorageKind::Packed;
     FitqCodeType    code = FitqCodeType::T3;
+    bool     out_is_f32 = false; // true -> float[M, N] output (lm_head), false -> bf16[M, N]
+    uint32_t out_stride = 0u;    // row stride in elements for y_out (0 => N)
 };
+
+// Per-expert descriptor for heterogeneous-code-type FITQ MoE slabs (16 B aligned).
+struct alignas(16) FitqExpertDesc {
+    uint64_t payload_offset_u32 = 0; // word offset from slab base (for Packed)
+    float    unit               = 1.0f;
+    uint32_t code_type          = 2u; // 0..6 = FitqCodeType::T2..T6
+};
+static_assert(sizeof(FitqExpertDesc) == 16u, "FitqExpertDesc must be 16 B");
 
 struct FitqMoeParams {
     uint32_t num_rows    = 1;
@@ -66,6 +76,7 @@ void launch_fitq_rotate_quant_a8(void* stream,
 
 // 3. SIMT Dense A8 Decode / Verify (`M = 1..16`, `v_dot4_i32_iu8`, fused `R_out^{-1}`, all 7 codes + plain8).
 //    Consumes pre-rotated/quantized `a_i8 [M, K]`, `amax_f32 [M]`, `sum_a_i32 [M]`.
+//    Supports `p.out_is_f32` (raw F32 logits for `lm_head`) and optional 4-way Split-K for small-N Plain8.
 void launch_fitq_dense_a8_simt(void* stream,
                                const void* a_i8,
                                const void* amax_f32,
@@ -73,8 +84,9 @@ void launch_fitq_dense_a8_simt(void* stream,
                                const void* w_payload,    // streams u32 (Packed) or u8 (Plain8)
                                const void* s_row_f16,    // [N] fp16
                                const void* out_signs_u32,// nullptr if rot_out == 1
-                               void* y_bf16_out,         // [M, N] bf16
-                               const FitqDenseParams& p);
+                               void* y_out,              // [M, N] bf16 (or fp32 if p.out_is_f32)
+                               const FitqDenseParams& p,
+                               void* splitk_f32_scratch = nullptr);
 
 // 4. SIMT Dense A16 Reference Path (`M = 1..16`, FP32 acc, handles `rot_in = 1` or pre-rotated `x_rot_f32`).
 void launch_fitq_dense_a16_simt(void* stream,
@@ -189,5 +201,242 @@ void launch_fitq_embed_lookup(void* stream,
                               FitqCodeType code,
                               float unit,
                               bool out_is_f32 = false);
+
+// 9. Heterogeneous-Code-Type FITQ MoE Decode/Verify (`R = 1..16`, IEEE-strict, `rows_exact` 0-bit-diff).
+//    Dispatches one specialized kernel per active bit in `code_mask` (0..6) with 1-inst uniform early exit.
+void launch_fitq_moe_w13_het_a8_simt(void* stream,
+                                     const void* a_i8,
+                                     const void* amax_f32,
+                                     const void* sum_a_i32,
+                                     const void* expert_ids_i32,
+                                     const void* expert_wts_f32,
+                                     const void* w13_slab_u32,
+                                     const FitqExpertDesc* w13_descs_dev,
+                                     uint32_t w13_code_mask,
+                                     const void* w13_srow_f16,
+                                     const void* w13_osigns_u32,
+                                     const void* w2_sign_in_u32,
+                                     uint32_t w2_rot_in,
+                                     void* mid_bf16_tmp,
+                                     void* mid_a8_out,
+                                     void* mid_amax_out,
+                                     void* mid_suma_out,
+                                     const FitqMoeParams& p);
+
+void launch_fitq_moe_w2_het_a8_simt(void* stream,
+                                    const void* mid_a8,
+                                    const void* mid_amax,
+                                    const void* mid_suma,
+                                    const void* expert_ids_i32,
+                                    const void* w2_slab_u32,
+                                    const FitqExpertDesc* w2_descs_dev,
+                                    uint32_t w2_code_mask,
+                                    const void* w2_srow_f16,
+                                    const void* w2_osigns_u32,
+                                    void* y_pair_bf16_out,
+                                    const FitqMoeParams& p);
+
+// Exact FP32-accumulated combine of `y_pair_bf16 [R*topk, H]` -> `out_bf16 [R, H]` (`rows_exact`).
+void launch_fitq_moe_combine_bf16(void* stream,
+                                  const void* y_pair_bf16,
+                                  void* out_bf16,
+                                  uint32_t num_rows,
+                                  uint32_t topk,
+                                  uint32_t hidden_size);
+
+// 10. Heterogeneous-Code-Type FITQ MoE Prefill (`T >= 17`, INT8 WMMA `v_wmma_i32_16x16x16_iu8`).
+//     Zero D2H syncs, zero atomic output accumulation (deterministic scatter-gather combine).
+void launch_fitq_moe_group_prep(void* stream,
+                                const void* expert_ids_i32,    // [T * topk]
+                                void* counts_i32,              // [E] scratch (zeroed in-kernel)
+                                void* off_i32,                 // [E + 1]
+                                void* tok_pair_pos_i32,        // [T * topk] -> sorted slot index
+                                void* sorted_src_pair_i32,     // [T * topk] -> original pair index
+                                uint32_t num_rows,
+                                uint32_t num_experts,
+                                uint32_t topk);
+
+void launch_fitq_moe_gather_a8(void* stream,
+                               const void* a_i8,               // [T, H]
+                               const void* amax_f32,           // [T]
+                               const void* suma_i32,           // [T]
+                               const void* expert_wts_f32,     // [T * topk]
+                               const void* sorted_src_pair_i32,// [T * topk]
+                               void* a_sorted_i8,              // [T * topk, H]
+                               void* amax_sorted_f32,          // [T * topk]
+                               void* suma_sorted_i32,          // [T * topk]
+                               void* wts_sorted_f32,           // [T * topk]
+                               uint32_t total_pairs,
+                               uint32_t topk,
+                               uint32_t hidden_size);
+
+void launch_fitq_moe_w13_het_a8_wmma(void* stream,
+                                     const void* a_sorted_i8,
+                                     const void* amax_sorted_f32,
+                                     const void* suma_sorted_i32,
+                                     const void* wts_sorted_f32,
+                                     const void* off_i32,
+                                     const void* w13_slab_u32,
+                                     const FitqExpertDesc* w13_descs_dev,
+                                     const uint32_t bucket_counts[kFitqNumCodeTypes],
+                                     const void* const bucket_eids_dev[kFitqNumCodeTypes],
+                                     const void* w13_srow_f16,
+                                     const void* w13_osigns_u32,
+                                     const void* w2_sign_in_u32,
+                                     uint32_t w2_rot_in,
+                                     void* mid_bf16_tmp,
+                                     void* mid_a8_out,
+                                     void* mid_amax_out,
+                                     void* mid_suma_out,
+                                     uint32_t total_pairs,
+                                     uint32_t max_rows_per_expert,
+                                     const FitqMoeParams& p);
+
+void launch_fitq_moe_w2_het_a8_wmma(void* stream,
+                                    const void* mid_a8,
+                                    const void* mid_amax,
+                                    const void* mid_suma,
+                                    const void* off_i32,
+                                    const void* w2_slab_u32,
+                                    const FitqExpertDesc* w2_descs_dev,
+                                    const uint32_t bucket_counts[kFitqNumCodeTypes],
+                                    const void* const bucket_eids_dev[kFitqNumCodeTypes],
+                                    const void* w2_srow_f16,
+                                    const void* w2_osigns_u32,
+                                    void* y_pair_bf16_out,
+                                    uint32_t max_rows_per_expert,
+                                    const FitqMoeParams& p);
+
+void launch_fitq_moe_scatter_combine_bf16(void* stream,
+                                          const void* y_pair_bf16,
+                                          const void* tok_pair_pos_i32,
+                                          void* out_bf16,
+                                          uint32_t num_rows,
+                                          uint32_t topk,
+                                          uint32_t hidden_size);
+
+// 11. End-to-End Serving Helpers (Stacked InProj Split, Exact Small BF16 Sink/KVTaps, DFlash2 FP8 Head Bridge).
+struct FitqInProj4Params {
+    const void* x_q_bf16          = nullptr;
+    const void* x_k_bf16          = nullptr;
+    const void* x_v_bf16          = nullptr;
+    const void* wq_payload        = nullptr;
+    const void* wq_srow_f16       = nullptr;
+    const void* wq_sign_in_u32    = nullptr;
+    const void* wq_osigns_u32     = nullptr;
+    const void* wk_payload        = nullptr;
+    const void* wk_srow_f16       = nullptr;
+    const void* wk_sign_in_u32    = nullptr;
+    const void* wk_osigns_u32     = nullptr;
+    const void* wv_payload        = nullptr;
+    const void* wv_srow_f16       = nullptr;
+    const void* wv_sign_in_u32    = nullptr;
+    const void* wv_osigns_u32     = nullptr;
+    const void* wgr_payload       = nullptr;
+    const void* wgr_srow_f16      = nullptr;
+    const void* wgr_sign_in_u32   = nullptr;
+    const void* wgr_osigns_u32    = nullptr;
+    void*       a8_quad_scratch   = nullptr; // [4 * M * 2304] i8
+    void*       amax_quad_scratch = nullptr; // [4 * M] f32
+    void*       suma_quad_scratch = nullptr; // [4 * M] i32
+    void*       partial_i32_ws    = nullptr; // [M * 8576] i32
+    void*       out_q_bf16        = nullptr; // [M, 3072]
+    void*       out_gate_bf16     = nullptr; // [M, 3072]
+    void*       out_k_bf16        = nullptr; // [M, 1024]
+    void*       out_v_bf16        = nullptr; // [M, 1024]
+    void*       out_r_bf16        = nullptr; // [M, 384]
+    uint32_t    M                 = 0u;
+};
+
+// Fused 3-launch Plain8 in_proj for non-stacked layers (M <= 8, K=2304, rot_in=256, rot_out=128):
+// 1x quad rotate+quant -> 1x fused 8576-row coalesced GEMV -> 1x fused Hadamard+split directly to q/gate/k/v/r!
+void launch_fitq_plain8_inproj4_fused(void* stream, const FitqInProj4Params& p);
+
+// Fused 2-launch Plain8 in_proj5 for stacked layers (M <= 8, N=8576, K=2304, rot_out=128):
+// 1x coalesced 8576-row GEMV -> 1x fused Hadamard+split directly to q/gate/k/v/r!
+void launch_fitq_plain8_inproj5_fused(void* stream,
+                                      const void* a_i8,
+                                      const void* amax_f32,
+                                      const void* sum_a_i32,
+                                      const void* w_payload,
+                                      const void* s_row_f16,
+                                      const void* out_signs_u32,
+                                      void* partial_i32_ws,
+                                      void* out_q_bf16,
+                                      void* out_gate_bf16,
+                                      void* out_k_bf16,
+                                      void* out_v_bf16,
+                                      void* out_r_bf16,
+                                      uint32_t M,
+                                      uint32_t K);
+
+// Fused exact BF16 aux projections (`sink_proj [24]` from x_q + optional `k_taps [32]` from x_k + `v_taps [32]` from x_v).
+void launch_fitq_aux_bf16_proj_fused(void* stream,
+                                     const void* x_q_bf16,
+                                     const void* x_k_bf16,
+                                     const void* x_v_bf16,
+                                     const void* w_sink_bf16,
+                                     const void* w_ktaps_bf16,
+                                     const void* w_vtaps_bf16,
+                                     void* out_sink_bf16,
+                                     void* out_ktaps_bf16,
+                                     void* out_vtaps_bf16,
+                                     uint32_t M,
+                                     uint32_t K,
+                                     bool has_kv_taps);
+
+// High-throughput BF16 WMMA projection for small exact matrices (`M >= 16`, `N <= 64`, e.g. sink_proj & kv_taps on prefill).
+void launch_fitq_small_bf16_proj_wmma(void* stream,
+                                      const void* x_bf16,
+                                      const void* w_bf16,
+                                      void* out_y_bf16,
+                                      uint32_t M,
+                                      uint32_t N,
+                                      uint32_t K);
+
+void launch_fitq_split_inproj5_bf16(void* stream,
+                                    const void* stacked_bf16, // [M, 8576] = q(3072)|gate(3072)|k(1024)|v(1024)|r(384)
+                                    void* out_q,
+                                    void* out_gate,
+                                    void* out_k,
+                                    void* out_v,
+                                    void* out_r,
+                                    uint32_t M);
+
+void launch_fitq_split_inproj2_bf16(void* stream,
+                                    const void* stacked_bf16, // [M, 3456] = gate(3072)|r(384)
+                                    void* out_gate,
+                                    void* out_r,
+                                    uint32_t M);
+
+// Exact FP32-accumulated BF16 projection for tiny exact layers (`sink_proj [24, 2304]` and `kv_taps [64, 2304]`).
+// If `out_y1 != nullptr`, rows `[0..split_n)` go to `out_y0` and `[split_n..N)` go to `out_y1`.
+void launch_fitq_small_bf16_proj(void* stream,
+                                 const void* x_bf16,  // [M, K]
+                                 const void* w_bf16,  // [N, K]
+                                 void* out_y0_bf16,   // [M, split_n] (or [M, N] if out_y1 == nullptr)
+                                 void* out_y1_bf16,   // optional [M, N - split_n]
+                                 uint32_t M,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 uint32_t split_n = 0u);
+
+// One-time startup helper: unrotates FITQ `plain8` `lm_head` (`rot_in` <= 4096, `rot_out == 1`) into
+// standard `QuantKind::FP8_PerRow` (`fp8_out [V, D]`, `scale_f32_out [V]`) for QAT DFlash2 binding.
+void launch_fitq_plain8_unrotate_to_fp8(void* stream,
+                                        const void* u8_in,
+                                        const void* s_row_f16,
+                                        const void* sign_in_u32,
+                                        void* fp8_e4m3_out,
+                                        void* scale_f32_out,
+                                        uint32_t rows,
+                                        uint32_t cols,
+                                        uint32_t rot_in);
+
+// Exact BF16 in-place SwiGLU (`gate[i] = bf16(silu(gate[i]) * up[i])`) for FITQ DFlash2 drafter MLP.
+void launch_fitq_swiglu_bf16_inplace(void* stream,
+                                     void* gate_inout_bf16,
+                                     const void* up_bf16,
+                                     uint64_t num_elems);
 
 } // namespace magneto::kernels

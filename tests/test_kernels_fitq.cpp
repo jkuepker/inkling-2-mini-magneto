@@ -558,6 +558,427 @@ void test_gpu_moe_simt_and_wmma(HipDevice& dev) {
               << rel << ").\n";
 }
 
+// 4b. Serving-Path Kernel Verification:
+//     (a) Plain8 4-way Split-K vs non-Split-K (0-bit-diff + rows_exact M=1 == M=8)
+//     (b) Non-multiple-of-16 N (`N=2058`, `out_is_f32=true`) Dense WMMA (BM=64 & BM=128) vs SIMT
+//     (c) Heterogeneous-code MoE SIMT (rows_exact M=1 == M=8) & Bucketed WMMA (M=32 & M=140, 3x determinism)
+void test_gpu_serving_het_and_splitk(HipDevice& dev) {
+    std::mt19937 rng(77777);
+    std::uniform_real_distribution<float> xdist(-1.2f, 1.2f);
+    std::uniform_real_distribution<float> sdist(0.05f, 0.25f);
+    void* st = dev.compute_stream().native_handle();
+
+    // (a) Plain8 4-way Split-K (`N=2304, K=3072, rot_in=1024, rot_out=128`)
+    {
+        const uint32_t M = 8, N = 2304, K = 3072;
+        std::vector<uint16_t> x_bf16(M * K);
+        for (auto& v : x_bf16) v = f32_to_bf16_rne(xdist(rng));
+        std::vector<uint32_t> sin_b((K + 31u) / 32u), os_b((N + 31u) / 32u);
+        for (auto& w : sin_b) w = rng();
+        for (auto& w : os_b)  w = rng();
+        std::vector<uint16_t> srow(N);
+        for (auto& v : srow) v = f32_to_f16_simple(sdist(rng));
+        std::vector<uint8_t> w_u8(static_cast<size_t>(N) * K);
+        for (auto& b : w_u8) b = static_cast<uint8_t>(rng() & 0xFFu);
+
+        DeviceBuffer d_x = upload_vec(dev, x_bf16.data(), x_bf16.size() * 2);
+        DeviceBuffer d_sin = upload_vec(dev, sin_b.data(), sin_b.size() * 4);
+        DeviceBuffer d_os  = upload_vec(dev, os_b.data(), os_b.size() * 4);
+        DeviceBuffer d_sr  = upload_vec(dev, srow.data(), srow.size() * 2);
+        DeviceBuffer d_w   = upload_vec(dev, w_u8.data(), w_u8.size());
+        DeviceBuffer d_a, d_amax, d_suma, d_y_ref, d_y_sk1, d_y_sk8, d_scratch;
+        dev.alloc_device(M * K, &d_a);
+        dev.alloc_device(M * 4, &d_amax);
+        dev.alloc_device(M * 4, &d_suma);
+        dev.alloc_device(M * N * 2, &d_y_ref);
+        dev.alloc_device(1 * N * 2, &d_y_sk1);
+        dev.alloc_device(M * N * 2, &d_y_sk8);
+        dev.alloc_device(4u * M * N * 4, &d_scratch);
+
+        launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin.dev_ptr(),
+                                    d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), M, K, 1024u);
+        FitqDenseParams dp{};
+        dp.M = M; dp.N = N; dp.K = K; dp.rot_in = 1024u; dp.rot_out = 128u;
+        dp.unit = 1.0f; dp.kind = FitqStorageKind::Plain8; dp.code = FitqCodeType::T2; dp.out_is_f32 = false;
+
+        launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                  d_w.dev_ptr(), d_sr.dev_ptr(), d_os.dev_ptr(),
+                                  d_y_ref.dev_ptr(), dp, nullptr);
+        launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                  d_w.dev_ptr(), d_sr.dev_ptr(), d_os.dev_ptr(),
+                                  d_y_sk8.dev_ptr(), dp, d_scratch.dev_ptr());
+        dp.M = 1u;
+        launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                  d_w.dev_ptr(), d_sr.dev_ptr(), d_os.dev_ptr(),
+                                  d_y_sk1.dev_ptr(), dp, d_scratch.dev_ptr());
+        dev.compute_stream().synchronize();
+
+        std::vector<uint16_t> y_ref(M * N), y_sk8(M * N), y_sk1(N);
+        download_vec(dev, d_y_ref, y_ref.data(), y_ref.size() * 2);
+        download_vec(dev, d_y_sk8, y_sk8.data(), y_sk8.size() * 2);
+        download_vec(dev, d_y_sk1, y_sk1.data(), y_sk1.size() * 2);
+        EXPECT_TRUE(y_ref == y_sk8, "Plain8 Split-K != non-Split-K SIMT (expected 0-bit-diff)");
+        EXPECT_TRUE(std::equal(y_sk1.begin(), y_sk1.end(), y_sk8.begin()),
+                    "Plain8 Split-K rows_exact M=1 != M=8 row 0");
+    }
+
+    // (b) Non-multiple-of-16 N (`N=2058`, `out_is_f32=true`, `rot_out=1`) coalesced LM-head SIMT (M=1,8)
+    //     & WMMA (M=1,8,16 BM=16, M=32 BM=64 & M=140 BM=128) vs SIMT -> exact 0-bit-diff!
+    {
+        const uint32_t N = 2058, K = 256;
+        for (uint32_t M : {1u, 8u, 16u, 32u, 140u}) {
+            std::vector<uint16_t> x_bf16(M * K);
+            for (auto& v : x_bf16) v = f32_to_bf16_rne(xdist(rng));
+            std::vector<uint32_t> sin_b((K + 31u) / 32u);
+            for (auto& w : sin_b) w = rng();
+            std::vector<uint16_t> srow(N);
+            for (auto& v : srow) v = f32_to_f16_simple(sdist(rng));
+            std::vector<uint8_t> w_u8(static_cast<size_t>(N) * K);
+            for (auto& b : w_u8) b = static_cast<uint8_t>(rng() & 0xFFu);
+
+            DeviceBuffer d_x = upload_vec(dev, x_bf16.data(), x_bf16.size() * 2);
+            DeviceBuffer d_sin = upload_vec(dev, sin_b.data(), sin_b.size() * 4);
+            DeviceBuffer d_sr  = upload_vec(dev, srow.data(), srow.size() * 2);
+            DeviceBuffer d_w   = upload_vec(dev, w_u8.data(), w_u8.size());
+            DeviceBuffer d_a, d_amax, d_suma, d_ys, d_yw;
+            dev.alloc_device(M * K, &d_a);
+            dev.alloc_device(M * 4, &d_amax);
+            dev.alloc_device(M * 4, &d_suma);
+            dev.alloc_device(static_cast<size_t>(M) * N * 4, &d_ys);
+            dev.alloc_device(static_cast<size_t>(M) * N * 4, &d_yw);
+
+            launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin.dev_ptr(),
+                                        d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), M, K, 256u);
+            FitqDenseParams dp{};
+            dp.M = M; dp.N = N; dp.K = K; dp.rot_in = 256u; dp.rot_out = 1u;
+            dp.unit = 1.0f; dp.kind = FitqStorageKind::Plain8; dp.code = FitqCodeType::T2; dp.out_is_f32 = true;
+
+            launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                      d_w.dev_ptr(), d_sr.dev_ptr(), nullptr, d_ys.dev_ptr(), dp, nullptr);
+            launch_fitq_dense_a8_wmma(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                      d_w.dev_ptr(), d_sr.dev_ptr(), nullptr, d_yw.dev_ptr(), dp);
+            dev.compute_stream().synchronize();
+
+            std::vector<float> ys(static_cast<size_t>(M) * N), yw(static_cast<size_t>(M) * N);
+            download_vec(dev, d_ys, ys.data(), ys.size() * 4);
+            download_vec(dev, d_yw, yw.data(), yw.size() * 4);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < ys.size(); ++i) {
+                const double d = static_cast<double>(yw[i]) - static_cast<double>(ys[i]);
+                num += d * d;
+                den += static_cast<double>(ys[i]) * static_cast<double>(ys[i]);
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-12));
+            EXPECT_TRUE(ys == yw, "Plain8 out_is_f32 N=2058 M=" + std::to_string(M) +
+                                  " WMMA != SIMT (expected 0-bit-diff, rel_l2=" + std::to_string(rel) + ")");
+        }
+    }
+
+    // (c) Heterogeneous-code MoE SIMT (`rows_exact`) + Bucketed WMMA (`M=32` & `M=140`) + 3x Determinism
+    {
+        const uint32_t E = 16, H = 256, I = 256, topk = 4;
+        const FitqCodeType ct_list[7] = {
+            FitqCodeType::T2, FitqCodeType::T2P5, FitqCodeType::T3, FitqCodeType::T3P5,
+            FitqCodeType::T4, FitqCodeType::T5, FitqCodeType::T6
+        };
+        const float units[7] = {0.0188f, 0.0205f, 0.0209f, 0.1455f, 0.1202f, 0.0330f, 0.0368f};
+
+        std::vector<uint32_t> w13_slab, w2_slab;
+        std::vector<FitqExpertDesc> w13_descs(E), w2_descs(E);
+        std::vector<int32_t> b13_host[kFitqNumCodeTypes], b2_host[kFitqNumCodeTypes];
+        uint32_t mask13 = 0u, mask2 = 0u;
+
+        for (uint32_t e = 0u; e < E; ++e) {
+            const uint32_t ct13 = e % 7u;
+            const uint32_t ct2  = (e * 3u + 1u) % 7u;
+            const FitqCodeSpec* sp13 = fitq_code_spec(ct_list[ct13]);
+            const FitqCodeSpec* sp2  = fitq_code_spec(ct_list[ct2]);
+            while (w13_slab.size() % 16u != 0u) w13_slab.push_back(0u);
+            while (w2_slab.size()  % 16u != 0u) w2_slab.push_back(0u);
+            w13_descs[e] = FitqExpertDesc{w13_slab.size(), units[ct13], ct13};
+            w2_descs[e]  = FitqExpertDesc{w2_slab.size(),  units[ct2],  ct2};
+            mask13 |= (1u << ct13);
+            mask2  |= (1u << ct2);
+            b13_host[ct13].push_back(static_cast<int32_t>(e));
+            b2_host[ct2].push_back(static_cast<int32_t>(e));
+            const size_t n13 = ((2u * I) / 16u) * (H / 16u) * sp13->W;
+            const size_t n2  = (H / 16u) * (I / 16u) * sp2->W;
+            for (size_t i = 0; i < n13; ++i) w13_slab.push_back(rng());
+            for (size_t i = 0; i < n2;  ++i) w2_slab.push_back(rng());
+        }
+
+        std::vector<uint16_t> w13_sr(E * 2 * I), w2_sr(E * H);
+        for (auto& v : w13_sr) v = f32_to_f16_simple(sdist(rng));
+        for (auto& v : w2_sr)  v = f32_to_f16_simple(sdist(rng));
+        std::vector<uint32_t> w13_sin((H + 31u) / 32u), w13_os(E * ((2 * I + 31u) / 32u));
+        std::vector<uint32_t> w2_sin(E * ((I + 31u) / 32u)), w2_os(E * ((H + 31u) / 32u));
+        for (auto& w : w13_sin) w = rng();
+        for (auto& w : w13_os)  w = rng();
+        for (auto& w : w2_sin)  w = rng();
+        for (auto& w : w2_os)   w = rng();
+
+        DeviceBuffer d_w13_slab = upload_vec(dev, w13_slab.data(), w13_slab.size() * 4);
+        DeviceBuffer d_w2_slab  = upload_vec(dev, w2_slab.data(),  w2_slab.size() * 4);
+        DeviceBuffer d_w13_desc = upload_vec(dev, w13_descs.data(), w13_descs.size() * sizeof(FitqExpertDesc));
+        DeviceBuffer d_w2_desc  = upload_vec(dev, w2_descs.data(),  w2_descs.size() * sizeof(FitqExpertDesc));
+        DeviceBuffer d_w13_sr   = upload_vec(dev, w13_sr.data(), w13_sr.size() * 2);
+        DeviceBuffer d_w2_sr    = upload_vec(dev, w2_sr.data(),  w2_sr.size() * 2);
+        DeviceBuffer d_w13_sin  = upload_vec(dev, w13_sin.data(), w13_sin.size() * 4);
+        DeviceBuffer d_w13_os   = upload_vec(dev, w13_os.data(),  w13_os.size() * 4);
+        DeviceBuffer d_w2_sin   = upload_vec(dev, w2_sin.data(),  w2_sin.size() * 4);
+        DeviceBuffer d_w2_os    = upload_vec(dev, w2_os.data(),   w2_os.size() * 4);
+
+        DeviceBuffer d_b13[kFitqNumCodeTypes], d_b2[kFitqNumCodeTypes];
+        uint32_t b13_cnt[kFitqNumCodeTypes]{}, b2_cnt[kFitqNumCodeTypes]{};
+        const void* b13_ptrs[kFitqNumCodeTypes]{};
+        const void* b2_ptrs[kFitqNumCodeTypes]{};
+        for (uint32_t ct = 0u; ct < kFitqNumCodeTypes; ++ct) {
+            b13_cnt[ct] = static_cast<uint32_t>(b13_host[ct].size());
+            b2_cnt[ct]  = static_cast<uint32_t>(b2_host[ct].size());
+            if (b13_cnt[ct] > 0u) {
+                d_b13[ct] = upload_vec(dev, b13_host[ct].data(), b13_cnt[ct] * 4);
+                b13_ptrs[ct] = d_b13[ct].dev_ptr();
+            }
+            if (b2_cnt[ct] > 0u) {
+                d_b2[ct] = upload_vec(dev, b2_host[ct].data(), b2_cnt[ct] * 4);
+                b2_ptrs[ct] = d_b2[ct].dev_ptr();
+            }
+        }
+
+        // First: `rows_exact` SIMT M=1 == row 0 of M, plus single-launch BM=16 (M=8,16) & Bucketed WMMA (M=32,140)
+        for (uint32_t M : {8u, 16u, 32u, 140u}) {
+            const uint32_t total_pairs = M * topk;
+            std::vector<uint16_t> x_bf16(M * H);
+            for (auto& v : x_bf16) v = f32_to_bf16_rne(xdist(rng));
+            std::vector<int32_t> eids(total_pairs);
+            std::vector<float>   ewts(total_pairs);
+            for (uint32_t r = 0u; r < M; ++r) {
+                for (uint32_t k = 0u; k < topk; ++k) {
+                    // Skew expert 0 heavily (gets exactly M rows: tests BM=16 at M=16, BM=64 at M=32, BM=128 at M=140)
+                    // while keeping all `topk` experts per token strictly distinct (matching real top-k routing!).
+                    eids[r * topk + k] = (k == 0u) ? 0 : static_cast<int32_t>(1u + ((r * 3u + k) % (E - 1u)));
+                    ewts[r * topk + k] = 0.25f;
+                }
+            }
+
+            DeviceBuffer d_x    = upload_vec(dev, x_bf16.data(), x_bf16.size() * 2);
+            DeviceBuffer d_eids = upload_vec(dev, eids.data(), eids.size() * 4);
+            DeviceBuffer d_ewts = upload_vec(dev, ewts.data(), ewts.size() * 4);
+            DeviceBuffer d_a, d_amax, d_suma, d_mid_bf16, d_mid_a8, d_mid_amax, d_mid_suma;
+            DeviceBuffer d_yp_simt, d_out_simt, d_out_simt1, d_out_wmma;
+            DeviceBuffer d_cnt, d_off, d_tpos, d_srcp, d_as, d_amaxs, d_sumas, d_wtss, d_yp_wmma;
+            dev.alloc_device(M * H, &d_a);
+            dev.alloc_device(M * 4, &d_amax);
+            dev.alloc_device(M * 4, &d_suma);
+            dev.alloc_device(total_pairs * I * 2, &d_mid_bf16);
+            dev.alloc_device(total_pairs * I, &d_mid_a8);
+            dev.alloc_device(total_pairs * 4, &d_mid_amax);
+            dev.alloc_device(total_pairs * 4, &d_mid_suma);
+            dev.alloc_device(total_pairs * H * 2, &d_yp_simt);
+            dev.alloc_device(M * H * 2, &d_out_simt);
+            dev.alloc_device(1 * H * 2, &d_out_simt1);
+            dev.alloc_device(M * H * 2, &d_out_wmma);
+            dev.alloc_device(E * 4, &d_cnt);
+            dev.alloc_device((E + 1u) * 4, &d_off);
+            dev.alloc_device(total_pairs * 4, &d_tpos);
+            dev.alloc_device(total_pairs * 4, &d_srcp);
+            dev.alloc_device(total_pairs * H, &d_as);
+            dev.alloc_device(total_pairs * 4, &d_amaxs);
+            dev.alloc_device(total_pairs * 4, &d_sumas);
+            dev.alloc_device(total_pairs * 4, &d_wtss);
+            dev.alloc_device(total_pairs * H * 2, &d_yp_wmma);
+
+            launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_w13_sin.dev_ptr(),
+                                        d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), M, H, 256u);
+
+            FitqMoeParams mp{};
+            mp.num_rows = M; mp.num_experts = E; mp.topk = topk;
+            mp.hidden_size = H; mp.inter_size = I;
+            mp.rot_in = 256u; mp.rot_out = 128u; mp.gate_cap = 30.0f; mp.up_cap = 30.0f;
+
+            // SIMT full M
+            launch_fitq_moe_w13_het_a8_simt(
+                st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                d_eids.dev_ptr(), d_ewts.dev_ptr(),
+                d_w13_slab.dev_ptr(), static_cast<const FitqExpertDesc*>(d_w13_desc.dev_ptr()), mask13,
+                d_w13_sr.dev_ptr(), d_w13_os.dev_ptr(), d_w2_sin.dev_ptr(), 128u,
+                d_mid_bf16.dev_ptr(), d_mid_a8.dev_ptr(), d_mid_amax.dev_ptr(), d_mid_suma.dev_ptr(), mp);
+            launch_fitq_moe_w2_het_a8_simt(
+                st, d_mid_a8.dev_ptr(), d_mid_amax.dev_ptr(), d_mid_suma.dev_ptr(),
+                d_eids.dev_ptr(),
+                d_w2_slab.dev_ptr(), static_cast<const FitqExpertDesc*>(d_w2_desc.dev_ptr()), mask2,
+                d_w2_sr.dev_ptr(), d_w2_os.dev_ptr(), d_yp_simt.dev_ptr(), mp);
+            launch_fitq_moe_combine_bf16(st, d_yp_simt.dev_ptr(), d_out_simt.dev_ptr(), M, topk, H);
+
+            // SIMT M=1 rows_exact check
+            FitqMoeParams mp1 = mp;
+            mp1.num_rows = 1u;
+            launch_fitq_moe_w13_het_a8_simt(
+                st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                d_eids.dev_ptr(), d_ewts.dev_ptr(),
+                d_w13_slab.dev_ptr(), static_cast<const FitqExpertDesc*>(d_w13_desc.dev_ptr()), mask13,
+                d_w13_sr.dev_ptr(), d_w13_os.dev_ptr(), d_w2_sin.dev_ptr(), 128u,
+                d_mid_bf16.dev_ptr(), d_mid_a8.dev_ptr(), d_mid_amax.dev_ptr(), d_mid_suma.dev_ptr(), mp1);
+            launch_fitq_moe_w2_het_a8_simt(
+                st, d_mid_a8.dev_ptr(), d_mid_amax.dev_ptr(), d_mid_suma.dev_ptr(),
+                d_eids.dev_ptr(),
+                d_w2_slab.dev_ptr(), static_cast<const FitqExpertDesc*>(d_w2_desc.dev_ptr()), mask2,
+                d_w2_sr.dev_ptr(), d_w2_os.dev_ptr(), d_yp_simt.dev_ptr(), mp1);
+            launch_fitq_moe_combine_bf16(st, d_yp_simt.dev_ptr(), d_out_simt1.dev_ptr(), 1u, topk, H);
+            dev.compute_stream().synchronize();
+
+            std::vector<uint16_t> out_simt(M * H), out_simt1(H);
+            download_vec(dev, d_out_simt, out_simt.data(), out_simt.size() * 2);
+            download_vec(dev, d_out_simt1, out_simt1.data(), out_simt1.size() * 2);
+            EXPECT_TRUE(std::equal(out_simt1.begin(), out_simt1.end(), out_simt.begin()),
+                        "Het MoE SIMT rows_exact M=1 != M=" + std::to_string(M) + " row 0");
+
+            // Bucketed Het WMMA (run 3x to verify determinism + accuracy vs SIMT!)
+            std::vector<uint16_t> out_wmma_prev;
+            for (int run = 0; run < 3; ++run) {
+                launch_fitq_moe_group_prep(st, d_eids.dev_ptr(), d_cnt.dev_ptr(), d_off.dev_ptr(),
+                                           d_tpos.dev_ptr(), d_srcp.dev_ptr(), M, E, topk);
+                launch_fitq_moe_gather_a8(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                          d_ewts.dev_ptr(), d_srcp.dev_ptr(),
+                                          d_as.dev_ptr(), d_amaxs.dev_ptr(), d_sumas.dev_ptr(), d_wtss.dev_ptr(),
+                                          total_pairs, topk, H);
+                launch_fitq_moe_w13_het_a8_wmma(
+                    st, d_as.dev_ptr(), d_amaxs.dev_ptr(), d_sumas.dev_ptr(), d_wtss.dev_ptr(),
+                    d_off.dev_ptr(), d_w13_slab.dev_ptr(),
+                    static_cast<const FitqExpertDesc*>(d_w13_desc.dev_ptr()), b13_cnt, b13_ptrs,
+                    d_w13_sr.dev_ptr(), d_w13_os.dev_ptr(), d_w2_sin.dev_ptr(), 128u,
+                    d_mid_bf16.dev_ptr(), d_mid_a8.dev_ptr(), d_mid_amax.dev_ptr(), d_mid_suma.dev_ptr(),
+                    total_pairs, M, mp);
+                launch_fitq_moe_w2_het_a8_wmma(
+                    st, d_mid_a8.dev_ptr(), d_mid_amax.dev_ptr(), d_mid_suma.dev_ptr(),
+                    d_off.dev_ptr(), d_w2_slab.dev_ptr(),
+                    static_cast<const FitqExpertDesc*>(d_w2_desc.dev_ptr()), b2_cnt, b2_ptrs,
+                    d_w2_sr.dev_ptr(), d_w2_os.dev_ptr(), d_yp_wmma.dev_ptr(), M, mp);
+                launch_fitq_moe_scatter_combine_bf16(st, d_yp_wmma.dev_ptr(), d_tpos.dev_ptr(),
+                                                     d_out_wmma.dev_ptr(), M, topk, H);
+                dev.compute_stream().synchronize();
+
+                std::vector<uint16_t> out_wmma(M * H);
+                download_vec(dev, d_out_wmma, out_wmma.data(), out_wmma.size() * 2);
+                if (run == 0) {
+                    double num = 0.0, den = 0.0;
+                    for (size_t i = 0; i < out_simt.size(); ++i) {
+                        const double s = bf16_to_f32(out_simt[i]), w = bf16_to_f32(out_wmma[i]);
+                        num += (w - s) * (w - s);
+                        den += s * s;
+                    }
+                    const double rel = std::sqrt(num / std::max(den, 1e-12));
+                    EXPECT_TRUE(out_wmma == out_simt, "Het MoE WMMA != SIMT M=" + std::to_string(M) +
+                                                      " (expected 0-bit-diff, rel_l2=" + std::to_string(rel) + ")");
+                    out_wmma_prev = std::move(out_wmma);
+                } else {
+                    EXPECT_TRUE(out_wmma == out_wmma_prev,
+                                "Het MoE WMMA non-deterministic across runs at M=" + std::to_string(M));
+                }
+            }
+        }
+    }
+    // (d) Strided `out_stride` (`Packed T6`, `M=8` SIMT + `M=16` BM=16 WMMA + `M=32` BM=64 WMMA) & `swiglu_bf16_inplace`
+    {
+        const uint32_t N1 = 256, N2 = 128, Ntot = N1 + N2, K = 256;
+        const FitqCodeSpec* sp = fitq_code_spec(FitqCodeType::T6);
+        std::vector<uint32_t> w1((N1 / 16u) * (K / 16u) * sp->W);
+        std::vector<uint32_t> w2((N2 / 16u) * (K / 16u) * sp->W);
+        for (auto& v : w1) v = rng();
+        for (auto& v : w2) v = rng();
+        std::vector<uint16_t> sr1(N1), sr2(N2);
+        for (auto& v : sr1) v = f32_to_f16_simple(sdist(rng));
+        for (auto& v : sr2) v = f32_to_f16_simple(sdist(rng));
+        std::vector<uint32_t> sin_b((K + 31u) / 32u);
+        for (auto& v : sin_b) v = rng();
+
+        DeviceBuffer d_w1 = upload_vec(dev, w1.data(), w1.size() * 4);
+        DeviceBuffer d_w2 = upload_vec(dev, w2.data(), w2.size() * 4);
+        DeviceBuffer d_sr1 = upload_vec(dev, sr1.data(), sr1.size() * 2);
+        DeviceBuffer d_sr2 = upload_vec(dev, sr2.data(), sr2.size() * 2);
+        DeviceBuffer d_sin = upload_vec(dev, sin_b.data(), sin_b.size() * 4);
+
+        for (uint32_t M : {8u, 16u, 32u}) {
+            std::vector<uint16_t> x_bf16(M * K);
+            for (auto& v : x_bf16) v = f32_to_bf16_rne(xdist(rng));
+            DeviceBuffer d_x = upload_vec(dev, x_bf16.data(), x_bf16.size() * 2);
+            DeviceBuffer d_a, d_amax, d_suma, d_y1, d_y2, d_ystride;
+            dev.alloc_device(M * K, &d_a);
+            dev.alloc_device(M * 4, &d_amax);
+            dev.alloc_device(M * 4, &d_suma);
+            dev.alloc_device(M * N1 * 2, &d_y1);
+            dev.alloc_device(M * N2 * 2, &d_y2);
+            dev.alloc_device(M * Ntot * 2, &d_ystride);
+
+            launch_fitq_rotate_quant_a8(st, d_x.dev_ptr(), d_sin.dev_ptr(),
+                                        d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(), M, K, 256u);
+            FitqDenseParams dp1{};
+            dp1.M = M; dp1.N = N1; dp1.K = K; dp1.rot_in = 256u; dp1.rot_out = 1u;
+            dp1.unit = 0.0368f; dp1.kind = FitqStorageKind::Packed; dp1.code = FitqCodeType::T6;
+            FitqDenseParams dp2 = dp1;
+            dp2.N = N2;
+
+            // Contiguous references via SIMT
+            launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                      d_w1.dev_ptr(), d_sr1.dev_ptr(), nullptr, d_y1.dev_ptr(), dp1, nullptr);
+            launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                      d_w2.dev_ptr(), d_sr2.dev_ptr(), nullptr, d_y2.dev_ptr(), dp2, nullptr);
+
+            // Strided stacked writes (SIMT for M=8, BM=16 WMMA for M=16, BM=64 WMMA for M=32)
+            dp1.out_stride = Ntot;
+            dp2.out_stride = Ntot;
+            void* dst2 = static_cast<uint8_t*>(d_ystride.dev_ptr()) + static_cast<size_t>(N1) * 2u;
+            if (M <= 8u) {
+                launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                          d_w1.dev_ptr(), d_sr1.dev_ptr(), nullptr, d_ystride.dev_ptr(), dp1, nullptr);
+                launch_fitq_dense_a8_simt(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                          d_w2.dev_ptr(), d_sr2.dev_ptr(), nullptr, dst2, dp2, nullptr);
+            } else {
+                launch_fitq_dense_a8_wmma(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                          d_w1.dev_ptr(), d_sr1.dev_ptr(), nullptr, d_ystride.dev_ptr(), dp1);
+                launch_fitq_dense_a8_wmma(st, d_a.dev_ptr(), d_amax.dev_ptr(), d_suma.dev_ptr(),
+                                          d_w2.dev_ptr(), d_sr2.dev_ptr(), nullptr, dst2, dp2);
+            }
+            dev.compute_stream().synchronize();
+
+            std::vector<uint16_t> y1(M * N1), y2(M * N2), ys(M * Ntot);
+            download_vec(dev, d_y1, y1.data(), y1.size() * 2);
+            download_vec(dev, d_y2, y2.data(), y2.size() * 2);
+            download_vec(dev, d_ystride, ys.data(), ys.size() * 2);
+            for (uint32_t r = 0u; r < M; ++r) {
+                EXPECT_TRUE(std::equal(y1.begin() + r * N1, y1.begin() + (r + 1) * N1, ys.begin() + r * Ntot),
+                            "out_stride part 0 mismatch at M=" + std::to_string(M));
+                EXPECT_TRUE(std::equal(y2.begin() + r * N2, y2.begin() + (r + 1) * N2, ys.begin() + r * Ntot + N1),
+                            "out_stride part 1 mismatch at M=" + std::to_string(M));
+            }
+        }
+
+        // SwiGLU BF16 inplace parity check
+        const uint64_t nel = 4096u;
+        std::vector<uint16_t> g_bf(nel), u_bf(nel);
+        for (uint64_t i = 0u; i < nel; ++i) {
+            g_bf[i] = f32_to_bf16_rne(xdist(rng) * 3.0f);
+            u_bf[i] = f32_to_bf16_rne(xdist(rng) * 2.0f);
+        }
+        DeviceBuffer d_g = upload_vec(dev, g_bf.data(), nel * 2);
+        DeviceBuffer d_u = upload_vec(dev, u_bf.data(), nel * 2);
+        launch_fitq_swiglu_bf16_inplace(st, d_g.dev_ptr(), d_u.dev_ptr(), nel);
+        dev.compute_stream().synchronize();
+        std::vector<uint16_t> got(nel);
+        download_vec(dev, d_g, got.data(), nel * 2);
+        for (uint64_t i = 0u; i < nel; ++i) {
+            const float gf = bf16_to_f32(g_bf[i]);
+            const float uf = bf16_to_f32(u_bf[i]);
+            const float ref = (gf / (1.0f + std::exp(-gf))) * uf;
+            const float diff = std::fabs(bf16_to_f32(got[i]) - bf16_to_f32(f32_to_bf16_rne(ref)));
+            EXPECT_TRUE(diff <= 2e-2f, "swiglu_bf16_inplace mismatch at i=" + std::to_string(i));
+        }
+    }
+    std::cout << "[PASS] Serving FITQ kernels verified: Coalesced Plain8 Split-K & LM-head (0-bit-diff), "
+                 "BM=16 Dense & Single-Launch Het MoE WMMA (M=8,16,32,140, 0-bit-diff, 3x deterministic), "
+                 "out_stride & swiglu_bf16_inplace.\n";
+}
+
 // 5. Real Morrowmake/fitq binary files streamed to R9700 VRAM via PinnedPool
 void test_gpu_external_vectors(HipDevice& dev, const std::string& dir) {
     namespace fs = std::filesystem;
@@ -671,6 +1092,7 @@ int main(int argc, char** argv) {
         test_gpu_rotate_quant_a8(*dev);
         test_gpu_dense_all_codes(*dev);
         test_gpu_moe_simt_and_wmma(*dev);
+        test_gpu_serving_het_and_splitk(*dev);
 
         std::string vec_dir;
         if (argc > 1 && argv[1][0] != '\0') vec_dir = argv[1];

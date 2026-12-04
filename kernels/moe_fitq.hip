@@ -106,15 +106,63 @@ __global__ void k_fitq_decode_rings(const uint32_t* __restrict__ streams,
 // 256 threads (8 waves) per token row.
 // LDS: `smem[4096]` floats (16 KiB) + `red[8]` floats/ints -> 3-4 WGs/CU on gfx1201, PRIV=0!
 
+__device__ __forceinline__ uint32_t pack4_i8(int32_t a, int32_t b, int32_t c, int32_t d) {
+    return (static_cast<uint32_t>(a & 0xFF)) |
+           (static_cast<uint32_t>(b & 0xFF) << 8) |
+           (static_cast<uint32_t>(c & 0xFF) << 16) |
+           (static_cast<uint32_t>(d & 0xFF) << 24);
+}
+
 __device__ __forceinline__ void block_hadamard_lds(float* __restrict__ smem,
                                                    uint32_t n_elems,
                                                    uint32_t block,
                                                    uint32_t tid) {
     if (block <= 1u) return;
-    // Fast wave-level stages for strides 1..16 (sub-blocks up to 32)
-    // General radix-2 butterfly in LDS: each thread processes pairs across all blocks in `n_elems`.
+    uint32_t step = 1u;
+    if (block >= 128u && (n_elems & 127u) == 0u) {
+        // Wave32 register+shfl butterfly for strides 1..64 (7 stages, ZERO LDS barriers!)
+        const uint32_t wave = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        const uint32_t num_waves = blockDim.x >> 5;
+        for (uint32_t blk = wave * 128u; blk < n_elems; blk += num_waves * 128u) {
+            float* buf = smem + blk;
+            const uint32_t base = lane * 4u;
+            float a0 = buf[base + 0u];
+            float a1 = buf[base + 1u];
+            float a2 = buf[base + 2u];
+            float a3 = buf[base + 3u];
+            {
+                const float t0 = a0 + a1, t1 = a0 - a1;
+                const float t2 = a2 + a3, t3 = a2 - a3;
+                a0 = t0; a1 = t1; a2 = t2; a3 = t3;
+            }
+            {
+                const float t0 = a0 + a2, t2 = a0 - a2;
+                const float t1 = a1 + a3, t3 = a1 - a3;
+                a0 = t0; a1 = t1; a2 = t2; a3 = t3;
+            }
+            #pragma unroll
+            for (uint32_t mask = 1u; mask <= 16u; mask <<= 1) {
+                const bool hi = (lane & mask) != 0u;
+                const float b0 = __shfl_xor(a0, static_cast<int>(mask));
+                const float b1 = __shfl_xor(a1, static_cast<int>(mask));
+                const float b2 = __shfl_xor(a2, static_cast<int>(mask));
+                const float b3 = __shfl_xor(a3, static_cast<int>(mask));
+                a0 = hi ? (b0 - a0) : (a0 + b0);
+                a1 = hi ? (b1 - a1) : (a1 + b1);
+                a2 = hi ? (b2 - a2) : (a2 + b2);
+                a3 = hi ? (b3 - a3) : (a3 + b3);
+            }
+            buf[base + 0u] = a0;
+            buf[base + 1u] = a1;
+            buf[base + 2u] = a2;
+            buf[base + 3u] = a3;
+        }
+        lds_barrier();
+        step = 128u;
+    }
     const uint32_t half_n = n_elems >> 1;
-    for (uint32_t step = 1u; step < block; step <<= 1) {
+    for (; step < block; step <<= 1) {
         const uint32_t mask = step - 1u;
         for (uint32_t p = tid; p < half_n; p += blockDim.x) {
             const uint32_t lo = p & mask;
@@ -133,6 +181,280 @@ __device__ __forceinline__ void block_hadamard_lds(float* __restrict__ smem,
         smem[i] *= inv_s;
     }
     lds_barrier();
+}
+
+// Zero-LDS-Hadamard wave32-per-256-block `R_in` + A8 quantizer (`rot_in == 256`, `K <= 2304`, `K % 256 == 0`).
+// Uses only 72 B LDS & 2 barriers total (vs 16 KiB & 12 barriers), 100% 0-bit-diff with `block_hadamard_lds`!
+__device__ __forceinline__ void fitq_rot256_quant_row(const uint16_t* __restrict__ xr,
+                                                      const uint32_t* __restrict__ sign_in_u32,
+                                                      int8_t* __restrict__ ar,
+                                                      float* __restrict__ amax_dst,
+                                                      int32_t* __restrict__ sum_a_dst,
+                                                      uint32_t n_waves) {
+    __shared__ float   red_f[16];
+    __shared__ int32_t red_i[16];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint4 raw = reinterpret_cast<const uint4*>(xr + wave * 256u)[lane];
+    float v[8] = {
+        bf_lo(raw.x), bf_hi(raw.x),
+        bf_lo(raw.y), bf_hi(raw.y),
+        bf_lo(raw.z), bf_hi(raw.z),
+        bf_lo(raw.w), bf_hi(raw.w)
+    };
+    const uint32_t sw = sign_in_u32[wave * 8u + (lane >> 2)] >> ((lane & 3u) << 3);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if ((sw >> j) & 1u) v[j] = -v[j];
+    }
+
+    // Stride 1
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = v[j], b = v[j + 1];
+        v[j] = a + b; v[j + 1] = a - b;
+    }
+    // Stride 2
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        const float a0 = v[j], b0 = v[j + 2], a1 = v[j + 1], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    // Stride 4
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j], b = v[j + 4];
+        v[j] = a + b; v[j + 4] = a - b;
+    }
+    // Strides 8, 16, 32, 64, 128 via wave32 shfl_xor
+    #pragma unroll
+    for (uint32_t mask = 1u; mask <= 16u; mask <<= 1) {
+        const bool hi = (lane & mask) != 0u;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float b = __shfl_xor(v[j], static_cast<int>(mask));
+            v[j] = hi ? (b - v[j]) : (v[j] + b);
+        }
+    }
+
+    float lmax = 1e-8f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] *= 0.0625f; // exact 1.0f / sqrtf(256.0f)
+        lmax = fmaxf(lmax, fabsf(v[j]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+    }
+    if (lane == 0u) red_f[wave] = lmax;
+    lds_barrier();
+
+    float amax = red_f[0];
+    for (uint32_t w = 1u; w < n_waves; ++w) {
+        amax = fmaxf(amax, red_f[w]);
+    }
+    const float inv_s = 127.0f / amax;
+
+    int32_t q[8];
+    int32_t lsum = 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int32_t qi = static_cast<int32_t>(rintf(v[j] * inv_s));
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        q[j] = qi;
+        lsum += qi;
+    }
+    uint2 packed;
+    packed.x = pack4_i8(q[0], q[1], q[2], q[3]);
+    packed.y = pack4_i8(q[4], q[5], q[6], q[7]);
+    reinterpret_cast<uint2*>(ar + wave * 256u)[lane] = packed;
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_xor(lsum, off);
+    }
+    if (lane == 0u) red_i[wave] = lsum;
+    lds_barrier();
+
+    if (tid == 0u) {
+        int32_t sum_a = 0;
+        for (uint32_t w = 0u; w < n_waves; ++w) sum_a += red_i[w];
+        *amax_dst  = amax;
+        *sum_a_dst = sum_a;
+    }
+}
+
+__global__ __launch_bounds__(288, 4)
+void k_fitq_rotate_quant_a8_fast256(const uint16_t* __restrict__ x_bf16,
+                                    const uint32_t* __restrict__ sign_in_u32,
+                                    int8_t* __restrict__ a_i8_out,
+                                    float* __restrict__ amax_out,
+                                    int32_t* __restrict__ sum_a_out,
+                                    uint32_t M,
+                                    uint32_t K) {
+    const uint32_t row = blockIdx.x;
+    if (row >= M) return;
+    fitq_rot256_quant_row(x_bf16 + static_cast<uint64_t>(row) * K,
+                          sign_in_u32,
+                          a_i8_out + static_cast<uint64_t>(row) * K,
+                          amax_out + row,
+                          sum_a_out + row,
+                          K >> 8);
+}
+
+// Fused 4-slot rotate+quantize for non-stacked FITQ `in_proj` (wq/wk/wv/gate_r, K=2304, rot_in=256) in 1 launch!
+__global__ __launch_bounds__(288, 4)
+void k_fitq_rotate_quant_a8_quad(const uint16_t* __restrict__ x_q,
+                                 const uint16_t* __restrict__ x_k,
+                                 const uint16_t* __restrict__ x_v,
+                                 const uint32_t* __restrict__ sin_q,
+                                 const uint32_t* __restrict__ sin_k,
+                                 const uint32_t* __restrict__ sin_v,
+                                 const uint32_t* __restrict__ sin_gr,
+                                 int8_t* __restrict__ a8_quad,
+                                 float* __restrict__ amax_quad,
+                                 int32_t* __restrict__ suma_quad,
+                                 uint32_t M) {
+    const uint32_t row  = blockIdx.x;
+    const uint32_t slot = blockIdx.y;
+    if (row >= M || slot >= 4u) return;
+
+    const uint16_t* x_src = (slot == 1u) ? x_k : ((slot == 2u) ? x_v : x_q);
+    const uint32_t* sin_p = (slot == 0u) ? sin_q
+                          : ((slot == 1u) ? sin_k
+                          : ((slot == 2u) ? sin_v : sin_gr));
+    const uint64_t out_row = static_cast<uint64_t>(slot) * M + row;
+    fitq_rot256_quant_row(x_src + static_cast<uint64_t>(row) * 2304u,
+                          sin_p,
+                          a8_quad + out_row * 2304u,
+                          amax_quad + out_row,
+                          suma_quad + out_row,
+                          9u);
+}
+
+// Zero-LDS-Hadamard wave32-per-128-block per-expert `R_in` + A8 quantizer (`rot_in == 128`, `K <= 1152`, `K % 128 == 0`).
+__global__ __launch_bounds__(288, 4)
+void k_fitq_rotate_quant_a8_expert_fast128(const uint16_t* __restrict__ x_bf16,
+                                           const int32_t* __restrict__ ids_or_off,
+                                           bool is_grouped_off,
+                                           uint32_t num_experts,
+                                           const uint32_t* __restrict__ sign_in_table,
+                                           int8_t* __restrict__ a_i8_out,
+                                           float* __restrict__ amax_out,
+                                           int32_t* __restrict__ sum_a_out,
+                                           uint32_t total_pairs,
+                                           uint32_t K) {
+    const uint32_t row = blockIdx.x;
+    if (row >= total_pairs) return;
+
+    __shared__ float   red_f[16];
+    __shared__ int32_t red_i[16];
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave    = tid >> 5;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t n_waves = K >> 7;
+
+    uint32_t e = 0u;
+    if (!is_grouped_off) {
+        e = static_cast<uint32_t>(ids_or_off[row]);
+    } else {
+        if (lane == 0u) {
+            uint32_t lo = 0u, hi = num_experts;
+            while (lo + 1u < hi) {
+                const uint32_t mid = (lo + hi) >> 1;
+                if (static_cast<uint32_t>(ids_or_off[mid]) <= row) lo = mid;
+                else hi = mid;
+            }
+            e = lo;
+        }
+        e = __shfl(e, 0);
+    }
+    const uint32_t sign_stride = (K + 31u) >> 5;
+    const uint32_t* sin_u32    = sign_in_table + static_cast<uint64_t>(e) * sign_stride;
+
+    const uint16_t* xr = x_bf16 + static_cast<uint64_t>(row) * K;
+    int8_t*         ar = a_i8_out + static_cast<uint64_t>(row) * K;
+
+    const uint2 raw = reinterpret_cast<const uint2*>(xr + wave * 128u)[lane];
+    float v0 = bf_lo(raw.x), v1 = bf_hi(raw.x);
+    float v2 = bf_lo(raw.y), v3 = bf_hi(raw.y);
+    const uint32_t sw = sin_u32[wave * 4u + (lane >> 3)] >> ((lane & 7u) << 2);
+    if (sw & 1u) v0 = -v0;
+    if (sw & 2u) v1 = -v1;
+    if (sw & 4u) v2 = -v2;
+    if (sw & 8u) v3 = -v3;
+
+    // Stride 1
+    {
+        const float t0 = v0 + v1, t1 = v0 - v1;
+        const float t2 = v2 + v3, t3 = v2 - v3;
+        v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+    }
+    // Stride 2
+    {
+        const float t0 = v0 + v2, t2 = v0 - v2;
+        const float t1 = v1 + v3, t3 = v1 - v3;
+        v0 = t0; v1 = t1; v2 = t2; v3 = t3;
+    }
+    // Strides 4, 8, 16, 32, 64 via wave32 shfl_xor
+    #pragma unroll
+    for (uint32_t mask = 1u; mask <= 16u; mask <<= 1) {
+        const bool hi = (lane & mask) != 0u;
+        const float b0 = __shfl_xor(v0, static_cast<int>(mask));
+        const float b1 = __shfl_xor(v1, static_cast<int>(mask));
+        const float b2 = __shfl_xor(v2, static_cast<int>(mask));
+        const float b3 = __shfl_xor(v3, static_cast<int>(mask));
+        v0 = hi ? (b0 - v0) : (v0 + b0);
+        v1 = hi ? (b1 - v1) : (v1 + b1);
+        v2 = hi ? (b2 - v2) : (v2 + b2);
+        v3 = hi ? (b3 - v3) : (v3 + b3);
+    }
+
+    const float inv_h = 1.0f / sqrtf(128.0f);
+    v0 *= inv_h; v1 *= inv_h; v2 *= inv_h; v3 *= inv_h;
+
+    float lmax = fmaxf(fmaxf(1e-8f, fabsf(v0)), fmaxf(fabsf(v1), fmaxf(fabsf(v2), fabsf(v3))));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+    }
+    if (lane == 0u) red_f[wave] = lmax;
+    lds_barrier();
+
+    float amax = red_f[0];
+    for (uint32_t w = 1u; w < n_waves; ++w) amax = fmaxf(amax, red_f[w]);
+    const float inv_s = 127.0f / amax;
+
+    auto qclamp = [&](float x) -> int32_t {
+        int32_t qi = static_cast<int32_t>(rintf(x * inv_s));
+        if (qi > 127) qi = 127;
+        if (qi < -127) qi = -127;
+        return qi;
+    };
+    const int32_t q0 = qclamp(v0), q1 = qclamp(v1), q2 = qclamp(v2), q3 = qclamp(v3);
+    reinterpret_cast<uint32_t*>(ar + wave * 128u)[lane] = pack4_i8(q0, q1, q2, q3);
+
+    int32_t lsum = q0 + q1 + q2 + q3;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_xor(lsum, off);
+    }
+    if (lane == 0u) red_i[wave] = lsum;
+    lds_barrier();
+
+    if (tid == 0u) {
+        int32_t sum_a = 0;
+        for (uint32_t w = 0u; w < n_waves; ++w) sum_a += red_i[w];
+        amax_out[row]  = amax;
+        sum_a_out[row] = sum_a;
+    }
 }
 
 __device__ __forceinline__ float block_reduce_max_f32(float v, float* __restrict__ red, uint32_t tid) {
@@ -363,15 +685,18 @@ void k_fitq_dense_a8_simt(const int8_t* __restrict__ a_i8,
                           const void* __restrict__ w_payload,
                           const uint16_t* __restrict__ s_row_f16,
                           const uint32_t* __restrict__ out_signs_u32,
-                          uint16_t* __restrict__ y_bf16_out,
+                          void* __restrict__ y_out,
                           uint32_t M,
                           uint32_t N,
                           uint32_t K,
                           uint32_t rot_out,
-                          float unit) {
+                          float unit,
+                          bool out_is_f32,
+                          uint32_t out_stride) {
     const uint32_t nb   = blockIdx.x; // 128-row output tile
     const uint32_t row0 = nb * 128u;
     if (row0 >= N) return;
+    const uint32_t ld_out = (out_stride > 0u) ? out_stride : N;
 
     const uint32_t tid    = threadIdx.x;
     const uint32_t wave   = tid >> 5;
@@ -414,7 +739,7 @@ void k_fitq_dense_a8_simt(const int8_t* __restrict__ a_i8,
                 }
                 uint2 q8;
                 if constexpr (IS_PLAIN8) {
-                    q8 = load_plain8_tile_16x16_wave32(p8_u8, K, row_w, tj << 4, lane);
+                    q8 = load_plain8_tile_16x16_wave32(p8_u8, N, K, row_w, tj << 4, lane);
                 } else {
                     q8 = unpack_tile_16x16_regs<CT>(cur_regs, lmap);
                     cur_regs = next_regs;
@@ -441,7 +766,7 @@ void k_fitq_dense_a8_simt(const int8_t* __restrict__ a_i8,
                     const float tok_s = (amax_f32[m0 + dm] / 127.0f) * eff_unit * (1.0f / 256.0f);
                     const float centered = 256.0f * static_cast<float>(tot) -
                                            static_cast<float>(kC256) * static_cast<float>(sum_a_i32[m0 + dm]);
-                    s_y[dm][wave * 16u + n_sub] = valid_w ? (centered * tok_s * s_row_val) : 0.0f;
+                    s_y[dm][wave * 16u + n_sub] = (row_g < N) ? (centered * tok_s * s_row_val) : 0.0f;
                 }
             }
         }
@@ -451,18 +776,493 @@ void k_fitq_dense_a8_simt(const int8_t* __restrict__ a_i8,
         if (wave < mr) {
             wave32_hadamard_lds_128_strict(s_y[wave], lane, rot_out);
             const uint32_t col4 = lane * 4u;
-            uint16_t* dst = y_bf16_out + static_cast<uint64_t>(m0 + wave) * N + row0 + col4;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t g_col = row0 + col4 + i;
-                if (g_col < N) {
-                    float v = s_y[wave][col4 + i];
-                    if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
-                    dst[i] = f2bf_rne(v);
+            if (out_is_f32) {
+                float* dst = static_cast<float*>(y_out) + static_cast<uint64_t>(m0 + wave) * ld_out + row0 + col4;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t g_col = row0 + col4 + i;
+                    if (g_col < N) {
+                        float v = s_y[wave][col4 + i];
+                        if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
+                        dst[i] = v;
+                    }
+                }
+            } else {
+                uint16_t* dst = static_cast<uint16_t*>(y_out) + static_cast<uint64_t>(m0 + wave) * ld_out + row0 + col4;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t g_col = row0 + col4 + i;
+                    if (g_col < N) {
+                        float v = s_y[wave][col4 + i];
+                        if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
+                        dst[i] = f2bf_rne(v);
+                    }
                 }
             }
         }
         lds_barrier();
+    }
+}
+
+// 100%-coalesced wave32 `uint4` Plain8 GEMV for `out_is_f32 == true && rot_out == 1` (`lm_head`):
+// 1 output row per wave32 (32 lanes x 16 B = 512 B/iter contiguous), ZERO LDS, ZERO barriers, 0-bit-diff!
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_lmhead_coalesced(const int8_t* __restrict__ a_i8,
+                                    const float* __restrict__ amax_f32,
+                                    const int32_t* __restrict__ sum_a_i32,
+                                    const uint8_t* __restrict__ p8_u8,
+                                    const uint16_t* __restrict__ s_row_f16,
+                                    float* __restrict__ y_f32_out,
+                                    uint32_t M,
+                                    uint32_t N,
+                                    uint32_t K,
+                                    uint32_t ld_out) {
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r    = blockIdx.x * 8u + wave;
+    if (r >= N) return;
+
+    const uint32_t k16 = K >> 4;
+    const uint4* w_row = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r) * K);
+    const float  sr    = __half2float(__ushort_as_half(s_row_f16[r]));
+
+    if (M == 1u) {
+        const uint4* a_row = reinterpret_cast<const uint4*>(a_i8);
+        int32_t acc0 = 0, acc1 = 0;
+        uint32_t i = lane;
+        for (; i + 32u < k16; i += 64u) {
+            const uint4 w0 = w_row[i];
+            const uint4 a0 = a_row[i];
+            const uint4 w1 = w_row[i + 32u];
+            const uint4 a1 = a_row[i + 32u];
+            acc0 = fitq_sudot4(a0.x, w0.x, acc0);
+            acc0 = fitq_sudot4(a0.y, w0.y, acc0);
+            acc0 = fitq_sudot4(a0.z, w0.z, acc0);
+            acc0 = fitq_sudot4(a0.w, w0.w, acc0);
+            acc1 = fitq_sudot4(a1.x, w1.x, acc1);
+            acc1 = fitq_sudot4(a1.y, w1.y, acc1);
+            acc1 = fitq_sudot4(a1.z, w1.z, acc1);
+            acc1 = fitq_sudot4(a1.w, w1.w, acc1);
+        }
+        if (i < k16) {
+            const uint4 w0 = w_row[i];
+            const uint4 a0 = a_row[i];
+            acc0 = fitq_sudot4(a0.x, w0.x, acc0);
+            acc0 = fitq_sudot4(a0.y, w0.y, acc0);
+            acc0 = fitq_sudot4(a0.z, w0.z, acc0);
+            acc0 = fitq_sudot4(a0.w, w0.w, acc0);
+        }
+        int32_t tot = acc0 + acc1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            tot += __shfl_xor(tot, off);
+        }
+        if (lane == 0u) {
+            const float tok_s = (amax_f32[0] / 127.0f) * (1.0f / 256.0f);
+            const float centered = 256.0f * static_cast<float>(tot) -
+                                   static_cast<float>(128 * 256) * static_cast<float>(sum_a_i32[0]);
+            y_f32_out[r] = centered * tok_s * sr;
+        }
+        return;
+    }
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+        const uint32_t mr = min(4u, M - m0);
+        int32_t acc[4] = {0, 0, 0, 0};
+        for (uint32_t i = lane; i < k16; i += 32u) {
+            const uint4 wv = w_row[i];
+            #pragma unroll
+            for (uint32_t dm = 0u; dm < 4u; ++dm) {
+                if (dm < mr) {
+                    const uint4 av = reinterpret_cast<const uint4*>(
+                        a_i8 + static_cast<uint64_t>(m0 + dm) * K)[i];
+                    acc[dm] = fitq_sudot4(av.x, wv.x, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.y, wv.y, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.z, wv.z, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.w, wv.w, acc[dm]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t dm = 0u; dm < 4u; ++dm) {
+            if (dm < mr) {
+                int32_t tot = acc[dm];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    tot += __shfl_xor(tot, off);
+                }
+                if (lane == 0u) {
+                    const float tok_s = (amax_f32[m0 + dm] / 127.0f) * (1.0f / 256.0f);
+                    const float centered = 256.0f * static_cast<float>(tot) -
+                                           static_cast<float>(128 * 256) * static_cast<float>(sum_a_i32[m0 + dm]);
+                    y_f32_out[static_cast<uint64_t>(m0 + dm) * ld_out + r] = centered * tok_s * sr;
+                }
+            }
+        }
+    }
+}
+
+// 100%-coalesced wave32 `uint4` Split-K Plain8 GEMV for decode (`M <= 8`, `N <= 9216`):
+// 1 output row per wave32 (512 contiguous bytes/iter!), ZERO LDS in p1, 0-bit-diff exact int32!
+__global__ __launch_bounds__(256, 2)
+void k_fitq_dense_plain8_splitk_p1(const int8_t* __restrict__ a_i8,
+                                   const uint8_t* __restrict__ p8_u8,
+                                   int32_t* __restrict__ partial_i32,
+                                   uint32_t M,
+                                   uint32_t N,
+                                   uint32_t K,
+                                   uint32_t num_splits) {
+    const uint32_t wave  = threadIdx.x >> 5;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t r     = blockIdx.x * 8u + wave;
+    const uint32_t split = blockIdx.y;
+    if (r >= N || split >= num_splits) return;
+
+    const uint32_t k16   = K >> 4;
+    const uint32_t chunk = (k16 + num_splits - 1u) / num_splits;
+    const uint32_t i_beg = split * chunk;
+    const uint32_t i_end = min(k16, i_beg + chunk);
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(p8_u8 + static_cast<uint64_t>(r) * K);
+
+    if (M == 1u) {
+        const uint4* a_row = reinterpret_cast<const uint4*>(a_i8);
+        int32_t acc0 = 0, acc1 = 0;
+        uint32_t i = i_beg + lane;
+        for (; i + 32u < i_end; i += 64u) {
+            const uint4 w0 = w_row[i];
+            const uint4 a0 = a_row[i];
+            const uint4 w1 = w_row[i + 32u];
+            const uint4 a1 = a_row[i + 32u];
+            acc0 = fitq_sudot4(a0.x, w0.x, acc0);
+            acc0 = fitq_sudot4(a0.y, w0.y, acc0);
+            acc0 = fitq_sudot4(a0.z, w0.z, acc0);
+            acc0 = fitq_sudot4(a0.w, w0.w, acc0);
+            acc1 = fitq_sudot4(a1.x, w1.x, acc1);
+            acc1 = fitq_sudot4(a1.y, w1.y, acc1);
+            acc1 = fitq_sudot4(a1.z, w1.z, acc1);
+            acc1 = fitq_sudot4(a1.w, w1.w, acc1);
+        }
+        if (i < i_end) {
+            const uint4 w0 = w_row[i];
+            const uint4 a0 = a_row[i];
+            acc0 = fitq_sudot4(a0.x, w0.x, acc0);
+            acc0 = fitq_sudot4(a0.y, w0.y, acc0);
+            acc0 = fitq_sudot4(a0.z, w0.z, acc0);
+            acc0 = fitq_sudot4(a0.w, w0.w, acc0);
+        }
+        int32_t tot = acc0 + acc1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            tot += __shfl_xor(tot, off);
+        }
+        if (lane == 0u) {
+            partial_i32[static_cast<uint64_t>(split) * N + r] = tot;
+        }
+        return;
+    }
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+        const uint32_t mr = min(4u, M - m0);
+        int32_t acc[4] = {0, 0, 0, 0};
+        for (uint32_t i = i_beg + lane; i < i_end; i += 32u) {
+            const uint4 wv = w_row[i];
+            #pragma unroll
+            for (uint32_t dm = 0u; dm < 4u; ++dm) {
+                if (dm < mr) {
+                    const uint4 av = reinterpret_cast<const uint4*>(
+                        a_i8 + static_cast<uint64_t>(m0 + dm) * K)[i];
+                    acc[dm] = fitq_sudot4(av.x, wv.x, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.y, wv.y, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.z, wv.z, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.w, wv.w, acc[dm]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t dm = 0u; dm < 4u; ++dm) {
+            if (dm < mr) {
+                int32_t tot = acc[dm];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    tot += __shfl_xor(tot, off);
+                }
+                if (lane == 0u) {
+                    partial_i32[(static_cast<uint64_t>(split) * M + (m0 + dm)) * N + r] = tot;
+                }
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128, 2)
+void k_fitq_dense_plain8_splitk_p2(const int32_t* __restrict__ partial_i32,
+                                   const float* __restrict__ amax_f32,
+                                   const int32_t* __restrict__ sum_a_i32,
+                                   const uint16_t* __restrict__ s_row_f16,
+                                   const uint32_t* __restrict__ out_signs_u32,
+                                   uint16_t* __restrict__ y_bf16_out,
+                                   uint32_t M,
+                                   uint32_t N,
+                                   uint32_t rot_out,
+                                   uint32_t num_splits,
+                                   uint32_t ld_out) {
+    const uint32_t nb   = blockIdx.x;
+    const uint32_t m    = blockIdx.y;
+    const uint32_t row0 = nb * 128u;
+    if (m >= M || row0 >= N) return;
+
+    __shared__ float s_y[128];
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t row_g = row0 + tid;
+
+    int32_t tot = 0;
+    if (row_g < N) {
+        for (uint32_t s = 0u; s < num_splits; ++s) {
+            tot += partial_i32[(static_cast<uint64_t>(s) * M + m) * N + row_g];
+        }
+        const float tok_s    = (amax_f32[m] / 127.0f) * (1.0f / 256.0f);
+        const float centered = 256.0f * static_cast<float>(tot) -
+                               static_cast<float>(128 * 256) * static_cast<float>(sum_a_i32[m]);
+        const float sr       = __half2float(__ushort_as_half(s_row_f16[row_g]));
+        s_y[tid] = centered * tok_s * sr;
+    } else {
+        s_y[tid] = 0.0f;
+    }
+    lds_barrier();
+
+    if (tid < 32u) {
+        wave32_hadamard_lds_128_strict(s_y, tid, rot_out);
+        const uint32_t col4 = tid * 4u;
+        uint16_t* dst = y_bf16_out + static_cast<uint64_t>(m) * ld_out + row0 + col4;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t g_col = row0 + col4 + i;
+            if (g_col < N) {
+                float v = s_y[col4 + i];
+                if (rot_out > 1u) v *= fitq_sign_at(out_signs_u32, g_col);
+                dst[i] = f2bf_rne(v);
+            }
+        }
+    }
+}
+
+// Fused 4-projection Plain8 GEMV (`wq[3072] | wk[1024] | wv[1024] | gate_r[3456]` = 8576 rows, K=2304):
+// Runs ALL 4 matrices concurrently across all 64 CUs (`1072` blocks, ZERO Split-K, 2x unrolled M=1 fast path)!
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_inproj4_p1(const int8_t* __restrict__ a8_quad,
+                              const uint8_t* __restrict__ wq_u8,
+                              const uint8_t* __restrict__ wk_u8,
+                              const uint8_t* __restrict__ wv_u8,
+                              const uint8_t* __restrict__ wgr_u8,
+                              int32_t* __restrict__ partial_i32,
+                              uint32_t M) {
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r    = blockIdx.x * 8u + wave;
+    if (r >= 8576u) return;
+
+    uint32_t slot = 0u;
+    uint32_t lr   = r;
+    const uint8_t* w_base = wq_u8;
+    if (r >= 5120u) {
+        slot = 3u; lr = r - 5120u; w_base = wgr_u8;
+    } else if (r >= 4096u) {
+        slot = 2u; lr = r - 4096u; w_base = wv_u8;
+    } else if (r >= 3072u) {
+        slot = 1u; lr = r - 3072u; w_base = wk_u8;
+    }
+
+    constexpr uint32_t kK   = 2304u;
+    constexpr uint32_t kK16 = kK >> 4; // 144 uint4s
+    const uint4* w_row = reinterpret_cast<const uint4*>(w_base + static_cast<uint64_t>(lr) * kK);
+    const int8_t* a_slot = a8_quad + static_cast<uint64_t>(slot) * M * kK;
+
+    if (M == 1u) {
+        const uint4* a_row = reinterpret_cast<const uint4*>(a_slot);
+        int32_t acc0 = 0, acc1 = 0;
+        uint32_t i = lane;
+        for (; i + 32u < kK16; i += 64u) {
+            const uint4 w0 = w_row[i];
+            const uint4 a0 = a_row[i];
+            const uint4 w1 = w_row[i + 32u];
+            const uint4 a1 = a_row[i + 32u];
+            acc0 = fitq_sudot4(a0.x, w0.x, acc0);
+            acc0 = fitq_sudot4(a0.y, w0.y, acc0);
+            acc0 = fitq_sudot4(a0.z, w0.z, acc0);
+            acc0 = fitq_sudot4(a0.w, w0.w, acc0);
+            acc1 = fitq_sudot4(a1.x, w1.x, acc1);
+            acc1 = fitq_sudot4(a1.y, w1.y, acc1);
+            acc1 = fitq_sudot4(a1.z, w1.z, acc1);
+            acc1 = fitq_sudot4(a1.w, w1.w, acc1);
+        }
+        if (i < kK16) {
+            const uint4 w0 = w_row[i];
+            const uint4 a0 = a_row[i];
+            acc0 = fitq_sudot4(a0.x, w0.x, acc0);
+            acc0 = fitq_sudot4(a0.y, w0.y, acc0);
+            acc0 = fitq_sudot4(a0.z, w0.z, acc0);
+            acc0 = fitq_sudot4(a0.w, w0.w, acc0);
+        }
+        int32_t tot = acc0 + acc1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            tot += __shfl_xor(tot, off);
+        }
+        if (lane == 0u) partial_i32[r] = tot;
+        return;
+    }
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+        const uint32_t mr = min(4u, M - m0);
+        int32_t acc[4] = {0, 0, 0, 0};
+        for (uint32_t i = lane; i < kK16; i += 32u) {
+            const uint4 wv = w_row[i];
+            #pragma unroll
+            for (uint32_t dm = 0u; dm < 4u; ++dm) {
+                if (dm < mr) {
+                    const uint4 av = reinterpret_cast<const uint4*>(
+                        a_slot + static_cast<uint64_t>(m0 + dm) * kK)[i];
+                    acc[dm] = fitq_sudot4(av.x, wv.x, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.y, wv.y, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.z, wv.z, acc[dm]);
+                    acc[dm] = fitq_sudot4(av.w, wv.w, acc[dm]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t dm = 0u; dm < 4u; ++dm) {
+            if (dm < mr) {
+                int32_t tot = acc[dm];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    tot += __shfl_xor(tot, off);
+                }
+                if (lane == 0u) {
+                    partial_i32[static_cast<uint64_t>(m0 + dm) * 8576u + r] = tot;
+                }
+            }
+        }
+    }
+}
+
+// Fused Epilogue + Hadamard-128 + OutSigns + Direct Split Store for `inproj4` (`wq|wk|wv|gate|r` -> 5 outputs)!
+__global__ __launch_bounds__(128, 2)
+void k_fitq_plain8_inproj4_p2_split(const int32_t* __restrict__ partial_i32,
+                                    const float* __restrict__ amax_quad,
+                                    const int32_t* __restrict__ suma_quad,
+                                    const uint16_t* __restrict__ sr_q,
+                                    const uint16_t* __restrict__ sr_k,
+                                    const uint16_t* __restrict__ sr_v,
+                                    const uint16_t* __restrict__ sr_gr,
+                                    const uint32_t* __restrict__ os_q,
+                                    const uint32_t* __restrict__ os_k,
+                                    const uint32_t* __restrict__ os_v,
+                                    const uint32_t* __restrict__ os_gr,
+                                    uint16_t* __restrict__ out_q,
+                                    uint16_t* __restrict__ out_gate,
+                                    uint16_t* __restrict__ out_k,
+                                    uint16_t* __restrict__ out_v,
+                                    uint16_t* __restrict__ out_r,
+                                    uint32_t M) {
+    const uint32_t row0 = blockIdx.x * 128u;
+    const uint32_t m    = blockIdx.y;
+    if (m >= M || row0 >= 8576u) return;
+
+    uint32_t slot = 0u, local_row0 = row0;
+    const uint16_t* sr_p = sr_q;
+    const uint32_t* os_p = os_q;
+    uint16_t* dst_base   = out_q + static_cast<uint64_t>(m) * 3072u + row0;
+
+    if (row0 >= 8192u) {
+        slot = 3u; local_row0 = row0 - 5120u; sr_p = sr_gr; os_p = os_gr;
+        dst_base = out_r + static_cast<uint64_t>(m) * 384u + (row0 - 8192u);
+    } else if (row0 >= 5120u) {
+        slot = 3u; local_row0 = row0 - 5120u; sr_p = sr_gr; os_p = os_gr;
+        dst_base = out_gate + static_cast<uint64_t>(m) * 3072u + (row0 - 5120u);
+    } else if (row0 >= 4096u) {
+        slot = 2u; local_row0 = row0 - 4096u; sr_p = sr_v; os_p = os_v;
+        dst_base = out_v + static_cast<uint64_t>(m) * 1024u + (row0 - 4096u);
+    } else if (row0 >= 3072u) {
+        slot = 1u; local_row0 = row0 - 3072u; sr_p = sr_k; os_p = os_k;
+        dst_base = out_k + static_cast<uint64_t>(m) * 1024u + (row0 - 3072u);
+    }
+
+    __shared__ float s_y[128];
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t row_g = row0 + tid;
+    const uint32_t lr_g  = local_row0 + tid;
+
+    const int32_t tot      = partial_i32[static_cast<uint64_t>(m) * 8576u + row_g];
+    const uint32_t sm_idx  = slot * M + m;
+    const float tok_s      = (amax_quad[sm_idx] / 127.0f) * (1.0f / 256.0f);
+    const float centered   = 256.0f * static_cast<float>(tot) -
+                             static_cast<float>(128 * 256) * static_cast<float>(suma_quad[sm_idx]);
+    const float sr         = __half2float(__ushort_as_half(sr_p[lr_g]));
+    s_y[tid] = centered * tok_s * sr;
+    lds_barrier();
+
+    if (tid < 32u) {
+        wave32_hadamard_lds_128_strict(s_y, tid, 128u);
+        const uint32_t col4 = tid * 4u;
+        uint16_t* dst = dst_base + col4;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float v = s_y[col4 + i] * fitq_sign_at(os_p, local_row0 + col4 + i);
+            dst[i] = f2bf_rne(v);
+        }
+    }
+}
+
+// Fused Epilogue + Hadamard-128 + OutSigns + Direct Split Store for stacked `in_proj5` (`q|gate|k|v|r`, 8576 rows)!
+__global__ __launch_bounds__(128, 2)
+void k_fitq_plain8_inproj5_p2_split(const int32_t* __restrict__ partial_i32,
+                                    const float* __restrict__ amax_f32,
+                                    const int32_t* __restrict__ sum_a_i32,
+                                    const uint16_t* __restrict__ s_row_f16,
+                                    const uint32_t* __restrict__ out_signs_u32,
+                                    uint16_t* __restrict__ out_q,
+                                    uint16_t* __restrict__ out_gate,
+                                    uint16_t* __restrict__ out_k,
+                                    uint16_t* __restrict__ out_v,
+                                    uint16_t* __restrict__ out_r,
+                                    uint32_t M) {
+    const uint32_t row0 = blockIdx.x * 128u;
+    const uint32_t m    = blockIdx.y;
+    if (m >= M || row0 >= 8576u) return;
+
+    uint16_t* dst_base = out_q + static_cast<uint64_t>(m) * 3072u + row0;
+    if (row0 >= 8192u) {
+        dst_base = out_r + static_cast<uint64_t>(m) * 384u + (row0 - 8192u);
+    } else if (row0 >= 7168u) {
+        dst_base = out_v + static_cast<uint64_t>(m) * 1024u + (row0 - 7168u);
+    } else if (row0 >= 6144u) {
+        dst_base = out_k + static_cast<uint64_t>(m) * 1024u + (row0 - 6144u);
+    } else if (row0 >= 3072u) {
+        dst_base = out_gate + static_cast<uint64_t>(m) * 3072u + (row0 - 3072u);
+    }
+
+    __shared__ float s_y[128];
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t row_g = row0 + tid;
+
+    const int32_t tot    = partial_i32[static_cast<uint64_t>(m) * 8576u + row_g];
+    const float tok_s    = (amax_f32[m] / 127.0f) * (1.0f / 256.0f);
+    const float centered = 256.0f * static_cast<float>(tot) -
+                           static_cast<float>(128 * 256) * static_cast<float>(sum_a_i32[m]);
+    const float sr       = __half2float(__ushort_as_half(s_row_f16[row_g]));
+    s_y[tid] = centered * tok_s * sr;
+    lds_barrier();
+
+    if (tid < 32u) {
+        wave32_hadamard_lds_128_strict(s_y, tid, 128u);
+        const uint32_t col4 = tid * 4u;
+        uint16_t* dst = dst_base + col4;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float v = s_y[col4 + i] * fitq_sign_at(out_signs_u32, row0 + col4 + i);
+            dst[i] = f2bf_rne(v);
+        }
     }
 }
 
@@ -514,7 +1314,7 @@ void k_fitq_dense_a16_simt(const float* __restrict__ x_rot_f32,
             for (uint32_t tj = 0u; tj < nt_k; ++tj) {
                 uint2 q8;
                 if constexpr (IS_PLAIN8) {
-                    q8 = load_plain8_tile_16x16_wave32(p8_u8, K, row_w, tj << 4, lane);
+                    q8 = load_plain8_tile_16x16_wave32(p8_u8, N, K, row_w, tj << 4, lane);
                 } else {
                     const uint32_t* tw = streams + (static_cast<uint64_t>(ti) * nt_k + tj) * FitqTraits<CT>::kW;
                     q8 = decode_tile_16x16_wave32<CT>(tw, lane);
@@ -631,8 +1431,8 @@ void k_fitq_moe_w13_a8_simt(const int8_t* __restrict__ a_i8,
                                       static_cast<uint64_t>(e) * N2 * H;
             for (uint32_t tj = 0u; tj < nt_k; ++tj) {
                 const uint2 a8 = *reinterpret_cast<const uint2*>(ar + (tj << 4) + (k_half << 3));
-                const uint2 qg = load_plain8_tile_16x16_wave32(exp_base, H, row_w, tj << 4, lane);
-                const uint2 qu = load_plain8_tile_16x16_wave32(exp_base, H, I + row_w, tj << 4, lane);
+                const uint2 qg = load_plain8_tile_16x16_wave32(exp_base, N2, H, row_w, tj << 4, lane);
+                const uint2 qu = load_plain8_tile_16x16_wave32(exp_base, N2, H, I + row_w, tj << 4, lane);
                 acc_g = fitq_sudot4(a8.x, qg.x, acc_g);
                 acc_g = fitq_sudot4(a8.y, qg.y, acc_g);
                 acc_u = fitq_sudot4(a8.x, qu.x, acc_u);
@@ -753,7 +1553,7 @@ void k_fitq_moe_w2_a8_simt(const int8_t* __restrict__ mid_a8,
                                       static_cast<uint64_t>(e) * H * I;
             for (uint32_t tj = 0u; tj < nt_k; ++tj) {
                 const uint2 a8 = *reinterpret_cast<const uint2*>(ar + (tj << 4) + (k_half << 3));
-                const uint2 q8 = load_plain8_tile_16x16_wave32(exp_base, I, row_w, tj << 4, lane);
+                const uint2 q8 = load_plain8_tile_16x16_wave32(exp_base, H, I, row_w, tj << 4, lane);
                 acc = fitq_sudot4(a8.x, q8.x, acc);
                 acc = fitq_sudot4(a8.y, q8.y, acc);
             }
@@ -887,6 +1687,675 @@ __global__ void k_fitq_embed_packedrow(const int32_t* __restrict__ token_ids,
     }
 }
 
+// ============================================================================
+// 7. Single-Launch Concurrent Heterogeneous-Expert MoE SIMT (`R = 1..16`, `rows_exact`)
+// ============================================================================
+// All 256 threads in a block share the exact same expert `e` (`desc.code_type`), so the
+// `switch (desc.code_type)` dispatch is 100% wave-uniform with ZERO divergence, executing
+// ALL 8 active experts across all 64 CUs concurrently in ONE launch (instead of up to 7)!
+
+inline constexpr int32_t kFitqC256Table[7] = {
+    FitqTraits<0>::kC256, FitqTraits<1>::kC256, FitqTraits<2>::kC256,
+    FitqTraits<3>::kC256, FitqTraits<4>::kC256, FitqTraits<5>::kC256,
+    FitqTraits<6>::kC256
+};
+
+template <int CT>
+__device__ __forceinline__ void fitq_moe_w13_dot_ct(const int8_t* __restrict__ ar,
+                                                    const uint32_t* __restrict__ exp_base,
+                                                    uint32_t ti_g,
+                                                    uint32_t ti_u,
+                                                    uint32_t nt_k,
+                                                    uint32_t lane,
+                                                    uint32_t k_half,
+                                                    int32_t& acc_g,
+                                                    int32_t& acc_u) {
+    const auto lmap = make_fitq_tile_lane_map<CT>(lane);
+    const uint32_t* g_row = exp_base + static_cast<uint64_t>(ti_g) * nt_k * FitqTraits<CT>::kW;
+    const uint32_t* u_row = exp_base + static_cast<uint64_t>(ti_u) * nt_k * FitqTraits<CT>::kW;
+    uint2 rg_cur = fetch_tile_16x16_regs<CT>(g_row, lane);
+    uint2 ru_cur = fetch_tile_16x16_regs<CT>(u_row, lane);
+    for (uint32_t tj = 0u; tj < nt_k; ++tj) {
+        uint2 rg_nxt = make_uint2(0u, 0u), ru_nxt = make_uint2(0u, 0u);
+        if (tj + 1u < nt_k) {
+            const uint64_t noff = static_cast<uint64_t>(tj + 1u) * FitqTraits<CT>::kW;
+            rg_nxt = fetch_tile_16x16_regs<CT>(g_row + noff, lane);
+            ru_nxt = fetch_tile_16x16_regs<CT>(u_row + noff, lane);
+        }
+        const uint2 a8 = *reinterpret_cast<const uint2*>(ar + (tj << 4) + (k_half << 3));
+        const uint2 qg = unpack_tile_16x16_regs<CT>(rg_cur, lmap);
+        const uint2 qu = unpack_tile_16x16_regs<CT>(ru_cur, lmap);
+        rg_cur = rg_nxt;
+        ru_cur = ru_nxt;
+        acc_g = fitq_sudot4(a8.x, qg.x, acc_g);
+        acc_g = fitq_sudot4(a8.y, qg.y, acc_g);
+        acc_u = fitq_sudot4(a8.x, qu.x, acc_u);
+        acc_u = fitq_sudot4(a8.y, qu.y, acc_u);
+    }
+}
+
+template <int CT>
+__device__ __forceinline__ void fitq_moe_w2_dot_ct(const int8_t* __restrict__ ar,
+                                                   const uint32_t* __restrict__ exp_base,
+                                                   uint32_t ti,
+                                                   uint32_t nt_k,
+                                                   uint32_t lane,
+                                                   uint32_t k_half,
+                                                   int32_t& acc) {
+    const auto lmap = make_fitq_tile_lane_map<CT>(lane);
+    const uint32_t* w_row = exp_base + static_cast<uint64_t>(ti) * nt_k * FitqTraits<CT>::kW;
+    uint2 r_cur = fetch_tile_16x16_regs<CT>(w_row, lane);
+    for (uint32_t tj = 0u; tj < nt_k; ++tj) {
+        uint2 r_nxt = make_uint2(0u, 0u);
+        if (tj + 1u < nt_k) {
+            r_nxt = fetch_tile_16x16_regs<CT>(w_row + static_cast<uint64_t>(tj + 1u) * FitqTraits<CT>::kW, lane);
+        }
+        const uint2 a8 = *reinterpret_cast<const uint2*>(ar + (tj << 4) + (k_half << 3));
+        const uint2 q8 = unpack_tile_16x16_regs<CT>(r_cur, lmap);
+        r_cur = r_nxt;
+        acc = fitq_sudot4(a8.x, q8.x, acc);
+        acc = fitq_sudot4(a8.y, q8.y, acc);
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_w13_het_a8_simt_all(const int8_t* __restrict__ a_i8,
+                                    const float* __restrict__ amax_f32,
+                                    const int32_t* __restrict__ sum_a_i32,
+                                    const int32_t* __restrict__ expert_ids,
+                                    const float* __restrict__ expert_wts,
+                                    const uint32_t* __restrict__ w13_slab,
+                                    const FitqExpertDesc* __restrict__ descs,
+                                    const uint16_t* __restrict__ w13_srow_f16,
+                                    const uint32_t* __restrict__ w13_osigns_u32,
+                                    uint16_t* __restrict__ mid_bf16_out,
+                                    uint32_t R,
+                                    uint32_t topk,
+                                    uint32_t H,
+                                    uint32_t I,
+                                    uint32_t rot_out,
+                                    float gate_cap,
+                                    float up_cap) {
+    const uint32_t nb   = blockIdx.x;
+    const uint32_t pair = blockIdx.y;
+    const uint32_t row0 = nb * 128u;
+    if (pair >= R * topk || row0 >= I) return;
+
+    const uint32_t e = static_cast<uint32_t>(expert_ids[pair]);
+    const FitqExpertDesc desc = descs[e];
+    const uint32_t ct = desc.code_type;
+    if (ct >= 7u) return;
+
+    const uint32_t r  = pair / topk;
+    const float    wt = expert_wts[pair];
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t n_sub  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t row_w  = row0 + wave * 16u;
+    const uint32_t row_g  = row_w + n_sub;
+    const bool     valid_w = (row_w < I);
+
+    const uint32_t nt_k = H >> 4;
+    const uint32_t N2   = I * 2u;
+    const int32_t  kC256 = kFitqC256Table[ct];
+
+    const int8_t* ar = a_i8 + static_cast<uint64_t>(r) * H;
+    int32_t acc_g = 0;
+    int32_t acc_u = 0;
+
+    if (valid_w && nt_k > 0u) {
+        const uint32_t ti_g = row_w >> 4;
+        const uint32_t ti_u = (I + row_w) >> 4;
+        const uint32_t* exp_base = w13_slab + desc.payload_offset_u32;
+        switch (ct) {
+            case 0u: fitq_moe_w13_dot_ct<0>(ar, exp_base, ti_g, ti_u, nt_k, lane, k_half, acc_g, acc_u); break;
+            case 1u: fitq_moe_w13_dot_ct<1>(ar, exp_base, ti_g, ti_u, nt_k, lane, k_half, acc_g, acc_u); break;
+            case 2u: fitq_moe_w13_dot_ct<2>(ar, exp_base, ti_g, ti_u, nt_k, lane, k_half, acc_g, acc_u); break;
+            case 3u: fitq_moe_w13_dot_ct<3>(ar, exp_base, ti_g, ti_u, nt_k, lane, k_half, acc_g, acc_u); break;
+            case 4u: fitq_moe_w13_dot_ct<4>(ar, exp_base, ti_g, ti_u, nt_k, lane, k_half, acc_g, acc_u); break;
+            case 5u: fitq_moe_w13_dot_ct<5>(ar, exp_base, ti_g, ti_u, nt_k, lane, k_half, acc_g, acc_u); break;
+            case 6u: fitq_moe_w13_dot_ct<6>(ar, exp_base, ti_g, ti_u, nt_k, lane, k_half, acc_g, acc_u); break;
+            default: break;
+        }
+    }
+
+    __shared__ float s_g[128];
+    __shared__ float s_u[128];
+
+    const int32_t tot_g = acc_g + __shfl_xor(acc_g, 16);
+    const int32_t tot_u = acc_u + __shfl_xor(acc_u, 16);
+    if (k_half == 0u) {
+        const float tok_s = (amax_f32[r] / 127.0f) * desc.unit * (1.0f / 256.0f);
+        const float bias  = static_cast<float>(kC256) * static_cast<float>(sum_a_i32[r]);
+        const uint16_t* sr_e = w13_srow_f16 + static_cast<uint64_t>(e) * N2;
+        const float sg = (row_g < I) ? __half2float(__ushort_as_half(sr_e[row_g])) : 0.0f;
+        const float su = (row_g < I) ? __half2float(__ushort_as_half(sr_e[I + row_g])) : 0.0f;
+        s_g[wave * 16u + n_sub] = valid_w ? ((256.0f * static_cast<float>(tot_g) - bias) * tok_s * sg) : 0.0f;
+        s_u[wave * 16u + n_sub] = valid_w ? ((256.0f * static_cast<float>(tot_u) - bias) * tok_s * su) : 0.0f;
+    }
+    lds_barrier();
+
+    if (wave == 0u) wave32_hadamard_lds_128_strict(s_g, lane, rot_out);
+    if (wave == 1u) wave32_hadamard_lds_128_strict(s_u, lane, rot_out);
+    lds_barrier();
+
+    if (wave == 0u) {
+        const uint32_t os_stride = (N2 + 31u) >> 5;
+        const uint32_t* os_e = (rot_out > 1u) ? (w13_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
+        const uint32_t col4 = lane * 4u;
+        uint16_t* dst = mid_bf16_out + static_cast<uint64_t>(pair) * I + row0 + col4;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t g_col = row0 + col4 + i;
+            if (g_col < I) {
+                float vg = s_g[col4 + i];
+                float vu = s_u[col4 + i];
+                if (rot_out > 1u) {
+                    vg *= fitq_sign_at(os_e, g_col);
+                    vu *= fitq_sign_at(os_e, I + g_col);
+                }
+                dst[i] = ink_situ_bf16(vg, vu, wt, gate_cap, up_cap);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_w2_het_a8_simt_all(const int8_t* __restrict__ mid_a8,
+                                   const float* __restrict__ mid_amax,
+                                   const int32_t* __restrict__ mid_suma,
+                                   const int32_t* __restrict__ expert_ids,
+                                   const uint32_t* __restrict__ w2_slab,
+                                   const FitqExpertDesc* __restrict__ descs,
+                                   const uint16_t* __restrict__ w2_srow_f16,
+                                   const uint32_t* __restrict__ w2_osigns_u32,
+                                   uint16_t* __restrict__ y_pair_bf16_out,
+                                   uint32_t R,
+                                   uint32_t topk,
+                                   uint32_t H,
+                                   uint32_t I,
+                                   uint32_t rot_out) {
+    const uint32_t nb   = blockIdx.x;
+    const uint32_t pair = blockIdx.y;
+    const uint32_t row0 = nb * 128u;
+    if (pair >= R * topk || row0 >= H) return;
+
+    const uint32_t e = static_cast<uint32_t>(expert_ids[pair]);
+    const FitqExpertDesc desc = descs[e];
+    const uint32_t ct = desc.code_type;
+    if (ct >= 7u) return;
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t n_sub  = lane & 15u;
+    const uint32_t k_half = lane >> 4;
+    const uint32_t row_w  = row0 + wave * 16u;
+    const uint32_t row_g  = row_w + n_sub;
+    const bool     valid_w = (row_w < H);
+
+    const uint32_t nt_k  = I >> 4;
+    const int32_t  kC256 = kFitqC256Table[ct];
+
+    const int8_t* ar = mid_a8 + static_cast<uint64_t>(pair) * I;
+    int32_t acc = 0;
+
+    if (valid_w && nt_k > 0u) {
+        const uint32_t ti = row_w >> 4;
+        const uint32_t* exp_base = w2_slab + desc.payload_offset_u32;
+        switch (ct) {
+            case 0u: fitq_moe_w2_dot_ct<0>(ar, exp_base, ti, nt_k, lane, k_half, acc); break;
+            case 1u: fitq_moe_w2_dot_ct<1>(ar, exp_base, ti, nt_k, lane, k_half, acc); break;
+            case 2u: fitq_moe_w2_dot_ct<2>(ar, exp_base, ti, nt_k, lane, k_half, acc); break;
+            case 3u: fitq_moe_w2_dot_ct<3>(ar, exp_base, ti, nt_k, lane, k_half, acc); break;
+            case 4u: fitq_moe_w2_dot_ct<4>(ar, exp_base, ti, nt_k, lane, k_half, acc); break;
+            case 5u: fitq_moe_w2_dot_ct<5>(ar, exp_base, ti, nt_k, lane, k_half, acc); break;
+            case 6u: fitq_moe_w2_dot_ct<6>(ar, exp_base, ti, nt_k, lane, k_half, acc); break;
+            default: break;
+        }
+    }
+
+    __shared__ float s_y[128];
+    const int32_t tot = acc + __shfl_xor(acc, 16);
+    if (k_half == 0u) {
+        const float tok_s = (mid_amax[pair] / 127.0f) * desc.unit * (1.0f / 256.0f);
+        const float bias  = static_cast<float>(kC256) * static_cast<float>(mid_suma[pair]);
+        const uint16_t* sr_e = w2_srow_f16 + static_cast<uint64_t>(e) * H;
+        const float sr = (row_g < H) ? __half2float(__ushort_as_half(sr_e[row_g])) : 0.0f;
+        s_y[wave * 16u + n_sub] = valid_w ? ((256.0f * static_cast<float>(tot) - bias) * tok_s * sr) : 0.0f;
+    }
+    lds_barrier();
+
+    if (wave == 0u) {
+        wave32_hadamard_lds_128_strict(s_y, lane, rot_out);
+        const uint32_t os_stride = (H + 31u) >> 5;
+        const uint32_t* os_e = (rot_out > 1u) ? (w2_osigns_u32 + static_cast<uint64_t>(e) * os_stride) : nullptr;
+        const uint32_t col4 = lane * 4u;
+        uint16_t* dst = y_pair_bf16_out + static_cast<uint64_t>(pair) * H + row0 + col4;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t g_col = row0 + col4 + i;
+            if (g_col < H) {
+                float v = s_y[col4 + i];
+                if (rot_out > 1u) v *= fitq_sign_at(os_e, g_col);
+                dst[i] = f2bf_rne(v);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. MoE Combine, Prefill Grouping & Serving Helpers
+// ============================================================================
+
+__global__ __launch_bounds__(288, 2)
+void k_fitq_moe_combine_bf16_vec8(const uint16_t* __restrict__ y_pair,
+                                  uint16_t* __restrict__ out_bf16,
+                                  uint32_t R,
+                                  uint32_t topk,
+                                  uint32_t H) {
+    const uint32_t r  = blockIdx.y;
+    const uint32_t v  = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t h8 = H >> 3;
+    if (r >= R || v >= h8) return;
+    float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint64_t base = static_cast<uint64_t>(r) * topk;
+    for (uint32_t k = 0u; k < topk; ++k) {
+        const uint4 x = reinterpret_cast<const uint4*>(y_pair + (base + k) * H)[v];
+        s[0] += bf_lo(x.x); s[1] += bf_hi(x.x);
+        s[2] += bf_lo(x.y); s[3] += bf_hi(x.y);
+        s[4] += bf_lo(x.z); s[5] += bf_hi(x.z);
+        s[6] += bf_lo(x.w); s[7] += bf_hi(x.w);
+    }
+    uint4 out;
+    out.x = static_cast<uint32_t>(f2bf_rne(s[0])) | (static_cast<uint32_t>(f2bf_rne(s[1])) << 16);
+    out.y = static_cast<uint32_t>(f2bf_rne(s[2])) | (static_cast<uint32_t>(f2bf_rne(s[3])) << 16);
+    out.z = static_cast<uint32_t>(f2bf_rne(s[4])) | (static_cast<uint32_t>(f2bf_rne(s[5])) << 16);
+    out.w = static_cast<uint32_t>(f2bf_rne(s[6])) | (static_cast<uint32_t>(f2bf_rne(s[7])) << 16);
+    reinterpret_cast<uint4*>(out_bf16 + static_cast<uint64_t>(r) * H)[v] = out;
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_combine_bf16(const uint16_t* __restrict__ y_pair,
+                             uint16_t* __restrict__ out_bf16,
+                             uint32_t R,
+                             uint32_t topk,
+                             uint32_t H) {
+    const uint32_t r = blockIdx.y;
+    const uint32_t h = blockIdx.x * 256u + threadIdx.x;
+    if (r >= R || h >= H) return;
+    float sum = 0.0f;
+    const uint64_t base = static_cast<uint64_t>(r) * topk;
+    for (uint32_t k = 0u; k < topk; ++k) {
+        sum += bf2f(y_pair[(base + k) * H + h]);
+    }
+    out_bf16[static_cast<uint64_t>(r) * H + h] = f2bf_rne(sum);
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_zero_counts(int32_t* __restrict__ counts, uint32_t E) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i < E) counts[i] = 0;
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_count_experts(const int32_t* __restrict__ expert_ids,
+                              int32_t* __restrict__ counts,
+                              uint32_t total_pairs,
+                              uint32_t E) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i < total_pairs) {
+        const uint32_t e = static_cast<uint32_t>(expert_ids[i]);
+        if (e < E) atomicAdd(&counts[e], 1);
+    }
+}
+
+__global__ __launch_bounds__(128, 1)
+void k_fitq_moe_prefix_sum_off(int32_t* __restrict__ counts,
+                               int32_t* __restrict__ off,
+                               uint32_t E) {
+    // E <= 128: single-block exact exclusive scan, resets counts[e] = off[e] for scatter pass!
+    if (threadIdx.x == 0u) {
+        int32_t acc = 0;
+        for (uint32_t e = 0u; e < E; ++e) {
+            off[e]    = acc;
+            const int32_t c = counts[e];
+            counts[e] = acc;
+            acc += c;
+        }
+        off[E] = acc;
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_assign_sorted(const int32_t* __restrict__ expert_ids,
+                              int32_t* __restrict__ cursors,
+                              int32_t* __restrict__ tok_pair_pos,
+                              int32_t* __restrict__ sorted_src_pair,
+                              uint32_t total_pairs,
+                              uint32_t E) {
+    const uint32_t p = blockIdx.x * 256u + threadIdx.x;
+    if (p < total_pairs) {
+        const uint32_t e = static_cast<uint32_t>(expert_ids[p]);
+        const int32_t dst = (e < E) ? atomicAdd(&cursors[e], 1) : 0;
+        tok_pair_pos[p]      = dst;
+        sorted_src_pair[dst] = static_cast<int32_t>(p);
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_gather_a8(const int8_t* __restrict__ a_i8,
+                          const float* __restrict__ amax_f32,
+                          const int32_t* __restrict__ suma_i32,
+                          const float* __restrict__ expert_wts,
+                          const int32_t* __restrict__ sorted_src_pair,
+                          int8_t* __restrict__ a_sorted,
+                          float* __restrict__ amax_sorted,
+                          int32_t* __restrict__ suma_sorted,
+                          float* __restrict__ wts_sorted,
+                          uint32_t total_pairs,
+                          uint32_t topk,
+                          uint32_t H) {
+    const uint32_t dst = blockIdx.x;
+    if (dst >= total_pairs) return;
+    const uint32_t src_p = static_cast<uint32_t>(sorted_src_pair[dst]);
+    const uint32_t r     = src_p / topk;
+    if (threadIdx.x == 0u) {
+        amax_sorted[dst] = amax_f32[r];
+        suma_sorted[dst] = suma_i32[r];
+        wts_sorted[dst]  = expert_wts[src_p];
+    }
+    const uint4* src4 = reinterpret_cast<const uint4*>(a_i8 + static_cast<uint64_t>(r) * H);
+    uint4*       dst4 = reinterpret_cast<uint4*>(a_sorted + static_cast<uint64_t>(dst) * H);
+    const uint32_t n4 = H >> 4;
+    for (uint32_t i = threadIdx.x; i < n4; i += 256u) {
+        dst4[i] = src4[i];
+    }
+}
+
+__global__ __launch_bounds__(288, 2)
+void k_fitq_moe_scatter_combine_bf16_vec8(const uint16_t* __restrict__ y_pair,
+                                          const int32_t* __restrict__ tok_pair_pos,
+                                          uint16_t* __restrict__ out_bf16,
+                                          uint32_t R,
+                                          uint32_t topk,
+                                          uint32_t H) {
+    const uint32_t r  = blockIdx.y;
+    const uint32_t v  = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t h8 = H >> 3;
+    if (r >= R) return;
+
+    __shared__ uint32_t s_pos[16];
+    if (threadIdx.x < topk) {
+        s_pos[threadIdx.x] = static_cast<uint32_t>(tok_pair_pos[static_cast<uint64_t>(r) * topk + threadIdx.x]);
+    }
+    lds_barrier();
+    if (v >= h8) return;
+
+    float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k = 0u; k < topk; ++k) {
+        const uint4 x = reinterpret_cast<const uint4*>(y_pair + static_cast<uint64_t>(s_pos[k]) * H)[v];
+        s[0] += bf_lo(x.x); s[1] += bf_hi(x.x);
+        s[2] += bf_lo(x.y); s[3] += bf_hi(x.y);
+        s[4] += bf_lo(x.z); s[5] += bf_hi(x.z);
+        s[6] += bf_lo(x.w); s[7] += bf_hi(x.w);
+    }
+    uint4 out;
+    out.x = static_cast<uint32_t>(f2bf_rne(s[0])) | (static_cast<uint32_t>(f2bf_rne(s[1])) << 16);
+    out.y = static_cast<uint32_t>(f2bf_rne(s[2])) | (static_cast<uint32_t>(f2bf_rne(s[3])) << 16);
+    out.z = static_cast<uint32_t>(f2bf_rne(s[4])) | (static_cast<uint32_t>(f2bf_rne(s[5])) << 16);
+    out.w = static_cast<uint32_t>(f2bf_rne(s[6])) | (static_cast<uint32_t>(f2bf_rne(s[7])) << 16);
+    reinterpret_cast<uint4*>(out_bf16 + static_cast<uint64_t>(r) * H)[v] = out;
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_moe_scatter_combine_bf16(const uint16_t* __restrict__ y_pair,
+                                     const int32_t* __restrict__ tok_pair_pos,
+                                     uint16_t* __restrict__ out_bf16,
+                                     uint32_t R,
+                                     uint32_t topk,
+                                     uint32_t H) {
+    const uint32_t r = blockIdx.y;
+    const uint32_t h = blockIdx.x * 256u + threadIdx.x;
+    if (r >= R || h >= H) return;
+    float sum = 0.0f;
+    const uint64_t base = static_cast<uint64_t>(r) * topk;
+    for (uint32_t k = 0u; k < topk; ++k) {
+        const uint32_t pos = static_cast<uint32_t>(tok_pair_pos[base + k]);
+        sum += bf2f(y_pair[static_cast<uint64_t>(pos) * H + h]);
+    }
+    out_bf16[static_cast<uint64_t>(r) * H + h] = f2bf_rne(sum);
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_split_inproj5_bf16(const uint16_t* __restrict__ stacked,
+                               uint16_t* __restrict__ out_q,
+                               uint16_t* __restrict__ out_gate,
+                               uint16_t* __restrict__ out_k,
+                               uint16_t* __restrict__ out_v,
+                               uint16_t* __restrict__ out_r,
+                               uint32_t M) {
+    // Stacked row = 8576 BF16 = 1072 x uint4 (16 bytes = 8 BF16 each):
+    //   [0..384)    -> q (3072)
+    //   [384..768)  -> gate (3072)
+    //   [768..896)  -> k (1024)
+    //   [896..1024) -> v (1024)
+    //   [1024..1072)-> r (384)
+    const uint32_t m = blockIdx.y;
+    if (m >= M) return;
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= 1072u) return;
+    const uint4 val = reinterpret_cast<const uint4*>(stacked + static_cast<uint64_t>(m) * 8576u)[idx];
+    if (idx < 384u) {
+        reinterpret_cast<uint4*>(out_q + static_cast<uint64_t>(m) * 3072u)[idx] = val;
+    } else if (idx < 768u) {
+        reinterpret_cast<uint4*>(out_gate + static_cast<uint64_t>(m) * 3072u)[idx - 384u] = val;
+    } else if (idx < 896u) {
+        reinterpret_cast<uint4*>(out_k + static_cast<uint64_t>(m) * 1024u)[idx - 768u] = val;
+    } else if (idx < 1024u) {
+        reinterpret_cast<uint4*>(out_v + static_cast<uint64_t>(m) * 1024u)[idx - 896u] = val;
+    } else {
+        reinterpret_cast<uint4*>(out_r + static_cast<uint64_t>(m) * 384u)[idx - 1024u] = val;
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_split_inproj2_bf16(const uint16_t* __restrict__ stacked,
+                               uint16_t* __restrict__ out_gate,
+                               uint16_t* __restrict__ out_r,
+                               uint32_t M) {
+    // Stacked row = 3456 BF16 = 432 x uint4: [0..384) -> gate (3072), [384..432) -> r (384)
+    const uint32_t m = blockIdx.y;
+    if (m >= M) return;
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= 432u) return;
+    const uint4 val = reinterpret_cast<const uint4*>(stacked + static_cast<uint64_t>(m) * 3456u)[idx];
+    if (idx < 384u) {
+        reinterpret_cast<uint4*>(out_gate + static_cast<uint64_t>(m) * 3072u)[idx] = val;
+    } else {
+        reinterpret_cast<uint4*>(out_r + static_cast<uint64_t>(m) * 384u)[idx - 384u] = val;
+    }
+}
+
+// Exact FP32-accumulated BF16 GEMV/GEMM for tiny exact layers (`sink_proj [24, 2304]`, `kv_taps [64, 2304]`).
+// 1 wave32 per `(m, n)` output element -> exact `rows_exact` 0-bit-diff for all `M = 1..4224`!
+__global__ __launch_bounds__(256, 2)
+void k_fitq_small_bf16_proj(const uint16_t* __restrict__ x_bf16,
+                            const uint16_t* __restrict__ w_bf16,
+                            uint16_t* __restrict__ out_y0,
+                            uint16_t* __restrict__ out_y1,
+                            uint32_t M,
+                            uint32_t N,
+                            uint32_t K,
+                            uint32_t split_n) {
+    const uint32_t m    = blockIdx.y;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + wave;
+    if (m >= M || n >= N) return;
+
+    const uint16_t* xr = x_bf16 + static_cast<uint64_t>(m) * K;
+    const uint16_t* wr = w_bf16 + static_cast<uint64_t>(n) * K;
+    float acc = 0.0f;
+    const uint32_t k4 = K >> 2;
+    for (uint32_t i = lane; i < k4; i += 32u) {
+        const uint2 xv = reinterpret_cast<const uint2*>(xr)[i];
+        const uint2 wv = reinterpret_cast<const uint2*>(wr)[i];
+        acc += bf_lo(xv.x) * bf_lo(wv.x) + bf_hi(xv.x) * bf_hi(wv.x)
+             + bf_lo(xv.y) * bf_lo(wv.y) + bf_hi(xv.y) * bf_hi(wv.y);
+    }
+    acc = wave32_sum(acc);
+    if (lane == 0u) {
+        const uint16_t bv = f2bf_rne(acc);
+        if (out_y1 != nullptr && n >= split_n) {
+            out_y1[static_cast<uint64_t>(m) * (N - split_n) + (n - split_n)] = bv;
+        } else {
+            const uint32_t stride0 = (out_y1 != nullptr) ? split_n : N;
+            out_y0[static_cast<uint64_t>(m) * stride0 + n] = bv;
+        }
+    }
+}
+
+// Fused exact BF16 aux projection (`sink_proj [24]` from x_q + optional `k_taps [32]` from x_k + `v_taps [32]` from x_v)
+// in ONE launch for decode/verify (`M < 16`, 0-bit-diff with `k_fitq_small_bf16_proj`)!
+__global__ __launch_bounds__(256, 2)
+void k_fitq_aux_bf16_proj_fused(const uint16_t* __restrict__ x_q,
+                                const uint16_t* __restrict__ x_k,
+                                const uint16_t* __restrict__ x_v,
+                                const uint16_t* __restrict__ w_sink,
+                                const uint16_t* __restrict__ w_ktaps,
+                                const uint16_t* __restrict__ w_vtaps,
+                                uint16_t* __restrict__ out_sink,
+                                uint16_t* __restrict__ out_ktaps,
+                                uint16_t* __restrict__ out_vtaps,
+                                uint32_t M,
+                                uint32_t K,
+                                uint32_t total_n) {
+    const uint32_t m    = blockIdx.y;
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + wave;
+    if (m >= M || n >= total_n) return;
+
+    const uint16_t* x_src = x_q;
+    const uint16_t* w_src = w_sink;
+    uint16_t*       y_dst = out_sink;
+    uint32_t        ln    = n;
+    uint32_t        ld_y  = 24u;
+    if (n >= 56u) {
+        x_src = x_v; w_src = w_vtaps; y_dst = out_vtaps; ln = n - 56u; ld_y = 32u;
+    } else if (n >= 24u) {
+        x_src = x_k; w_src = w_ktaps; y_dst = out_ktaps; ln = n - 24u; ld_y = 32u;
+    }
+
+    const uint16_t* xr = x_src + static_cast<uint64_t>(m) * K;
+    const uint16_t* wr = w_src + static_cast<uint64_t>(ln) * K;
+    float acc = 0.0f;
+    const uint32_t k4 = K >> 2;
+    for (uint32_t i = lane; i < k4; i += 32u) {
+        const uint2 xv = reinterpret_cast<const uint2*>(xr)[i];
+        const uint2 wv = reinterpret_cast<const uint2*>(wr)[i];
+        acc += bf_lo(xv.x) * bf_lo(wv.x) + bf_hi(xv.x) * bf_hi(wv.x)
+             + bf_lo(xv.y) * bf_lo(wv.y) + bf_hi(xv.y) * bf_hi(wv.y);
+    }
+    acc = wave32_sum(acc);
+    if (lane == 0u) {
+        y_dst[static_cast<uint64_t>(m) * ld_y + ln] = f2bf_rne(acc);
+    }
+}
+
+__device__ __forceinline__ uint8_t fitq_f32_to_fp8_e4m3fn(float x) {
+    uint32_t bits = __float_as_uint(x);
+    const uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
+    bits &= 0x7FFFFFFFu;
+    if (bits >= 0x7F800000u) return sign | 0x7Eu; // clamp Inf/NaN -> max finite 448
+    if (bits >= 0x43E00000u) return sign | 0x7Eu; // >= 448.0f -> 448 (0x7E)
+    if (bits < 0x3A800000u)  return sign;         // < 2^-10 -> 0 (exact half-subnormal underflow)
+    int32_t exp  = static_cast<int32_t>(bits >> 23) - 127;
+    uint32_t man = bits & 0x7FFFFFu;
+    if (exp < -6) {
+        // Subnormal E4M3: value = (m / 8) * 2^-6; shift implicit 1.mantissa right by (-6 - exp)
+        const int32_t shift = (-6 - exp) + 20;
+        const uint32_t full = 0x800000u | man;
+        const uint32_t q    = full >> shift;
+        const uint32_t rem  = full & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1);
+        uint32_t r = q + ((rem > half || (rem == half && (q & 1u))) ? 1u : 0u);
+        if (r >= 8u) return sign | 0x08u; // promoted to smallest normal (exp=1, m=0)
+        return sign | static_cast<uint8_t>(r);
+    }
+    const uint32_t q    = man >> 20;
+    const uint32_t rem  = man & 0xFFFFFu;
+    uint32_t m_round = q + ((rem > 0x80000u || (rem == 0x80000u && (q & 1u))) ? 1u : 0u);
+    int32_t  e_fp8   = exp + 7;
+    if (m_round >= 8u) {
+        m_round = 0u;
+        ++e_fp8;
+    }
+    if (e_fp8 >= 15 && m_round >= 7u) return sign | 0x7Eu; // avoid 0x7F NaN
+    if (e_fp8 > 15) return sign | 0x7Eu;
+    return sign | static_cast<uint8_t>((e_fp8 << 3) | m_round);
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_plain8_unrotate_to_fp8(const uint8_t* __restrict__ u8_in,
+                                   const uint16_t* __restrict__ s_row_f16,
+                                   const uint32_t* __restrict__ sign_in_u32,
+                                   uint8_t* __restrict__ fp8_out,
+                                   float* __restrict__ scale_f32_out,
+                                   uint32_t rows,
+                                   uint32_t cols,
+                                   uint32_t rot_in) {
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const uint32_t tid = threadIdx.x;
+
+    __shared__ float smem[4096];
+    __shared__ float red_f[8];
+
+    const float sr = __half2float(__ushort_as_half(s_row_f16[r]));
+    const uint8_t* src = u8_in + static_cast<uint64_t>(r) * cols;
+    for (uint32_t c = tid; c < cols; c += 256u) {
+        smem[c] = (static_cast<float>(src[c]) - 128.0f) * sr;
+    }
+    lds_barrier();
+    block_hadamard_lds(smem, cols, rot_in, tid);
+
+    float local_max = 0.0f;
+    for (uint32_t c = tid; c < cols; c += 256u) {
+        float v = smem[c];
+        if (rot_in > 1u) v *= fitq_sign_at(sign_in_u32, c);
+        smem[c] = v;
+        local_max = fmaxf(local_max, fabsf(v));
+    }
+    const float amax  = block_reduce_max_f32(local_max, red_f, tid);
+    const float scale = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+    const float inv_s = 1.0f / scale;
+
+    uint8_t* dst = fp8_out + static_cast<uint64_t>(r) * cols;
+    for (uint32_t c = tid; c < cols; c += 256u) {
+        dst[c] = fitq_f32_to_fp8_e4m3fn(smem[c] * inv_s);
+    }
+    if (tid == 0u) {
+        scale_f32_out[r] = scale;
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_fitq_swiglu_bf16_inplace(uint16_t* __restrict__ gate_inout,
+                                const uint16_t* __restrict__ up_in,
+                                uint64_t num_elems) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x;
+    if (i >= num_elems) return;
+    const float g = bf2f(gate_inout[i]);
+    const float u = bf2f(up_in[i]);
+    const float s = g / (1.0f + expf(-g));
+    gate_inout[i] = f2bf_rne(s * u);
+}
+
 #define FITQ_DISPATCH_CT(code_val, FN, ...)                           \
     switch (code_val) {                                               \
         case FitqCodeType::T2:   FN<0>(__VA_ARGS__); break;           \
@@ -944,6 +2413,18 @@ void launch_fitq_rotate_quant_a8(void* stream,
                                  uint32_t rot_in) {
     if (M == 0u || K == 0u) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (rot_in == 256u && sign_in_u32 != nullptr && (K & 255u) == 0u && K <= 2304u) {
+        const uint32_t threads = (K >> 8) * 32u;
+        hipLaunchKernelGGL(k_fitq_rotate_quant_a8_fast256,
+                           dim3(M), dim3(threads), 0, s,
+                           static_cast<const uint16_t*>(x_bf16),
+                           static_cast<const uint32_t*>(sign_in_u32),
+                           static_cast<int8_t*>(a_i8_out),
+                           static_cast<float*>(amax_f32_out),
+                           static_cast<int32_t*>(sum_a_i32_out),
+                           M, K);
+        return;
+    }
     hipLaunchKernelGGL(k_fitq_rotate_quant_a8,
                        dim3(M), dim3(256), 0, s,
                        static_cast<const uint16_t*>(x_bf16),
@@ -968,6 +2449,20 @@ void launch_fitq_rotate_quant_a8_expert(void* stream,
                                         uint32_t rot_in) {
     if (total_pairs == 0u || K == 0u) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    if (rot_in == 128u && sign_in_table_u32 != nullptr && (K & 127u) == 0u && K <= 1152u) {
+        const uint32_t threads = (K >> 7) * 32u;
+        hipLaunchKernelGGL(k_fitq_rotate_quant_a8_expert_fast128,
+                           dim3(total_pairs), dim3(threads), 0, s,
+                           static_cast<const uint16_t*>(x_bf16),
+                           static_cast<const int32_t*>(expert_ids_or_off_i32),
+                           is_grouped_off, num_experts,
+                           static_cast<const uint32_t*>(sign_in_table_u32),
+                           static_cast<int8_t*>(a_i8_out),
+                           static_cast<float*>(amax_f32_out),
+                           static_cast<int32_t*>(sum_a_i32_out),
+                           total_pairs, K);
+        return;
+    }
     hipLaunchKernelGGL(k_fitq_rotate_quant_a8_expert,
                        dim3(total_pairs), dim3(256), 0, s,
                        static_cast<const uint16_t*>(x_bf16),
@@ -987,11 +2482,50 @@ void launch_fitq_dense_a8_simt(void* stream,
                                const void* w_payload,
                                const void* s_row_f16,
                                const void* out_signs_u32,
-                               void* y_bf16_out,
-                               const FitqDenseParams& p) {
+                               void* y_out,
+                               const FitqDenseParams& p,
+                               void* splitk_f32_scratch) {
     if (p.M == 0u || p.N == 0u || p.K == 0u) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
-    const uint32_t gx = avoid_2048_wave_stall((p.N + 127u) / 128u, 1u, 256u);
+    const uint32_t ld_out = (p.out_stride > 0u) ? p.out_stride : p.N;
+    if (p.kind == FitqStorageKind::Plain8 && p.out_is_f32 && p.rot_out == 1u &&
+        p.M <= 8u && (p.K % 16u) == 0u) {
+        const uint32_t gx = (p.N + 7u) / 8u;
+        hipLaunchKernelGGL(k_fitq_plain8_lmhead_coalesced,
+                           dim3(gx), dim3(256), 0, s,
+                           static_cast<const int8_t*>(a_i8),
+                           static_cast<const float*>(amax_f32),
+                           static_cast<const int32_t*>(sum_a_i32),
+                           static_cast<const uint8_t*>(w_payload),
+                           static_cast<const uint16_t*>(s_row_f16),
+                           static_cast<float*>(y_out),
+                           p.M, p.N, p.K, ld_out);
+        return;
+    }
+    const uint32_t nb = (p.N + 127u) / 128u;
+    if (p.kind == FitqStorageKind::Plain8 && !p.out_is_f32 &&
+        splitk_f32_scratch != nullptr &&
+        p.M <= 8u && p.N <= 9216u && p.K >= 1024u && (p.K % 16u) == 0u) {
+        const uint32_t gx_p1 = (p.N + 7u) / 8u;
+        const uint32_t kSplits = (p.N <= 1024u) ? 4u : ((p.N <= 3456u) ? 2u : 1u);
+        hipLaunchKernelGGL(k_fitq_dense_plain8_splitk_p1,
+                           dim3(gx_p1, kSplits), dim3(256), 0, s,
+                           static_cast<const int8_t*>(a_i8),
+                           static_cast<const uint8_t*>(w_payload),
+                           static_cast<int32_t*>(splitk_f32_scratch),
+                           p.M, p.N, p.K, kSplits);
+        hipLaunchKernelGGL(k_fitq_dense_plain8_splitk_p2,
+                           dim3(nb, p.M), dim3(128), 0, s,
+                           static_cast<const int32_t*>(splitk_f32_scratch),
+                           static_cast<const float*>(amax_f32),
+                           static_cast<const int32_t*>(sum_a_i32),
+                           static_cast<const uint16_t*>(s_row_f16),
+                           static_cast<const uint32_t*>(out_signs_u32),
+                           static_cast<uint16_t*>(y_out),
+                           p.M, p.N, p.rot_out, kSplits, ld_out);
+        return;
+    }
+    const uint32_t gx = avoid_2048_wave_stall(nb, 1u, 256u);
     auto run = [&]<int CT, bool IS_P8>() {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(k_fitq_dense_a8_simt<CT, IS_P8>),
                            dim3(gx), dim3(256), 0, s,
@@ -1001,8 +2535,8 @@ void launch_fitq_dense_a8_simt(void* stream,
                            w_payload,
                            static_cast<const uint16_t*>(s_row_f16),
                            static_cast<const uint32_t*>(out_signs_u32),
-                           static_cast<uint16_t*>(y_bf16_out),
-                           p.M, p.N, p.K, p.rot_out, p.unit);
+                           y_out,
+                           p.M, p.N, p.K, p.rot_out, p.unit, p.out_is_f32, ld_out);
     };
     if (p.kind == FitqStorageKind::Plain8) {
         run.template operator()<0, true>();
@@ -1199,6 +2733,407 @@ void launch_fitq_embed_lookup(void* stream,
             default: break;
         }
     }
+}
+
+void launch_fitq_moe_w13_het_a8_simt(void* stream,
+                                     const void* a_i8,
+                                     const void* amax_f32,
+                                     const void* sum_a_i32,
+                                     const void* expert_ids_i32,
+                                     const void* expert_wts_f32,
+                                     const void* w13_slab_u32,
+                                     const FitqExpertDesc* w13_descs_dev,
+                                     uint32_t w13_code_mask,
+                                     const void* w13_srow_f16,
+                                     const void* w13_osigns_u32,
+                                     const void* w2_sign_in_u32,
+                                     uint32_t w2_rot_in,
+                                     void* mid_bf16_tmp,
+                                     void* mid_a8_out,
+                                     void* mid_amax_out,
+                                     void* mid_suma_out,
+                                     const FitqMoeParams& p) {
+    if (p.num_rows == 0u || p.topk == 0u) return;
+    (void)w13_code_mask;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t total_pairs = p.num_rows * p.topk;
+    const uint32_t gx = (p.inter_size + 127u) / 128u;
+    hipLaunchKernelGGL(k_fitq_moe_w13_het_a8_simt_all,
+                       dim3(gx, total_pairs), dim3(256), 0, s,
+                       static_cast<const int8_t*>(a_i8),
+                       static_cast<const float*>(amax_f32),
+                       static_cast<const int32_t*>(sum_a_i32),
+                       static_cast<const int32_t*>(expert_ids_i32),
+                       static_cast<const float*>(expert_wts_f32),
+                       static_cast<const uint32_t*>(w13_slab_u32),
+                       w13_descs_dev,
+                       static_cast<const uint16_t*>(w13_srow_f16),
+                       static_cast<const uint32_t*>(w13_osigns_u32),
+                       static_cast<uint16_t*>(mid_bf16_tmp),
+                       p.num_rows, p.topk, p.hidden_size, p.inter_size,
+                       p.rot_out, p.gate_cap, p.up_cap);
+
+    launch_fitq_rotate_quant_a8_expert(stream, mid_bf16_tmp, expert_ids_i32,
+                                       /*is_grouped_off=*/false, p.num_experts,
+                                       w2_sign_in_u32, mid_a8_out, mid_amax_out, mid_suma_out,
+                                       total_pairs, p.inter_size, w2_rot_in);
+}
+
+void launch_fitq_moe_w2_het_a8_simt(void* stream,
+                                    const void* mid_a8,
+                                    const void* mid_amax,
+                                    const void* mid_suma,
+                                    const void* expert_ids_i32,
+                                    const void* w2_slab_u32,
+                                    const FitqExpertDesc* w2_descs_dev,
+                                    uint32_t w2_code_mask,
+                                    const void* w2_srow_f16,
+                                    const void* w2_osigns_u32,
+                                    void* y_pair_bf16_out,
+                                    const FitqMoeParams& p) {
+    if (p.num_rows == 0u || p.topk == 0u) return;
+    (void)w2_code_mask;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t total_pairs = p.num_rows * p.topk;
+    const uint32_t gx = (p.hidden_size + 127u) / 128u;
+    hipLaunchKernelGGL(k_fitq_moe_w2_het_a8_simt_all,
+                       dim3(gx, total_pairs), dim3(256), 0, s,
+                       static_cast<const int8_t*>(mid_a8),
+                       static_cast<const float*>(mid_amax),
+                       static_cast<const int32_t*>(mid_suma),
+                       static_cast<const int32_t*>(expert_ids_i32),
+                       static_cast<const uint32_t*>(w2_slab_u32),
+                       w2_descs_dev,
+                       static_cast<const uint16_t*>(w2_srow_f16),
+                       static_cast<const uint32_t*>(w2_osigns_u32),
+                       static_cast<uint16_t*>(y_pair_bf16_out),
+                       p.num_rows, p.topk, p.hidden_size, p.inter_size,
+                       p.rot_out);
+}
+
+void launch_fitq_moe_combine_bf16(void* stream,
+                                  const void* y_pair_bf16,
+                                  void* out_bf16,
+                                  uint32_t num_rows,
+                                  uint32_t topk,
+                                  uint32_t hidden_size) {
+    if (num_rows == 0u || hidden_size == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if ((hidden_size & 7u) == 0u) {
+        const uint32_t h8  = hidden_size >> 3;
+        const uint32_t blk = (h8 <= 288u) ? 288u : 256u;
+        const uint32_t gx  = (h8 + blk - 1u) / blk;
+        hipLaunchKernelGGL(k_fitq_moe_combine_bf16_vec8,
+                           dim3(gx, num_rows), dim3(blk), 0, s,
+                           static_cast<const uint16_t*>(y_pair_bf16),
+                           static_cast<uint16_t*>(out_bf16),
+                           num_rows, topk, hidden_size);
+        return;
+    }
+    const uint32_t gx = (hidden_size + 255u) / 256u;
+    hipLaunchKernelGGL(k_fitq_moe_combine_bf16,
+                       dim3(gx, num_rows), dim3(256), 0, s,
+                       static_cast<const uint16_t*>(y_pair_bf16),
+                       static_cast<uint16_t*>(out_bf16),
+                       num_rows, topk, hidden_size);
+}
+
+void launch_fitq_moe_group_prep(void* stream,
+                                const void* expert_ids_i32,
+                                void* counts_i32,
+                                void* off_i32,
+                                void* tok_pair_pos_i32,
+                                void* sorted_src_pair_i32,
+                                uint32_t num_rows,
+                                uint32_t num_experts,
+                                uint32_t topk) {
+    const uint32_t total_pairs = num_rows * topk;
+    if (total_pairs == 0u || num_experts == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t ge = (num_experts + 255u) / 256u;
+    const uint32_t gp = (total_pairs + 255u) / 256u;
+    hipLaunchKernelGGL(k_fitq_moe_zero_counts, dim3(ge), dim3(256), 0, s,
+                       static_cast<int32_t*>(counts_i32), num_experts);
+    hipLaunchKernelGGL(k_fitq_moe_count_experts, dim3(gp), dim3(256), 0, s,
+                       static_cast<const int32_t*>(expert_ids_i32),
+                       static_cast<int32_t*>(counts_i32), total_pairs, num_experts);
+    hipLaunchKernelGGL(k_fitq_moe_prefix_sum_off, dim3(1), dim3(128), 0, s,
+                       static_cast<int32_t*>(counts_i32),
+                       static_cast<int32_t*>(off_i32), num_experts);
+    hipLaunchKernelGGL(k_fitq_moe_assign_sorted, dim3(gp), dim3(256), 0, s,
+                       static_cast<const int32_t*>(expert_ids_i32),
+                       static_cast<int32_t*>(counts_i32),
+                       static_cast<int32_t*>(tok_pair_pos_i32),
+                       static_cast<int32_t*>(sorted_src_pair_i32),
+                       total_pairs, num_experts);
+}
+
+void launch_fitq_moe_gather_a8(void* stream,
+                               const void* a_i8,
+                               const void* amax_f32,
+                               const void* suma_i32,
+                               const void* expert_wts_f32,
+                               const void* sorted_src_pair_i32,
+                               void* a_sorted_i8,
+                               void* amax_sorted_f32,
+                               void* suma_sorted_i32,
+                               void* wts_sorted_f32,
+                               uint32_t total_pairs,
+                               uint32_t topk,
+                               uint32_t hidden_size) {
+    if (total_pairs == 0u || hidden_size == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_fitq_moe_gather_a8,
+                       dim3(total_pairs), dim3(256), 0, s,
+                       static_cast<const int8_t*>(a_i8),
+                       static_cast<const float*>(amax_f32),
+                       static_cast<const int32_t*>(suma_i32),
+                       static_cast<const float*>(expert_wts_f32),
+                       static_cast<const int32_t*>(sorted_src_pair_i32),
+                       static_cast<int8_t*>(a_sorted_i8),
+                       static_cast<float*>(amax_sorted_f32),
+                       static_cast<int32_t*>(suma_sorted_i32),
+                       static_cast<float*>(wts_sorted_f32),
+                       total_pairs, topk, hidden_size);
+}
+
+void launch_fitq_moe_scatter_combine_bf16(void* stream,
+                                          const void* y_pair_bf16,
+                                          const void* tok_pair_pos_i32,
+                                          void* out_bf16,
+                                          uint32_t num_rows,
+                                          uint32_t topk,
+                                          uint32_t hidden_size) {
+    if (num_rows == 0u || hidden_size == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if ((hidden_size & 7u) == 0u && topk <= 16u) {
+        const uint32_t h8  = hidden_size >> 3;
+        const uint32_t blk = (h8 <= 288u) ? 288u : 256u;
+        const uint32_t gx  = (h8 + blk - 1u) / blk;
+        hipLaunchKernelGGL(k_fitq_moe_scatter_combine_bf16_vec8,
+                           dim3(gx, num_rows), dim3(blk), 0, s,
+                           static_cast<const uint16_t*>(y_pair_bf16),
+                           static_cast<const int32_t*>(tok_pair_pos_i32),
+                           static_cast<uint16_t*>(out_bf16),
+                           num_rows, topk, hidden_size);
+        return;
+    }
+    const uint32_t gx = (hidden_size + 255u) / 256u;
+    hipLaunchKernelGGL(k_fitq_moe_scatter_combine_bf16,
+                       dim3(gx, num_rows), dim3(256), 0, s,
+                       static_cast<const uint16_t*>(y_pair_bf16),
+                       static_cast<const int32_t*>(tok_pair_pos_i32),
+                       static_cast<uint16_t*>(out_bf16),
+                       num_rows, topk, hidden_size);
+}
+
+void launch_fitq_plain8_inproj4_fused(void* stream, const FitqInProj4Params& p) {
+    if (p.M == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_fitq_rotate_quant_a8_quad,
+                       dim3(p.M, 4u), dim3(288), 0, s,
+                       static_cast<const uint16_t*>(p.x_q_bf16),
+                       static_cast<const uint16_t*>(p.x_k_bf16),
+                       static_cast<const uint16_t*>(p.x_v_bf16),
+                       static_cast<const uint32_t*>(p.wq_sign_in_u32),
+                       static_cast<const uint32_t*>(p.wk_sign_in_u32),
+                       static_cast<const uint32_t*>(p.wv_sign_in_u32),
+                       static_cast<const uint32_t*>(p.wgr_sign_in_u32),
+                       static_cast<int8_t*>(p.a8_quad_scratch),
+                       static_cast<float*>(p.amax_quad_scratch),
+                       static_cast<int32_t*>(p.suma_quad_scratch),
+                       p.M);
+    hipLaunchKernelGGL(k_fitq_plain8_inproj4_p1,
+                       dim3(1072u), dim3(256), 0, s,
+                       static_cast<const int8_t*>(p.a8_quad_scratch),
+                       static_cast<const uint8_t*>(p.wq_payload),
+                       static_cast<const uint8_t*>(p.wk_payload),
+                       static_cast<const uint8_t*>(p.wv_payload),
+                       static_cast<const uint8_t*>(p.wgr_payload),
+                       static_cast<int32_t*>(p.partial_i32_ws),
+                       p.M);
+    hipLaunchKernelGGL(k_fitq_plain8_inproj4_p2_split,
+                       dim3(67u, p.M), dim3(128), 0, s,
+                       static_cast<const int32_t*>(p.partial_i32_ws),
+                       static_cast<const float*>(p.amax_quad_scratch),
+                       static_cast<const int32_t*>(p.suma_quad_scratch),
+                       static_cast<const uint16_t*>(p.wq_srow_f16),
+                       static_cast<const uint16_t*>(p.wk_srow_f16),
+                       static_cast<const uint16_t*>(p.wv_srow_f16),
+                       static_cast<const uint16_t*>(p.wgr_srow_f16),
+                       static_cast<const uint32_t*>(p.wq_osigns_u32),
+                       static_cast<const uint32_t*>(p.wk_osigns_u32),
+                       static_cast<const uint32_t*>(p.wv_osigns_u32),
+                       static_cast<const uint32_t*>(p.wgr_osigns_u32),
+                       static_cast<uint16_t*>(p.out_q_bf16),
+                       static_cast<uint16_t*>(p.out_gate_bf16),
+                       static_cast<uint16_t*>(p.out_k_bf16),
+                       static_cast<uint16_t*>(p.out_v_bf16),
+                       static_cast<uint16_t*>(p.out_r_bf16),
+                       p.M);
+}
+
+void launch_fitq_plain8_inproj5_fused(void* stream,
+                                      const void* a_i8,
+                                      const void* amax_f32,
+                                      const void* sum_a_i32,
+                                      const void* w_payload,
+                                      const void* s_row_f16,
+                                      const void* out_signs_u32,
+                                      void* partial_i32_ws,
+                                      void* out_q_bf16,
+                                      void* out_gate_bf16,
+                                      void* out_k_bf16,
+                                      void* out_v_bf16,
+                                      void* out_r_bf16,
+                                      uint32_t M,
+                                      uint32_t K) {
+    if (M == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_fitq_dense_plain8_splitk_p1,
+                       dim3(1072u, 1u), dim3(256), 0, s,
+                       static_cast<const int8_t*>(a_i8),
+                       static_cast<const uint8_t*>(w_payload),
+                       static_cast<int32_t*>(partial_i32_ws),
+                       M, 8576u, K, 1u);
+    hipLaunchKernelGGL(k_fitq_plain8_inproj5_p2_split,
+                       dim3(67u, M), dim3(128), 0, s,
+                       static_cast<const int32_t*>(partial_i32_ws),
+                       static_cast<const float*>(amax_f32),
+                       static_cast<const int32_t*>(sum_a_i32),
+                       static_cast<const uint16_t*>(s_row_f16),
+                       static_cast<const uint32_t*>(out_signs_u32),
+                       static_cast<uint16_t*>(out_q_bf16),
+                       static_cast<uint16_t*>(out_gate_bf16),
+                       static_cast<uint16_t*>(out_k_bf16),
+                       static_cast<uint16_t*>(out_v_bf16),
+                       static_cast<uint16_t*>(out_r_bf16),
+                       M);
+}
+
+void launch_fitq_aux_bf16_proj_fused(void* stream,
+                                     const void* x_q_bf16,
+                                     const void* x_k_bf16,
+                                     const void* x_v_bf16,
+                                     const void* w_sink_bf16,
+                                     const void* w_ktaps_bf16,
+                                     const void* w_vtaps_bf16,
+                                     void* out_sink_bf16,
+                                     void* out_ktaps_bf16,
+                                     void* out_vtaps_bf16,
+                                     uint32_t M,
+                                     uint32_t K,
+                                     bool has_kv_taps) {
+    if (M == 0u || K == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t total_n = has_kv_taps ? 88u : 24u;
+    const uint32_t gx = (total_n + 7u) / 8u;
+    hipLaunchKernelGGL(k_fitq_aux_bf16_proj_fused,
+                       dim3(gx, M), dim3(256), 0, s,
+                       static_cast<const uint16_t*>(x_q_bf16),
+                       static_cast<const uint16_t*>(x_k_bf16),
+                       static_cast<const uint16_t*>(x_v_bf16),
+                       static_cast<const uint16_t*>(w_sink_bf16),
+                       static_cast<const uint16_t*>(w_ktaps_bf16),
+                       static_cast<const uint16_t*>(w_vtaps_bf16),
+                       static_cast<uint16_t*>(out_sink_bf16),
+                       static_cast<uint16_t*>(out_ktaps_bf16),
+                       static_cast<uint16_t*>(out_vtaps_bf16),
+                       M, K, total_n);
+}
+
+void launch_fitq_split_inproj5_bf16(void* stream,
+                                    const void* stacked_bf16,
+                                    void* out_q,
+                                    void* out_gate,
+                                    void* out_k,
+                                    void* out_v,
+                                    void* out_r,
+                                    uint32_t M) {
+    if (M == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t gx = (1072u + 255u) / 256u; // 5 blocks
+    hipLaunchKernelGGL(k_fitq_split_inproj5_bf16,
+                       dim3(gx, M), dim3(256), 0, s,
+                       static_cast<const uint16_t*>(stacked_bf16),
+                       static_cast<uint16_t*>(out_q),
+                       static_cast<uint16_t*>(out_gate),
+                       static_cast<uint16_t*>(out_k),
+                       static_cast<uint16_t*>(out_v),
+                       static_cast<uint16_t*>(out_r),
+                       M);
+}
+
+void launch_fitq_split_inproj2_bf16(void* stream,
+                                    const void* stacked_bf16,
+                                    void* out_gate,
+                                    void* out_r,
+                                    uint32_t M) {
+    if (M == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t gx = (432u + 255u) / 256u; // 2 blocks
+    hipLaunchKernelGGL(k_fitq_split_inproj2_bf16,
+                       dim3(gx, M), dim3(256), 0, s,
+                       static_cast<const uint16_t*>(stacked_bf16),
+                       static_cast<uint16_t*>(out_gate),
+                       static_cast<uint16_t*>(out_r),
+                       M);
+}
+
+void launch_fitq_small_bf16_proj(void* stream,
+                                 const void* x_bf16,
+                                 const void* w_bf16,
+                                 void* out_y0_bf16,
+                                 void* out_y1_bf16,
+                                 uint32_t M,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 uint32_t split_n) {
+    if (M == 0u || N == 0u || K == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t gx = (N + 7u) / 8u;
+    hipLaunchKernelGGL(k_fitq_small_bf16_proj,
+                       dim3(gx, M), dim3(256), 0, s,
+                       static_cast<const uint16_t*>(x_bf16),
+                       static_cast<const uint16_t*>(w_bf16),
+                       static_cast<uint16_t*>(out_y0_bf16),
+                       static_cast<uint16_t*>(out_y1_bf16),
+                       M, N, K, split_n);
+}
+
+void launch_fitq_plain8_unrotate_to_fp8(void* stream,
+                                        const void* u8_in,
+                                        const void* s_row_f16,
+                                        const void* sign_in_u32,
+                                        void* fp8_e4m3_out,
+                                        void* scale_f32_out,
+                                        uint32_t rows,
+                                        uint32_t cols,
+                                        uint32_t rot_in) {
+    if (rows == 0u || cols == 0u) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_fitq_plain8_unrotate_to_fp8,
+                       dim3(rows), dim3(256), 0, s,
+                       static_cast<const uint8_t*>(u8_in),
+                       static_cast<const uint16_t*>(s_row_f16),
+                       static_cast<const uint32_t*>(sign_in_u32),
+                       static_cast<uint8_t*>(fp8_e4m3_out),
+                       static_cast<float*>(scale_f32_out),
+                       rows, cols, rot_in);
+}
+
+void launch_fitq_swiglu_bf16_inplace(void* stream,
+                                     void* gate_inout_bf16,
+                                     const void* up_bf16,
+                                     uint64_t num_elems) {
+    if (num_elems == 0ULL) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const uint32_t gx = static_cast<uint32_t>((num_elems + 255ULL) / 256ULL);
+    hipLaunchKernelGGL(k_fitq_swiglu_bf16_inplace,
+                       dim3(gx), dim3(256), 0, s,
+                       static_cast<uint16_t*>(gate_inout_bf16),
+                       static_cast<const uint16_t*>(up_bf16),
+                       num_elems);
 }
 
 } // namespace magneto::kernels

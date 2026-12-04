@@ -10,6 +10,7 @@
 // pairwise `CandidateSelector` (`after_correction` softcap-30) linear chain or tree drafting
 // with a zero-rollback `commit_open` KV cursor.
 
+#include "magneto/fitq.hpp"
 #include "magneto/format.hpp"
 #include "magneto/hip_ctx.hpp"
 #include "magneto/kernels.hpp"
@@ -173,6 +174,7 @@ public:
     bool is_ready() const noexcept { return ready_; }
     const DFlashConfig& config() const noexcept { return cfg_; }
     bool loaded_nvfp4_qat() const noexcept { return loaded_nvfp4_qat_; }
+    bool loaded_fitq() const noexcept { return loaded_fitq_; }
     uint32_t shortlist_vocab() const noexcept { return shortlist_vocab_; }
     DeviceView shortlist_ids_view() const noexcept { return shortlist_ids_.view(); }
     const std::vector<uint32_t>& shortlist_host() const noexcept { return shortlist_host_; }
@@ -264,11 +266,28 @@ public:
     uint32_t   last_head_vocab() const noexcept { return last_head_vocab_; }
 
 private:
+    struct FitqLinearPart {
+        DeviceBuffer    payload;
+        DeviceBuffer    s_row;
+        DeviceBuffer    sign_in;
+        DeviceBuffer    out_signs;
+        std::string     sign_in_name;
+        uint32_t        rows    = 0u;
+        uint32_t        cols    = 0u;
+        uint32_t        rot_in  = 1u;
+        uint32_t        rot_out = 1u;
+        float           unit    = 1.0f;
+        FitqStorageKind kind    = FitqStorageKind::Packed;
+        FitqCodeType    code    = FitqCodeType::T6;
+    };
+
     struct LinearWeight {
-        DeviceBuffer w;          // NVFP4 packed U8 [N, K/2] OR native BF16 [N, K]
-        DeviceBuffer sc;         // NVFP4 FP8_E4M3 [N, K/16] (empty when BF16)
-        float        sc2[3]      = {1.0f, 1.0f, 1.0f};
-        bool         is_nvfp4    = false;
+        DeviceBuffer                w;          // NVFP4 packed U8 [N, K/2] OR native BF16 [N, K]
+        DeviceBuffer                sc;         // NVFP4 FP8_E4M3 [N, K/16] (empty when BF16)
+        float                       sc2[3]      = {1.0f, 1.0f, 1.0f};
+        bool                        is_nvfp4    = false;
+        bool                        is_fitq     = false;
+        std::vector<FitqLinearPart> fitq_parts; // 1..3 parts when loaded from native `.fitq` drafter
     };
 
     struct ConvWeights {
@@ -374,6 +393,7 @@ private:
     DFlashConfig cfg_{};
     bool         ready_            = false;
     bool         loaded_nvfp4_qat_ = false;
+    bool         loaded_fitq_      = false;
     uint32_t     max_seqs_         = 16u;
     uint64_t     weight_vram_bytes_  = 0u;
     uint64_t     scratch_vram_bytes_ = 0u;
@@ -433,6 +453,11 @@ private:
     DeviceBuffer scratch_tree_cand_probs_; // [16, 16] F32
     DeviceBuffer scratch_anchor_ids_;      // [16] I32
     DeviceBuffer d_step_params_;           // [1] DFlashStepParamsDev (64 B, HipGraph invariant)
+    // Native FITQ drafter scratch buffers (allocated only when `loaded_fitq_ == true`)
+    DeviceBuffer scratch_fitq_a8_;         // [max(kIngestChunkRows*4*H, kMaxBlockRows*max(I,q_dim))] I8
+    DeviceBuffer scratch_fitq_amax_;       // [max(kIngestChunkRows, kMaxBlockRows)] F32
+    DeviceBuffer scratch_fitq_suma_;       // [max(kIngestChunkRows, kMaxBlockRows)] I32
+    DeviceBuffer scratch_fitq_up_;         // [kMaxBlockRows, I] BF16 (up_proj output for SwiGLU)
     PinnedBuffer pinned_io_;               // 4 KiB page-locked ring (64 x 64 B async H2D params)
 
     // Built-in HipGraph capture/replay cache for `draft_linear` (default enabled)

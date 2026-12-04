@@ -11,6 +11,7 @@
 // `P12_Lossless` loop controllers into BF16 `ctrl_bf16`, and CPU-only (`device == nullptr`)
 // metadata/header inspection mode.
 
+#include "magneto/fitq.hpp"
 #include "magneto/format.hpp"
 #include "magneto/hip_ctx.hpp"
 #include "magneto/kernels.hpp"
@@ -133,6 +134,57 @@ struct GlobalWeights {
     DeviceView all_loop_msg_queries;
 };
 
+// Native FITQ v1.0 dense & heterogeneous-expert VRAM views (used when `is_fitq() == true`).
+struct FitqDenseMatrixView {
+    DeviceView      payload;    // u8 (Plain8) or u32 (Packed)
+    DeviceView      s_row;      // [rows] fp16
+    DeviceView      sign_in;    // [ceil(cols/32)] u32 (empty if rot_in == 1)
+    DeviceView      out_signs;  // [ceil(rows/32)] u32 (empty if rot_out == 1)
+    FitqStorageKind kind    = FitqStorageKind::Plain8;
+    FitqCodeType    code    = FitqCodeType::T3;
+    uint32_t        rows    = 0;
+    uint32_t        cols    = 0;
+    uint32_t        rot_in  = 1;
+    uint32_t        rot_out = 1;
+    float           unit    = 1.0f;
+
+    bool valid() const noexcept { return payload.valid() && s_row.valid(); }
+};
+
+struct FitqMoeGroupView {
+    DeviceView slab;       // Contiguous u32 streams for all 128 experts
+    DeviceView descs;      // [128] kernels::FitqExpertDesc (16 B each)
+    DeviceView s_row;      // [128, rows_per_expert] fp16
+    DeviceView out_signs;  // [128, ceil(rows_per_expert/32)] u32
+    DeviceView sign_in;    // w13: [1, ceil(H/32)] shared; w2: [128, ceil(I/32)] per-expert
+    uint32_t   rows_per_expert = 0; // 2304 (deinterleaved gate|up for w13; H for w2)
+    uint32_t   cols_per_expert = 0; // 2304 (H for w13; I=1152 for w2)
+    uint32_t   rot_in          = 1;
+    uint32_t   rot_out         = 1;
+    uint32_t   code_mask       = 0; // bitmask of active FitqCodeType 0..6
+    uint32_t   bucket_counts[kFitqNumCodeTypes] = {};
+    DeviceView bucket_eids[kFitqNumCodeTypes]; // int32_t[bucket_counts[ct]]
+
+    bool valid() const noexcept { return slab.valid() && descs.valid() && s_row.valid(); }
+};
+
+struct FitqLayerWeights {
+    bool                has_stacked5 = false;
+    FitqDenseMatrixView in_proj5; // [8576, 2304] = q(3072)|gate(3072)|k(1024)|v(1024)|r(384)
+    FitqDenseMatrixView wq_du;    // [3072, 2304]
+    FitqDenseMatrixView wk_dv;    // [1024, 2304]
+    FitqDenseMatrixView wv_dv;    // [1024, 2304]
+    FitqDenseMatrixView gate_r;   // [3456, 2304] = gate(3072)|r(384)
+    FitqDenseMatrixView wo_ud;    // [2304, 3072]
+
+    FitqMoeGroupView    w13;      // [128, 2304, 2304]
+    FitqMoeGroupView    w2;       // [128, 2304, 1152]
+};
+
+struct FitqGlobalWeights {
+    FitqDenseMatrixView unembed;  // [200058, 2304] plain8 (rot_in=256, rot_out=1)
+};
+
 struct WeightLoadOptions {
     bool     require_exact_inkling2_dims = true;
     bool     verify_xxh64_checksums      = false; // Verifies non-zero per-tensor XXH64 during streaming
@@ -177,6 +229,16 @@ public:
     const DSparkWeights&             dspark() const noexcept { return dspark_; }
     std::string_view                 json_metadata() const noexcept { return json_meta_; }
 
+    bool     is_fitq() const noexcept { return is_fitq_; }
+    const FitqGlobalWeights&             fitq_globals() const noexcept { return fitq_globals_; }
+    const std::vector<FitqLayerWeights>& fitq_layers() const noexcept { return fitq_layers_; }
+
+    // Builds (and caches) a standard `QuantKind::FP8_PerRow` view of FITQ `plain8` `unembed`
+    // in ~1.2 ms on GPU so QAT `DFlash2Drafter` binds unmodified with FITQ target models.
+    Status build_fitq_dflash_fp8_head(HipDevice& device,
+                                      HipStream& stream,
+                                      QuantWeightView* out) const;
+
     bool     has_ctrl_bf16() const noexcept { return has_ctrl_bf16_; }
     uint64_t vram_bytes_allocated() const noexcept { return vram_bytes_allocated_; }
     uint64_t skipped_mtp_bytes() const noexcept { return skipped_mtp_bytes_; }
@@ -186,6 +248,11 @@ public:
     const TensorEntry* find_tensor(std::string_view name) const noexcept;
 
 private:
+    static Status load_fitq(const std::string& path,
+                            HipDevice* device,
+                            const WeightLoadOptions& opts,
+                            std::unique_ptr<DynamoWeightsVram>* out);
+
     Status stream_upload_tensors(int fd, HipDevice& device, const WeightLoadOptions& opts,
                                  PinnedBuffer* staging_out);
     Status resolve_all_tensors(HipDevice* device, const WeightLoadOptions& opts);
@@ -199,7 +266,10 @@ private:
     std::vector<DeviceBuffer> slab_buffers_;
     DeviceBuffer              loop_msg_packed_buf_;
     DeviceBuffer              ctrl_bf16_buf_;
+    mutable DeviceBuffer      dflash_fp8_head_buf_;
+    mutable DeviceBuffer      dflash_fp8_scale_buf_;
 
+    bool     is_fitq_              = false;
     bool     has_ctrl_bf16_        = false;
     uint64_t vram_bytes_allocated_ = 0;
     uint64_t skipped_mtp_bytes_    = 0;
@@ -207,9 +277,11 @@ private:
     std::vector<TensorEntry>                tensors_;
     std::unordered_map<std::string, size_t> tensor_index_;
 
-    GlobalWeights             globals_ = {};
-    std::vector<LayerWeights> layers_;
-    DSparkWeights             dspark_  = {};
+    GlobalWeights                 globals_ = {};
+    std::vector<LayerWeights>     layers_;
+    DSparkWeights                 dspark_  = {};
+    FitqGlobalWeights             fitq_globals_ = {};
+    std::vector<FitqLayerWeights> fitq_layers_;
 };
 
 } // namespace magneto

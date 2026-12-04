@@ -285,15 +285,18 @@ __device__ __forceinline__ uint2 decode_tile_16x16_wave32(const uint32_t* __rest
                                       make_fitq_tile_lane_map<CT>(lane));
 }
 
-// Plain8 16x16 tile loader in identical `uint2` (`8 x u8` per lane) layout.
+// Plain8 16x16 tile loader in identical `uint2` (`8 x u8` per lane) layout (bounds-safe for any N).
 __device__ __forceinline__ uint2 load_plain8_tile_16x16_wave32(const uint8_t* __restrict__ u8_base,
+                                                               uint32_t N,
                                                                uint32_t K,
                                                                uint32_t row0,
                                                                uint32_t col0,
                                                                uint32_t lane) {
     const uint32_t n      = lane & 15u;
+    const uint32_t r      = row0 + n;
+    if (r >= N) return make_uint2(0u, 0u);
     const uint32_t k_half = lane >> 4;
-    const uint8_t* ptr    = u8_base + static_cast<uint64_t>(row0 + n) * K + col0 + (k_half << 3);
+    const uint8_t* ptr    = u8_base + static_cast<uint64_t>(r) * K + col0 + (k_half << 3);
     return *reinterpret_cast<const uint2*>(ptr);
 }
 

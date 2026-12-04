@@ -3,6 +3,7 @@
 #include "dflash_drafter.hpp"
 
 #include "../../kernels/dflash_launchers.hpp"
+#include "../../kernels/fitq_launchers.hpp"
 
 #include <simdjson.h>
 
@@ -14,7 +15,9 @@
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <unordered_map>
@@ -131,27 +134,47 @@ bool get_f32_field(simdjson::dom::object obj, const char* key, float* out) noexc
     return false;
 }
 
-Status parse_config_json(const std::string& path, DFlashConfig* cfg) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
-        return Status::Err(ErrorCode::IoError, "DFlash2: unable to open config.json: " + path);
+Status validate_dflash_config(const DFlashConfig& cfg) {
+    if (cfg.num_layers == 0u || cfg.num_layers > DFlash2Drafter::kMaxLayers) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: unsupported num_hidden_layers");
     }
-    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (raw.empty()) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: empty config.json: " + path);
+    if (cfg.hidden_size == 0u || (cfg.hidden_size % 16u) != 0u || cfg.hidden_size > 4096u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: hidden_size must be a multiple of 16 in (0, 4096]");
     }
+    if (cfg.conv_group_size != 16u || (cfg.hidden_size % cfg.conv_group_size) != 0u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: conv_group_size must be 16 dividing hidden_size");
+    }
+    if (cfg.conv_kernel_size == 0u || cfg.conv_kernel_size > 2u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: conv_kernel_size must be 1 or 2");
+    }
+    if (cfg.num_kv_heads == 0u || cfg.num_q_heads < cfg.num_kv_heads ||
+        (cfg.num_q_heads % cfg.num_kv_heads) != 0u || (cfg.num_q_heads / cfg.num_kv_heads) > 4u ||
+        cfg.num_q_heads > 32u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: invalid GQA head configuration");
+    }
+    if (cfg.head_dim != 128u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: head_dim must be 128");
+    }
+    if (cfg.intermediate_size == 0u || (cfg.intermediate_size % 16u) != 0u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: intermediate_size must be a multiple of 16");
+    }
+    if (cfg.selector_rank == 0u || cfg.selector_rank > 256u || (cfg.selector_rank % 4u) != 0u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: selector_rank must be a multiple of 4 in (0, 256]");
+    }
+    if (cfg.selector_top_k == 0u || cfg.selector_top_k > k_dflash::kDFlashTopK) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: selector_top_k must be in [1, 16]");
+    }
+    if (cfg.vocab_size_padded == 0u || cfg.vocab_size_real == 0u ||
+        cfg.vocab_size_real > cfg.vocab_size_padded) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: invalid vocab_size configuration");
+    }
+    if (cfg.sliding_window == 0u) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: sliding_window must be > 0");
+    }
+    return Status::Ok();
+}
 
-    simdjson::dom::parser parser;
-    simdjson::padded_string padded(raw.data(), raw.size());
-    simdjson::dom::element root;
-    if (parser.parse(padded).get(root) != simdjson::SUCCESS) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: invalid JSON in config.json");
-    }
-    simdjson::dom::object obj;
-    if (root.get_object().get(obj) != simdjson::SUCCESS) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: config.json root must be an object");
-    }
-
+Status parse_config_object(simdjson::dom::object obj, DFlashConfig* cfg) {
     (void)get_u32_field(obj, "hidden_size", &cfg->hidden_size);
     (void)get_u32_field(obj, "num_hidden_layers", &cfg->num_layers);
     (void)get_u32_field(obj, "num_attention_heads", &cfg->num_q_heads);
@@ -200,43 +223,91 @@ Status parse_config_json(const std::string& path, DFlashConfig* cfg) {
         }
     }
 
-    if (cfg->num_layers == 0u || cfg->num_layers > DFlash2Drafter::kMaxLayers) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: unsupported num_hidden_layers");
+    return validate_dflash_config(*cfg);
+}
+
+Status parse_config_json(const std::string& path, DFlashConfig* cfg) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return Status::Err(ErrorCode::IoError, "DFlash2: unable to open config.json: " + path);
     }
-    if (cfg->hidden_size == 0u || (cfg->hidden_size % 16u) != 0u || cfg->hidden_size > 4096u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: hidden_size must be a multiple of 16 in (0, 4096]");
+    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (raw.empty()) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: empty config.json: " + path);
     }
-    if (cfg->conv_group_size != 16u || (cfg->hidden_size % cfg->conv_group_size) != 0u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: conv_group_size must be 16 dividing hidden_size");
+
+    simdjson::dom::parser parser;
+    simdjson::padded_string padded(raw.data(), raw.size());
+    simdjson::dom::element root;
+    if (parser.parse(padded).get(root) != simdjson::SUCCESS) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: invalid JSON in config.json");
     }
-    if (cfg->conv_kernel_size == 0u || cfg->conv_kernel_size > 2u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: conv_kernel_size must be 1 or 2");
+    simdjson::dom::object obj;
+    if (root.get_object().get(obj) != simdjson::SUCCESS) {
+        return Status::Err(ErrorCode::FormatError, "DFlash2: config.json root must be an object");
     }
-    if (cfg->num_kv_heads == 0u || cfg->num_q_heads < cfg->num_kv_heads ||
-        (cfg->num_q_heads % cfg->num_kv_heads) != 0u || (cfg->num_q_heads / cfg->num_kv_heads) > 4u ||
-        cfg->num_q_heads > 32u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: invalid GQA head configuration");
+    return parse_config_object(obj, cfg);
+}
+
+std::string resolve_fitq_drafter_path(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(path);
+    if (fs::is_regular_file(p, ec)) {
+        if (path.size() >= 5u && path.compare(path.size() - 5u, 5u, ".fitq") == 0) {
+            return path;
+        }
+        ScopedFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+        if (fd.fd >= 0) {
+            char magic[4]{};
+            if (::pread(fd.fd, magic, 4, 0) == 4 &&
+                magic[0] == 'F' && magic[1] == 'I' && magic[2] == 'T' && magic[3] == 'Q') {
+                return path;
+            }
+        }
+        return {};
     }
-    if (cfg->head_dim != 128u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: head_dim must be 128");
+    if (fs::is_directory(p, ec)) {
+        if (fs::exists(p / "model.safetensors", ec)) {
+            return {};
+        }
+        for (const auto& entry : fs::directory_iterator(p, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (entry.path().extension() == ".fitq") {
+                return entry.path().string();
+            }
+        }
     }
-    if (cfg->intermediate_size == 0u || (cfg->intermediate_size % 16u) != 0u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: intermediate_size must be a multiple of 16");
+    return {};
+}
+
+Status parse_fitq_drafter_config(const FitqFile& ff, const std::filesystem::path& drafter_dir, DFlashConfig* cfg) {
+    // 1. Prefer embedded `meta.drafter.source.config` from the `.fitq` canonical JSON header.
+    if (ff.header_bytes() > 0u && ff.header_bytes() <= kMaxSafeTensorsHdr) {
+        ScopedFd fd(::open(ff.file_path().c_str(), O_RDONLY | O_CLOEXEC));
+        if (fd.fd >= 0) {
+            std::string hdr(static_cast<size_t>(ff.header_bytes()), '\0');
+            if (pread_exact(fd.fd, hdr.data(), ff.header_bytes(), 16ULL)) {
+                simdjson::dom::parser parser;
+                simdjson::padded_string padded(hdr.data(), hdr.size());
+                simdjson::dom::element root;
+                if (parser.parse(padded).get(root) == simdjson::SUCCESS) {
+                    simdjson::dom::object cfg_obj;
+                    if (root["meta"]["drafter"]["source"]["config"].get_object().get(cfg_obj) == simdjson::SUCCESS) {
+                        return parse_config_object(cfg_obj, cfg);
+                    }
+                }
+            }
+        }
     }
-    if (cfg->selector_rank == 0u || cfg->selector_rank > 256u || (cfg->selector_rank % 4u) != 0u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: selector_rank must be a multiple of 4 in (0, 256]");
+    // 2. Fallback to sibling `config.json` if present.
+    std::error_code ec;
+    const auto cfg_path = drafter_dir / "config.json";
+    if (std::filesystem::exists(cfg_path, ec)) {
+        return parse_config_json(cfg_path.string(), cfg);
     }
-    if (cfg->selector_top_k == 0u || cfg->selector_top_k > k_dflash::kDFlashTopK) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: selector_top_k must be in [1, 16]");
-    }
-    if (cfg->vocab_size_padded == 0u || cfg->vocab_size_real == 0u ||
-        cfg->vocab_size_real > cfg->vocab_size_padded) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: invalid vocab_size configuration");
-    }
-    if (cfg->sliding_window == 0u) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: sliding_window must be > 0");
-    }
-    return Status::Ok();
+    // 3. Otherwise validate default Inkling-2-Mini DFlash2 dimensions.
+    return validate_dflash_config(*cfg);
 }
 
 Status parse_safetensors_header(const std::string& hdr_json,
@@ -310,6 +381,7 @@ void DFlash2Drafter::reset() noexcept {
     clear_hip_graphs();
     ready_             = false;
     loaded_nvfp4_qat_  = false;
+    loaded_fitq_       = false;
     weight_vram_bytes_ = 0u;
     scratch_vram_bytes_= 0u;
     last_head_vocab_   = 0u;
@@ -319,10 +391,16 @@ void DFlash2Drafter::reset() noexcept {
     shortlist_ids_.reset();
     fc_.w.reset();
     fc_.sc.reset();
+    fc_.is_nvfp4 = false;
+    fc_.is_fitq  = false;
+    fc_.fitq_parts.clear();
     hidden_norm_w_.reset();
     final_norm_w_.reset();
     sel_proj_.w.reset();
     sel_proj_.sc.reset();
+    sel_proj_.is_nvfp4 = false;
+    sel_proj_.is_fitq  = false;
+    sel_proj_.fitq_parts.clear();
     sel_pred_cb_.reset();
     sel_succ_cb_.reset();
     layers_.clear();
@@ -356,6 +434,10 @@ void DFlash2Drafter::reset() noexcept {
     scratch_tree_cand_probs_.reset();
     scratch_anchor_ids_.reset();
     d_step_params_.reset();
+    scratch_fitq_a8_.reset();
+    scratch_fitq_amax_.reset();
+    scratch_fitq_suma_.reset();
+    scratch_fitq_up_.reset();
     pinned_io_.reset();
     device_ = nullptr;
 }
@@ -385,177 +467,393 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     max_seqs_ = std::max<uint32_t>(1u, max_seqs);
     cfg_      = DFlashConfig{};
 
-    Status st = parse_config_json(model_dir + "/config.json", &cfg_);
-    if (!st.ok()) return st;
-
-    const std::string st_path = model_dir + "/model.safetensors";
-    ScopedFd sfd(::open(st_path.c_str(), O_RDONLY | O_CLOEXEC));
-    if (sfd.fd < 0) {
-        return Status::Err(ErrorCode::IoError, "DFlash2: unable to open model.safetensors: " + st_path);
-    }
-
-    struct stat fst{};
-    if (::fstat(sfd.fd, &fst) != 0 || fst.st_size < 16) {
-        return Status::Err(ErrorCode::IoError, "DFlash2: fstat failed or truncated model.safetensors");
-    }
-    const uint64_t file_size = static_cast<uint64_t>(fst.st_size);
-
-    uint64_t hdr_len = 0u;
-    if (!pread_exact(sfd.fd, &hdr_len, sizeof(hdr_len), 0u)) {
-        return Status::Err(ErrorCode::IoError, "DFlash2: failed to read safetensors header length");
-    }
-    if (hdr_len == 0u || hdr_len > kMaxSafeTensorsHdr || (8ULL + hdr_len) > file_size) {
-        return Status::Err(ErrorCode::FormatError, "DFlash2: invalid safetensors header length");
-    }
-
-    std::string hdr_json(static_cast<size_t>(hdr_len), '\0');
-    if (!pread_exact(sfd.fd, hdr_json.data(), hdr_len, 8ULL)) {
-        return Status::Err(ErrorCode::IoError, "DFlash2: failed to read safetensors JSON header");
-    }
-    const uint64_t data_base     = 8ULL + hdr_len;
-    const uint64_t payload_bytes = file_size - data_base;
-
-    std::unordered_map<std::string, SafeTensorInfo> tensors;
-    st = parse_safetensors_header(hdr_json, payload_bytes, &tensors);
-    if (!st.ok()) return st;
-
-    // Bounded temporary pinned staging buffer (<= 16 MiB), released immediately upon return.
-    const uint64_t avail_pinned = (device.pinned_pool().capacity_bytes() > device.pinned_pool().used_bytes())
-        ? (device.pinned_pool().capacity_bytes() - device.pinned_pool().used_bytes())
-        : 0u;
-    if (avail_pinned < (256ULL << 10)) {
-        return Status::Err(ErrorCode::OutOfMemory, "DFlash2: insufficient PinnedPool headroom for streaming load");
-    }
-    const uint64_t staging_bytes = std::min<uint64_t>(kDefaultStagingBytes, std::max<uint64_t>(256ULL << 10, avail_pinned / 2u));
-    PinnedBuffer staging;
-    st = device.alloc_pinned(staging_bytes, &staging);
-    if (!st.ok()) return st;
-
     HipStream& xfer = device.transfer_stream();
-
-    auto find_tensor = [&](const std::string& name) -> const SafeTensorInfo* {
-        auto it = tensors.find(name);
-        return (it != tensors.end()) ? &it->second : nullptr;
-    };
-
     auto alloc_weight_buf = [&](uint64_t bytes, DeviceBuffer* out) -> Status {
         Status as = device.alloc_device(bytes, out);
         if (as.ok()) weight_vram_bytes_ += bytes;
         return as;
     };
 
-    auto read_scalar_f32 = [&](const std::string& name, float* out_val) -> Status {
-        const SafeTensorInfo* info = find_tensor(name);
-        if (!info || info->dtype != "F32" || info->nbytes() != sizeof(float)) {
-            return Status::Err(ErrorCode::FormatError, "DFlash2: missing or invalid F32 scalar: " + name);
-        }
-        float v = 0.0f;
-        if (!pread_exact(sfd.fd, &v, sizeof(float), data_base + info->begin_off) || !std::isfinite(v)) {
-            return Status::Err(ErrorCode::FormatError, "DFlash2: non-finite or unreadable F32 scalar: " + name);
-        }
-        *out_val = v;
-        return Status::Ok();
-    };
+    const std::string fitq_path = resolve_fitq_drafter_path(model_dir);
+    const std::filesystem::path drafter_dir =
+        fitq_path.empty() ? std::filesystem::path(model_dir) : std::filesystem::path(fitq_path).parent_path();
 
-    auto load_bf16_tensor = [&](const std::string& name, uint64_t expected_elems, DeviceBuffer* out) -> Status {
-        const SafeTensorInfo* info = find_tensor(name);
-        const uint64_t expected_bytes = expected_elems * sizeof(uint16_t);
-        if (!info || info->dtype != "BF16" || info->nbytes() != expected_bytes) {
-            return Status::Err(ErrorCode::FormatError, "DFlash2: missing or mismatched BF16 tensor: " + name);
-        }
-        Status as = alloc_weight_buf(expected_bytes, out);
-        if (!as.ok()) return as;
-        return stream_range_to_vram(sfd.fd, data_base + info->begin_off, expected_bytes,
-                                    out->view(), 0u, staging, xfer);
-    };
+    Status st = Status::Ok();
+    if (!fitq_path.empty()) {
+        try {
+            FitqOpenOptions fopts{};
+            fopts.verify_payload_sha256 = false;
+            fopts.verify_source_files   = false;
+            fopts.allow_partial         = false;
+            fopts.enforce_engine_blocks = true;
+            FitqFile ff = FitqFile::open(fitq_path, fopts);
 
-    auto load_stacked_linear = [&](const std::vector<std::string>& prefixes,
-                                   const std::vector<uint32_t>& row_counts,
-                                   uint32_t K,
-                                   LinearWeight* out) -> Status {
-        const size_t nseg = prefixes.size();
-        if (nseg == 0u || nseg != row_counts.size() || nseg > 3u) {
-            return Status::Err(ErrorCode::InvalidArgument, "DFlash2: invalid stacked linear spec");
-        }
-        uint32_t total_rows = 0u;
-        for (uint32_t r : row_counts) total_rows += r;
+            st = parse_fitq_drafter_config(ff, drafter_dir, &cfg_);
+            if (!st.ok()) return st;
 
-        bool all_nvfp4 = true;
-        bool all_bf16  = true;
-        for (size_t i = 0u; i < nseg; ++i) {
-            const SafeTensorInfo* wi = find_tensor(prefixes[i] + ".weight");
-            if (!wi) {
-                return Status::Err(ErrorCode::FormatError, "DFlash2: missing tensor: " + prefixes[i] + ".weight");
+            const uint32_t H      = cfg_.hidden_size;
+            const uint32_t I      = cfg_.intermediate_size;
+            const uint32_t G      = H / cfg_.conv_group_size;
+            const uint32_t kp_dim = 2u * cfg_.conv_kernel_size * G;
+            const uint32_t q_dim  = cfg_.num_q_heads * cfg_.head_dim;
+            const uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
+
+            auto load_fitq_bf16 = [&](const std::string& name, uint64_t expected_elems, DeviceBuffer* out) -> Status {
+                const FitqTensorRecord& rec = ff.require_tensor(name, /*require_known=*/true);
+                const uint64_t expected_bytes = expected_elems * sizeof(uint16_t);
+                if (rec.kind != FitqStorageKind::Exact || rec.exact_dtype != FitqExactDType::BF16) {
+                    return Status::Err(ErrorCode::FormatError, "DFlash2 FITQ: expected exact BF16 tensor: " + name);
+                }
+                FitqTensorVram tv = upload_fitq_tensor_to_vram(ff, name, device, device.pinned_pool());
+                if (tv.data.size() != expected_bytes) {
+                    return Status::Err(ErrorCode::FormatError, "DFlash2 FITQ: BF16 byte mismatch: " + name);
+                }
+                weight_vram_bytes_ += tv.vram_bytes();
+                *out = std::move(tv.data);
+                return Status::Ok();
+            };
+
+            auto load_fitq_linear = [&](const std::vector<std::string>& prefixes,
+                                        const std::vector<uint32_t>& row_counts,
+                                        uint32_t K,
+                                        LinearWeight* out) -> Status {
+                out->w.reset();
+                out->sc.reset();
+                out->is_nvfp4 = false;
+                out->is_fitq  = true;
+                out->fitq_parts.clear();
+                out->fitq_parts.reserve(prefixes.size());
+
+                for (size_t i = 0u; i < prefixes.size(); ++i) {
+                    const std::string tname = prefixes[i] + ".weight";
+                    const FitqTensorRecord& rec = ff.require_tensor(tname, /*require_known=*/true);
+                    if (rec.kind != FitqStorageKind::Packed && rec.kind != FitqStorageKind::Plain8) {
+                        return Status::Err(ErrorCode::FormatError,
+                                           "DFlash2 FITQ: expected packed/plain8 linear weight: " + tname);
+                    }
+                    if (rec.shape.size() != 2u ||
+                        rec.shape[0] != static_cast<uint64_t>(row_counts[i]) ||
+                        rec.shape[1] != static_cast<uint64_t>(K)) {
+                        return Status::Err(ErrorCode::FormatError,
+                                           "DFlash2 FITQ: shape mismatch for linear weight: " + tname);
+                    }
+                    FitqTensorVram tv = upload_fitq_tensor_to_vram(ff, tname, device, device.pinned_pool());
+                    weight_vram_bytes_ += tv.vram_bytes();
+
+                    FitqLinearPart part{};
+                    part.payload      = std::move(tv.data);
+                    part.s_row        = std::move(tv.s_row);
+                    part.sign_in      = std::move(tv.sign_in);
+                    part.out_signs    = std::move(tv.out_signs);
+                    part.sign_in_name = rec.sign_in;
+                    part.rows         = row_counts[i];
+                    part.cols         = K;
+                    part.rot_in       = rec.rot_in;
+                    part.rot_out      = rec.rot_out;
+                    part.unit         = rec.unit;
+                    part.kind         = rec.kind;
+                    part.code         = rec.code;
+                    out->fitq_parts.push_back(std::move(part));
+                }
+                return Status::Ok();
+            };
+
+            st = load_fitq_linear({"fc"}, {H}, 4u * H, &fc_);
+            if (!st.ok()) return st;
+            st = load_fitq_bf16("hidden_norm.weight", H, &hidden_norm_w_);
+            if (!st.ok()) return st;
+            st = load_fitq_bf16("norm.weight", H, &final_norm_w_);
+            if (!st.ok()) return st;
+            st = load_fitq_linear({"candidate_selector.hidden_projection"}, {cfg_.selector_rank}, H, &sel_proj_);
+            if (!st.ok()) return st;
+            st = load_fitq_bf16("candidate_selector.predecessor_codebook",
+                                static_cast<uint64_t>(cfg_.vocab_size_padded) * cfg_.selector_rank,
+                                &sel_pred_cb_);
+            if (!st.ok()) return st;
+            st = load_fitq_bf16("candidate_selector.successor_codebook",
+                                static_cast<uint64_t>(cfg_.vocab_size_padded) * cfg_.selector_rank,
+                                &sel_succ_cb_);
+            if (!st.ok()) return st;
+
+            layers_.resize(cfg_.num_layers);
+            for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+                const std::string lp = "layers." + std::to_string(l) + ".";
+                LayerWeights& lw = layers_[l];
+
+                st = load_fitq_bf16(lp + "input_layernorm.weight", H, &lw.ln1);
+                if (!st.ok()) return st;
+                st = load_fitq_bf16(lp + "post_attention_layernorm.weight", H, &lw.ln2);
+                if (!st.ok()) return st;
+                st = load_fitq_bf16(lp + "self_attn.q_norm.weight", cfg_.head_dim, &lw.q_norm);
+                if (!st.ok()) return st;
+                st = load_fitq_bf16(lp + "self_attn.k_norm.weight", cfg_.head_dim, &lw.k_norm);
+                if (!st.ok()) return st;
+
+                st = load_fitq_linear({lp + "self_attn.q_proj", lp + "self_attn.k_proj", lp + "self_attn.v_proj"},
+                                      {q_dim, kv_dim, kv_dim}, H, &lw.qkv);
+                if (!st.ok()) return st;
+                st = load_fitq_linear({lp + "self_attn.o_proj"}, {H}, q_dim, &lw.o);
+                if (!st.ok()) return st;
+
+                st = load_fitq_linear({lp + "mlp.gate_proj", lp + "mlp.up_proj"}, {I, I}, H, &lw.gu);
+                if (!st.ok()) return st;
+                st = load_fitq_linear({lp + "mlp.down_proj"}, {H}, I, &lw.down);
+                if (!st.ok()) return st;
+
+                st = load_fitq_linear({lp + "attention_conv.kernel_projection"}, {kp_dim}, H, &lw.aconv.kp);
+                if (!st.ok()) return st;
+                st = load_fitq_bf16(lp + "attention_conv.base_kernel",
+                                    static_cast<uint64_t>(2u) * cfg_.conv_kernel_size * H,
+                                    &lw.aconv.base_bf16);
+                if (!st.ok()) return st;
+
+                st = load_fitq_linear({lp + "mlp_conv.kernel_projection"}, {kp_dim}, H, &lw.mconv.kp);
+                if (!st.ok()) return st;
+                st = load_fitq_bf16(lp + "mlp_conv.base_kernel",
+                                    static_cast<uint64_t>(2u) * cfg_.conv_kernel_size * H,
+                                    &lw.mconv.base_bf16);
+                if (!st.ok()) return st;
             }
-            const bool is_u8 = (wi->dtype == "U8") &&
-                               (find_tensor(prefixes[i] + ".weight_scale") != nullptr) &&
-                               (find_tensor(prefixes[i] + ".weight_scale_2") != nullptr);
-            const bool is_bf = (wi->dtype == "BF16");
-            all_nvfp4 = all_nvfp4 && is_u8;
-            all_bf16  = all_bf16 && is_bf;
+
+            loaded_fitq_      = true;
+            loaded_nvfp4_qat_ = false;
+        } catch (const std::exception& e) {
+            return Status::Err(ErrorCode::FormatError, std::string("DFlash2 FITQ load failed: ") + e.what());
+        }
+    } else {
+        st = parse_config_json(model_dir + "/config.json", &cfg_);
+        if (!st.ok()) return st;
+
+        const std::string st_path = model_dir + "/model.safetensors";
+        ScopedFd sfd(::open(st_path.c_str(), O_RDONLY | O_CLOEXEC));
+        if (sfd.fd < 0) {
+            return Status::Err(ErrorCode::IoError, "DFlash2: unable to open model.safetensors: " + st_path);
         }
 
-        if (all_nvfp4) {
-            if ((K % 16u) != 0u) {
-                return Status::Err(ErrorCode::FormatError, "DFlash2: NVFP4 linear K must be multiple of 16");
-            }
-            const uint64_t row_w_bytes  = static_cast<uint64_t>(K / 2u);
-            const uint64_t row_sc_bytes = static_cast<uint64_t>(K / 16u);
-            Status as = alloc_weight_buf(static_cast<uint64_t>(total_rows) * row_w_bytes, &out->w);
-            if (!as.ok()) return as;
-            as = alloc_weight_buf(static_cast<uint64_t>(total_rows) * row_sc_bytes, &out->sc);
-            if (!as.ok()) return as;
+        struct stat fst{};
+        if (::fstat(sfd.fd, &fst) != 0 || fst.st_size < 16) {
+            return Status::Err(ErrorCode::IoError, "DFlash2: fstat failed or truncated model.safetensors");
+        }
+        const uint64_t file_size = static_cast<uint64_t>(fst.st_size);
 
-            uint64_t w_off  = 0u;
-            uint64_t sc_off = 0u;
+        uint64_t hdr_len = 0u;
+        if (!pread_exact(sfd.fd, &hdr_len, sizeof(hdr_len), 0u)) {
+            return Status::Err(ErrorCode::IoError, "DFlash2: failed to read safetensors header length");
+        }
+        if (hdr_len == 0u || hdr_len > kMaxSafeTensorsHdr || (8ULL + hdr_len) > file_size) {
+            return Status::Err(ErrorCode::FormatError, "DFlash2: invalid safetensors header length");
+        }
+
+        std::string hdr_json(static_cast<size_t>(hdr_len), '\0');
+        if (!pread_exact(sfd.fd, hdr_json.data(), hdr_len, 8ULL)) {
+            return Status::Err(ErrorCode::IoError, "DFlash2: failed to read safetensors JSON header");
+        }
+        const uint64_t data_base     = 8ULL + hdr_len;
+        const uint64_t payload_bytes = file_size - data_base;
+
+        std::unordered_map<std::string, SafeTensorInfo> tensors;
+        st = parse_safetensors_header(hdr_json, payload_bytes, &tensors);
+        if (!st.ok()) return st;
+
+        // Bounded temporary pinned staging buffer (<= 16 MiB), released immediately upon return.
+        const uint64_t avail_pinned = (device.pinned_pool().capacity_bytes() > device.pinned_pool().used_bytes())
+            ? (device.pinned_pool().capacity_bytes() - device.pinned_pool().used_bytes())
+            : 0u;
+        if (avail_pinned < (256ULL << 10)) {
+            return Status::Err(ErrorCode::OutOfMemory, "DFlash2: insufficient PinnedPool headroom for streaming load");
+        }
+        const uint64_t staging_bytes = std::min<uint64_t>(kDefaultStagingBytes, std::max<uint64_t>(256ULL << 10, avail_pinned / 2u));
+        PinnedBuffer staging;
+        st = device.alloc_pinned(staging_bytes, &staging);
+        if (!st.ok()) return st;
+
+        auto find_tensor = [&](const std::string& name) -> const SafeTensorInfo* {
+            auto it = tensors.find(name);
+            return (it != tensors.end()) ? &it->second : nullptr;
+        };
+
+        auto read_scalar_f32 = [&](const std::string& name, float* out_val) -> Status {
+            const SafeTensorInfo* info = find_tensor(name);
+            if (!info || info->dtype != "F32" || info->nbytes() != sizeof(float)) {
+                return Status::Err(ErrorCode::FormatError, "DFlash2: missing or invalid F32 scalar: " + name);
+            }
+            float v = 0.0f;
+            if (!pread_exact(sfd.fd, &v, sizeof(float), data_base + info->begin_off) || !std::isfinite(v)) {
+                return Status::Err(ErrorCode::FormatError, "DFlash2: non-finite or unreadable F32 scalar: " + name);
+            }
+            *out_val = v;
+            return Status::Ok();
+        };
+
+        auto load_bf16_tensor = [&](const std::string& name, uint64_t expected_elems, DeviceBuffer* out) -> Status {
+            const SafeTensorInfo* info = find_tensor(name);
+            const uint64_t expected_bytes = expected_elems * sizeof(uint16_t);
+            if (!info || info->dtype != "BF16" || info->nbytes() != expected_bytes) {
+                return Status::Err(ErrorCode::FormatError, "DFlash2: missing or mismatched BF16 tensor: " + name);
+            }
+            Status as = alloc_weight_buf(expected_bytes, out);
+            if (!as.ok()) return as;
+            return stream_range_to_vram(sfd.fd, data_base + info->begin_off, expected_bytes,
+                                        out->view(), 0u, staging, xfer);
+        };
+
+        auto load_stacked_linear = [&](const std::vector<std::string>& prefixes,
+                                       const std::vector<uint32_t>& row_counts,
+                                       uint32_t K,
+                                       LinearWeight* out) -> Status {
+            const size_t nseg = prefixes.size();
+            if (nseg == 0u || nseg != row_counts.size() || nseg > 3u) {
+                return Status::Err(ErrorCode::InvalidArgument, "DFlash2: invalid stacked linear spec");
+            }
+            uint32_t total_rows = 0u;
+            for (uint32_t r : row_counts) total_rows += r;
+
+            bool all_nvfp4 = true;
+            bool all_bf16  = true;
             for (size_t i = 0u; i < nseg; ++i) {
                 const SafeTensorInfo* wi = find_tensor(prefixes[i] + ".weight");
-                const SafeTensorInfo* si = find_tensor(prefixes[i] + ".weight_scale");
-                const uint64_t exp_w  = static_cast<uint64_t>(row_counts[i]) * row_w_bytes;
-                const uint64_t exp_sc = static_cast<uint64_t>(row_counts[i]) * row_sc_bytes;
-                if (!wi || wi->nbytes() != exp_w) {
-                    return Status::Err(ErrorCode::FormatError, "DFlash2: NVFP4 weight byte mismatch: " + prefixes[i]);
+                if (!wi) {
+                    return Status::Err(ErrorCode::FormatError, "DFlash2: missing tensor: " + prefixes[i] + ".weight");
                 }
-                if (!si || si->dtype != "F8_E4M3" || si->nbytes() != exp_sc) {
-                    return Status::Err(ErrorCode::FormatError, "DFlash2: NVFP4 scale mismatch: " + prefixes[i]);
-                }
-                as = stream_range_to_vram(sfd.fd, data_base + wi->begin_off, exp_w, out->w.view(), w_off, staging, xfer);
-                if (!as.ok()) return as;
-                as = stream_range_to_vram(sfd.fd, data_base + si->begin_off, exp_sc, out->sc.view(), sc_off, staging, xfer);
-                if (!as.ok()) return as;
-                as = read_scalar_f32(prefixes[i] + ".weight_scale_2", &out->sc2[i]);
-                if (!as.ok()) return as;
-                w_off  += exp_w;
-                sc_off += exp_sc;
+                const bool is_u8 = (wi->dtype == "U8") &&
+                                   (find_tensor(prefixes[i] + ".weight_scale") != nullptr) &&
+                                   (find_tensor(prefixes[i] + ".weight_scale_2") != nullptr);
+                const bool is_bf = (wi->dtype == "BF16");
+                all_nvfp4 = all_nvfp4 && is_u8;
+                all_bf16  = all_bf16 && is_bf;
             }
-            for (size_t i = nseg; i < 3u; ++i) out->sc2[i] = out->sc2[nseg - 1u];
-            out->is_nvfp4 = true;
-            return Status::Ok();
+
+            if (all_nvfp4) {
+                if ((K % 16u) != 0u) {
+                    return Status::Err(ErrorCode::FormatError, "DFlash2: NVFP4 linear K must be multiple of 16");
+                }
+                const uint64_t row_w_bytes  = static_cast<uint64_t>(K / 2u);
+                const uint64_t row_sc_bytes = static_cast<uint64_t>(K / 16u);
+                Status as = alloc_weight_buf(static_cast<uint64_t>(total_rows) * row_w_bytes, &out->w);
+                if (!as.ok()) return as;
+                as = alloc_weight_buf(static_cast<uint64_t>(total_rows) * row_sc_bytes, &out->sc);
+                if (!as.ok()) return as;
+
+                uint64_t w_off  = 0u;
+                uint64_t sc_off = 0u;
+                for (size_t i = 0u; i < nseg; ++i) {
+                    const SafeTensorInfo* wi = find_tensor(prefixes[i] + ".weight");
+                    const SafeTensorInfo* si = find_tensor(prefixes[i] + ".weight_scale");
+                    const uint64_t exp_w  = static_cast<uint64_t>(row_counts[i]) * row_w_bytes;
+                    const uint64_t exp_sc = static_cast<uint64_t>(row_counts[i]) * row_sc_bytes;
+                    if (!wi || wi->nbytes() != exp_w) {
+                        return Status::Err(ErrorCode::FormatError, "DFlash2: NVFP4 weight byte mismatch: " + prefixes[i]);
+                    }
+                    if (!si || si->dtype != "F8_E4M3" || si->nbytes() != exp_sc) {
+                        return Status::Err(ErrorCode::FormatError, "DFlash2: NVFP4 scale mismatch: " + prefixes[i]);
+                    }
+                    as = stream_range_to_vram(sfd.fd, data_base + wi->begin_off, exp_w, out->w.view(), w_off, staging, xfer);
+                    if (!as.ok()) return as;
+                    as = stream_range_to_vram(sfd.fd, data_base + si->begin_off, exp_sc, out->sc.view(), sc_off, staging, xfer);
+                    if (!as.ok()) return as;
+                    as = read_scalar_f32(prefixes[i] + ".weight_scale_2", &out->sc2[i]);
+                    if (!as.ok()) return as;
+                    w_off  += exp_w;
+                    sc_off += exp_sc;
+                }
+                for (size_t i = nseg; i < 3u; ++i) out->sc2[i] = out->sc2[nseg - 1u];
+                out->is_nvfp4 = true;
+                return Status::Ok();
+            }
+
+            if (all_bf16) {
+                const uint64_t row_bytes = static_cast<uint64_t>(K) * sizeof(uint16_t);
+                Status as = alloc_weight_buf(static_cast<uint64_t>(total_rows) * row_bytes, &out->w);
+                if (!as.ok()) return as;
+                uint64_t w_off = 0u;
+                for (size_t i = 0u; i < nseg; ++i) {
+                    const SafeTensorInfo* wi = find_tensor(prefixes[i] + ".weight");
+                    const uint64_t exp_w = static_cast<uint64_t>(row_counts[i]) * row_bytes;
+                    if (!wi || wi->nbytes() != exp_w) {
+                        return Status::Err(ErrorCode::FormatError, "DFlash2: BF16 weight byte mismatch: " + prefixes[i]);
+                    }
+                    as = stream_range_to_vram(sfd.fd, data_base + wi->begin_off, exp_w, out->w.view(), w_off, staging, xfer);
+                    if (!as.ok()) return as;
+                    w_off += exp_w;
+                }
+                out->sc.reset();
+                out->sc2[0] = out->sc2[1] = out->sc2[2] = 1.0f;
+                out->is_nvfp4 = false;
+                return Status::Ok();
+            }
+
+            return Status::Err(ErrorCode::FormatError, "DFlash2: unsupported or mixed weight dtype for " + prefixes[0]);
+        };
+
+        const uint32_t H      = cfg_.hidden_size;
+        const uint32_t I      = cfg_.intermediate_size;
+        const uint32_t G      = H / cfg_.conv_group_size;
+        const uint32_t kp_dim = 2u * cfg_.conv_kernel_size * G;
+        const uint32_t q_dim  = cfg_.num_q_heads * cfg_.head_dim;
+        const uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
+
+        // Top-level weights
+        st = load_stacked_linear({"fc"}, {H}, 4u * H, &fc_);
+        if (!st.ok()) return st;
+        st = load_bf16_tensor("hidden_norm.weight", H, &hidden_norm_w_);
+        if (!st.ok()) return st;
+        st = load_bf16_tensor("norm.weight", H, &final_norm_w_);
+        if (!st.ok()) return st;
+        st = load_stacked_linear({"candidate_selector.hidden_projection"}, {cfg_.selector_rank}, H, &sel_proj_);
+        if (!st.ok()) return st;
+        st = load_bf16_tensor("candidate_selector.predecessor_codebook",
+                              static_cast<uint64_t>(cfg_.vocab_size_padded) * cfg_.selector_rank,
+                              &sel_pred_cb_);
+        if (!st.ok()) return st;
+        st = load_bf16_tensor("candidate_selector.successor_codebook",
+                              static_cast<uint64_t>(cfg_.vocab_size_padded) * cfg_.selector_rank,
+                              &sel_succ_cb_);
+        if (!st.ok()) return st;
+
+        // 5 transformer layers
+        layers_.resize(cfg_.num_layers);
+        for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+            const std::string lp = "layers." + std::to_string(l) + ".";
+            LayerWeights& lw = layers_[l];
+
+            st = load_bf16_tensor(lp + "input_layernorm.weight", H, &lw.ln1);
+            if (!st.ok()) return st;
+            st = load_bf16_tensor(lp + "post_attention_layernorm.weight", H, &lw.ln2);
+            if (!st.ok()) return st;
+            st = load_bf16_tensor(lp + "self_attn.q_norm.weight", cfg_.head_dim, &lw.q_norm);
+            if (!st.ok()) return st;
+            st = load_bf16_tensor(lp + "self_attn.k_norm.weight", cfg_.head_dim, &lw.k_norm);
+            if (!st.ok()) return st;
+
+            st = load_stacked_linear({lp + "self_attn.q_proj", lp + "self_attn.k_proj", lp + "self_attn.v_proj"},
+                                     {q_dim, kv_dim, kv_dim}, H, &lw.qkv);
+            if (!st.ok()) return st;
+            st = load_stacked_linear({lp + "self_attn.o_proj"}, {H}, q_dim, &lw.o);
+            if (!st.ok()) return st;
+
+            st = load_stacked_linear({lp + "mlp.gate_proj", lp + "mlp.up_proj"}, {I, I}, H, &lw.gu);
+            if (!st.ok()) return st;
+            st = load_stacked_linear({lp + "mlp.down_proj"}, {H}, I, &lw.down);
+            if (!st.ok()) return st;
+
+            st = load_stacked_linear({lp + "attention_conv.kernel_projection"}, {kp_dim}, H, &lw.aconv.kp);
+            if (!st.ok()) return st;
+            st = load_bf16_tensor(lp + "attention_conv.base_kernel",
+                                  static_cast<uint64_t>(2u) * cfg_.conv_kernel_size * H,
+                                  &lw.aconv.base_bf16);
+            if (!st.ok()) return st;
+
+            st = load_stacked_linear({lp + "mlp_conv.kernel_projection"}, {kp_dim}, H, &lw.mconv.kp);
+            if (!st.ok()) return st;
+            st = load_bf16_tensor(lp + "mlp_conv.base_kernel",
+                                  static_cast<uint64_t>(2u) * cfg_.conv_kernel_size * H,
+                                  &lw.mconv.base_bf16);
+            if (!st.ok()) return st;
         }
 
-        if (all_bf16) {
-            const uint64_t row_bytes = static_cast<uint64_t>(K) * sizeof(uint16_t);
-            Status as = alloc_weight_buf(static_cast<uint64_t>(total_rows) * row_bytes, &out->w);
-            if (!as.ok()) return as;
-            uint64_t w_off = 0u;
-            for (size_t i = 0u; i < nseg; ++i) {
-                const SafeTensorInfo* wi = find_tensor(prefixes[i] + ".weight");
-                const uint64_t exp_w = static_cast<uint64_t>(row_counts[i]) * row_bytes;
-                if (!wi || wi->nbytes() != exp_w) {
-                    return Status::Err(ErrorCode::FormatError, "DFlash2: BF16 weight byte mismatch: " + prefixes[i]);
-                }
-                as = stream_range_to_vram(sfd.fd, data_base + wi->begin_off, exp_w, out->w.view(), w_off, staging, xfer);
-                if (!as.ok()) return as;
-                w_off += exp_w;
-            }
-            out->sc.reset();
-            out->sc2[0] = out->sc2[1] = out->sc2[2] = 1.0f;
-            out->is_nvfp4 = false;
-            return Status::Ok();
-        }
-
-        return Status::Err(ErrorCode::FormatError, "DFlash2: unsupported or mixed weight dtype for " + prefixes[0]);
-    };
+        loaded_nvfp4_qat_ = layers_[0].qkv.is_nvfp4 && layers_[0].gu.is_nvfp4;
+        loaded_fitq_      = false;
+    }
 
     const uint32_t H      = cfg_.hidden_size;
     const uint32_t I      = cfg_.intermediate_size;
@@ -564,70 +862,17 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     const uint32_t q_dim  = cfg_.num_q_heads * cfg_.head_dim;
     const uint32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
 
-    // Top-level weights
-    st = load_stacked_linear({"fc"}, {H}, 4u * H, &fc_);
-    if (!st.ok()) return st;
-    st = load_bf16_tensor("hidden_norm.weight", H, &hidden_norm_w_);
-    if (!st.ok()) return st;
-    st = load_bf16_tensor("norm.weight", H, &final_norm_w_);
-    if (!st.ok()) return st;
-    st = load_stacked_linear({"candidate_selector.hidden_projection"}, {cfg_.selector_rank}, H, &sel_proj_);
-    if (!st.ok()) return st;
-    st = load_bf16_tensor("candidate_selector.predecessor_codebook",
-                          static_cast<uint64_t>(cfg_.vocab_size_padded) * cfg_.selector_rank,
-                          &sel_pred_cb_);
-    if (!st.ok()) return st;
-    st = load_bf16_tensor("candidate_selector.successor_codebook",
-                          static_cast<uint64_t>(cfg_.vocab_size_padded) * cfg_.selector_rank,
-                          &sel_succ_cb_);
-    if (!st.ok()) return st;
-
-    // 5 transformer layers
-    layers_.resize(cfg_.num_layers);
-    for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
-        const std::string lp = "layers." + std::to_string(l) + ".";
-        LayerWeights& lw = layers_[l];
-
-        st = load_bf16_tensor(lp + "input_layernorm.weight", H, &lw.ln1);
-        if (!st.ok()) return st;
-        st = load_bf16_tensor(lp + "post_attention_layernorm.weight", H, &lw.ln2);
-        if (!st.ok()) return st;
-        st = load_bf16_tensor(lp + "self_attn.q_norm.weight", cfg_.head_dim, &lw.q_norm);
-        if (!st.ok()) return st;
-        st = load_bf16_tensor(lp + "self_attn.k_norm.weight", cfg_.head_dim, &lw.k_norm);
-        if (!st.ok()) return st;
-
-        st = load_stacked_linear({lp + "self_attn.q_proj", lp + "self_attn.k_proj", lp + "self_attn.v_proj"},
-                                 {q_dim, kv_dim, kv_dim}, H, &lw.qkv);
-        if (!st.ok()) return st;
-        st = load_stacked_linear({lp + "self_attn.o_proj"}, {H}, q_dim, &lw.o);
-        if (!st.ok()) return st;
-
-        st = load_stacked_linear({lp + "mlp.gate_proj", lp + "mlp.up_proj"}, {I, I}, H, &lw.gu);
-        if (!st.ok()) return st;
-        st = load_stacked_linear({lp + "mlp.down_proj"}, {H}, I, &lw.down);
-        if (!st.ok()) return st;
-
-        st = load_stacked_linear({lp + "attention_conv.kernel_projection"}, {kp_dim}, H, &lw.aconv.kp);
-        if (!st.ok()) return st;
-        st = load_bf16_tensor(lp + "attention_conv.base_kernel",
-                              static_cast<uint64_t>(2u) * cfg_.conv_kernel_size * H,
-                              &lw.aconv.base_bf16);
-        if (!st.ok()) return st;
-
-        st = load_stacked_linear({lp + "mlp_conv.kernel_projection"}, {kp_dim}, H, &lw.mconv.kp);
-        if (!st.ok()) return st;
-        st = load_bf16_tensor(lp + "mlp_conv.base_kernel",
-                              static_cast<uint64_t>(2u) * cfg_.conv_kernel_size * H,
-                              &lw.mconv.base_bf16);
-        if (!st.ok()) return st;
-    }
-
-    loaded_nvfp4_qat_ = layers_[0].qkv.is_nvfp4 && layers_[0].gu.is_nvfp4;
-
-    // Optional 32K vocab shortlist LUT (`df2-vocab-32k.u32`)
-    const std::string sl_path = model_dir + "/df2-vocab-32k.u32";
+    // Optional 32K vocab shortlist LUT (`df2-vocab-32k.u32` in drafter_dir, or `MAGNETO_DFLASH_SHORTLIST` env)
+    std::string sl_path = (drafter_dir / "df2-vocab-32k.u32").string();
     struct stat sl_st{};
+    if (::stat(sl_path.c_str(), &sl_st) != 0 || sl_st.st_size <= 0) {
+        if (const char* env_sl = std::getenv("MAGNETO_DFLASH_SHORTLIST");
+            env_sl != nullptr && env_sl[0] != '\0' &&
+            std::strcmp(env_sl, "0") != 0 && std::strcmp(env_sl, "off") != 0) {
+            sl_path = env_sl;
+            (void)::stat(sl_path.c_str(), &sl_st);
+        }
+    }
     if (::stat(sl_path.c_str(), &sl_st) == 0 && sl_st.st_size > 0) {
         if ((sl_st.st_size % static_cast<off_t>(sizeof(uint32_t))) != 0) {
             return Status::Err(ErrorCode::FormatError, "DFlash2: df2-vocab-32k.u32 size not a multiple of 4");
@@ -653,9 +898,6 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         if (!st.ok()) return st;
         shortlist_vocab_ = sl_count;
     }
-
-    // Release load staging buffer before allocating persistent runtime scratch!
-    staging.reset();
 
     // Pre-allocate ALL runtime VRAM scratch buffers once (zero runtime allocations in serving).
     auto alloc_scratch = [&](uint64_t bytes, DeviceBuffer* out) -> Status {
@@ -737,6 +979,21 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     if (!st.ok()) return st;
     st = alloc_scratch(sizeof(k_dflash::DFlashStepParamsDev), &d_step_params_);
     if (!st.ok()) return st;
+
+    if (loaded_fitq_) {
+        const uint64_t max_rows_fitq = std::max<uint64_t>(kIngestChunkRows, kMaxBlockRows);
+        const uint64_t max_a8_bytes  = std::max<uint64_t>(
+            static_cast<uint64_t>(kIngestChunkRows) * 4u * H,
+            static_cast<uint64_t>(kMaxBlockRows) * std::max<uint64_t>(I, q_dim));
+        st = alloc_scratch(max_a8_bytes, &scratch_fitq_a8_);
+        if (!st.ok()) return st;
+        st = alloc_scratch(max_rows_fitq * sizeof(float), &scratch_fitq_amax_);
+        if (!st.ok()) return st;
+        st = alloc_scratch(max_rows_fitq * sizeof(int32_t), &scratch_fitq_suma_);
+        if (!st.ok()) return st;
+        st = alloc_scratch(static_cast<uint64_t>(kMaxBlockRows) * I * bf16, &scratch_fitq_up_);
+        if (!st.ok()) return st;
+    }
 
     st = device.alloc_pinned(kPinnedIoBytes, &pinned_io_);
     if (!st.ok()) return st;
@@ -895,6 +1152,55 @@ void DFlash2Drafter::launch_linear(HipStream& s,
                                    float sc2_2,
                                    bool out_f32) {
     void* st = s.native_handle();
+    if (lw.is_fitq) {
+        if (M == 0u || N == 0u || K == 0u) return;
+        const uint64_t elem_bytes = out_f32 ? sizeof(float) : sizeof(uint16_t);
+        uint32_t part_row0        = 0u;
+        bool     have_quant       = false;
+        uint32_t last_rot_in      = 0u;
+        std::string last_sign_name;
+        for (const FitqLinearPart& part : lw.fitq_parts) {
+            const uint32_t part_end = part_row0 + part.rows;
+            if (part_row0 >= row_offset_w && part_end <= row_offset_w + N) {
+                const uint32_t col_off = part_row0 - row_offset_w;
+                if (!have_quant || part.rot_in != last_rot_in || part.sign_in_name != last_sign_name) {
+                    kernels::launch_fitq_rotate_quant_a8(
+                        st, x.dev_ptr, part.sign_in.dev_ptr(),
+                        scratch_fitq_a8_.dev_ptr(), scratch_fitq_amax_.dev_ptr(), scratch_fitq_suma_.dev_ptr(),
+                        M, K, part.rot_in);
+                    have_quant     = true;
+                    last_rot_in    = part.rot_in;
+                    last_sign_name = part.sign_in_name;
+                }
+                kernels::FitqDenseParams dp{};
+                dp.M          = M;
+                dp.N          = part.rows;
+                dp.K          = K;
+                dp.rot_in     = part.rot_in;
+                dp.rot_out    = part.rot_out;
+                dp.unit       = part.unit;
+                dp.kind       = part.kind;
+                dp.code       = part.code;
+                dp.out_is_f32 = out_f32;
+                dp.out_stride = N;
+
+                void* dst_ptr = static_cast<uint8_t*>(out.dev_ptr) + static_cast<uint64_t>(col_off) * elem_bytes;
+                if (M <= 1u) {
+                    kernels::launch_fitq_dense_a8_simt(
+                        st, scratch_fitq_a8_.dev_ptr(), scratch_fitq_amax_.dev_ptr(), scratch_fitq_suma_.dev_ptr(),
+                        part.payload.dev_ptr(), part.s_row.dev_ptr(), part.out_signs.dev_ptr(),
+                        dst_ptr, dp, nullptr);
+                } else {
+                    kernels::launch_fitq_dense_a8_wmma(
+                        st, scratch_fitq_a8_.dev_ptr(), scratch_fitq_amax_.dev_ptr(), scratch_fitq_suma_.dev_ptr(),
+                        part.payload.dev_ptr(), part.s_row.dev_ptr(), part.out_signs.dev_ptr(),
+                        dst_ptr, dp);
+                }
+            }
+            part_row0 = part_end;
+        }
+        return;
+    }
     if (lw.is_nvfp4) {
         k_dflash::hip_launch_dflash_linear_nvfp4(
             st, x.dev_ptr, lw.w.dev_ptr(), lw.sc.dev_ptr(), out.dev_ptr,
@@ -1093,7 +1399,15 @@ Status DFlash2Drafter::run_block_and_head(HipStream& s,
             scratch_c_.dev_ptr(), T, H, G, cfg_.conv_kernel_size, /*branch_idx=*/0u, T);
 
         // 2f. Fused SwiGLU gate_up -> down_proj + MLP conv branch 1 + residual + next ln1 / final_norm (packed K_draft)
-        if (lw.gu.is_nvfp4) {
+        if (lw.gu.is_fitq) {
+            launch_linear(s, scratch_c_.view(), lw.gu, scratch_mlp_mid_.view(),
+                          T, I, H, 0u, I, I, 1.0f, 1.0f, 1.0f, false);
+            launch_linear(s, scratch_c_.view(), lw.gu, scratch_fitq_up_.view(),
+                          T, I, H, I, I, I, 1.0f, 1.0f, 1.0f, false);
+            kernels::launch_fitq_swiglu_bf16_inplace(
+                hs, scratch_mlp_mid_.dev_ptr(), scratch_fitq_up_.dev_ptr(),
+                static_cast<uint64_t>(T) * I);
+        } else if (lw.gu.is_nvfp4) {
             k_dflash::hip_launch_dflash_swiglu_nvfp4(
                 hs, scratch_c_.dev_ptr(), lw.gu.w.dev_ptr(), lw.gu.sc.dev_ptr(),
                 scratch_mlp_mid_.dev_ptr(), T, I, H, lw.gu.sc2[0], lw.gu.sc2[1]);
@@ -1916,7 +2230,15 @@ Status DFlash2Drafter::draft_batch(HipStream& s, const DFlashDraftBatchDispatch&
                 scratch_c_.dev_ptr(), M_total, H, G, cfg_.conv_kernel_size, /*branch_idx=*/0u, T_slot);
 
             // 2f. Batched fused SwiGLU WMMA -> down WMMA + MLP conv branch 1 + residual + next ln1 / final_norm (packed M_pack!)
-            if (lw.gu.is_nvfp4) {
+            if (lw.gu.is_fitq) {
+                launch_linear(s, scratch_c_.view(), lw.gu, scratch_mlp_mid_.view(),
+                              M_total, I, H, 0u, I, I, 1.0f, 1.0f, 1.0f, false);
+                launch_linear(s, scratch_c_.view(), lw.gu, scratch_fitq_up_.view(),
+                              M_total, I, H, I, I, I, 1.0f, 1.0f, 1.0f, false);
+                kernels::launch_fitq_swiglu_bf16_inplace(
+                    hs, scratch_mlp_mid_.dev_ptr(), scratch_fitq_up_.dev_ptr(),
+                    static_cast<uint64_t>(M_total) * I);
+            } else if (lw.gu.is_nvfp4) {
                 k_dflash::hip_launch_dflash_swiglu_nvfp4(
                     hs, scratch_c_.dev_ptr(), lw.gu.w.dev_ptr(), lw.gu.sc.dev_ptr(),
                     scratch_mlp_mid_.dev_ptr(), M_total, I, H, lw.gu.sc2[0], lw.gu.sc2[1]);

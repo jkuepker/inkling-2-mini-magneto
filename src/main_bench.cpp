@@ -74,6 +74,7 @@ const char* weight_tier_str(uint8_t t) noexcept {
         case magneto::WeightTier::FP8Attn: return "fp8_attn";
         case magneto::WeightTier::Turbo:   return "turbo";
         case magneto::WeightTier::EXL3:    return "exl3";
+        case magneto::WeightTier::FITQ:    return "fitq";
     }
     return "unknown";
 }
@@ -1118,6 +1119,35 @@ int run_info_mode(const std::string& model_path) {
     if (!std::filesystem::exists(model_path)) {
         std::cerr << "Model file not found: " << model_path << "\n";
         return 2;
+    }
+    bool looks_fitq = std::filesystem::is_directory(model_path) ||
+                      (model_path.size() >= 5 && model_path.compare(model_path.size() - 5, 5, ".fitq") == 0);
+    if (!looks_fitq) {
+        std::ifstream probe(model_path, std::ios::binary);
+        char m4[4]{};
+        if (probe.read(m4, 4) && m4[0] == 'F' && m4[1] == 'I' && m4[2] == 'T' && m4[3] == 'Q') {
+            looks_fitq = true;
+        }
+    }
+    if (looks_fitq) {
+        magneto::WeightLoadOptions wopts{};
+        wopts.verify_xxh64_checksums = false;
+        std::unique_ptr<magneto::DynamoWeightsVram> w;
+        const magneto::Status st = magneto::DynamoWeightsVram::load(model_path, nullptr, wopts, &w);
+        if (!st.ok() || !w) {
+            std::cerr << "FITQ info/validation failed: " << st.message << "\n";
+            return 3;
+        }
+        uint32_t stacked5_layers = 0u;
+        for (const auto& fl : w->fitq_layers()) {
+            if (fl.has_stacked5) ++stacked5_layers;
+        }
+        std::cout << "INFO PASS format=FITQ v1.0 tier=" << weight_tier_str(w->header().weight_tier)
+                  << " layers=" << w->layers().size()
+                  << " visits=" << w->config().visits.size()
+                  << " stacked5_layers=" << stacked5_layers
+                  << " path=" << model_path << "\n";
+        return 0;
     }
     const uint64_t fsize = std::filesystem::file_size(model_path);
     std::ifstream in(model_path, std::ios::binary);

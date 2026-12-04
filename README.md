@@ -8,21 +8,25 @@
   <strong>Ground-up pure C++20 + ROCm/HIP inference engine for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini"><code>thinkingmachines/Inkling-2-Mini</code></a> (<code>inkling2_loop</code>) targeting AMD RDNA 4 / Radeon AI PRO R9700 (<code>gfx1201</code>).</strong>
 </p>
 
-Zero Python, zero PyTorch, and zero garbage collection in the serving hot path — engineered natively for discrete GDDR6 VRAM, `gfx1201` wave32 SIMT & `v_wmma_f32_16x16x16_{bf16,f16}` tensor ops, `hipBLASLt`, `HipGraph` capture/replay, Linux `epoll` + `eventfd` SSE streaming, and `O_DIRECT` NVMe prefix caching. **100% wire-compatible with `.dynamo` v1 weight bundles** from [`inkling-2-mini-dynamo`](https://github.com/jkuepker/inkling-2-mini-dynamo) (`p12`, `turbo-v5`, `exl3`, and ModelOpt NVFP4 QAT `DFlash2`).
+Zero Python, zero PyTorch, and zero garbage collection in the serving hot path — engineered natively for discrete GDDR6 VRAM, `gfx1201` wave32 SIMT & `v_wmma_{f32_16x16x16_bf16,i32_16x16x16_iu8}` tensor ops, `hipBLASLt`, `HipGraph` capture/replay, Linux `epoll` + `eventfd` SSE streaming, and `O_DIRECT` NVMe prefix caching. Supports both **native [FITQ v1.0](https://github.com/Morrowmake/fitq)** (`t2`–`t6`, `plain8`, and native `DFlash2-FITQ-6.00bpw` drafters) and **100% wire-compatible `.dynamo` v1 weight bundles** from [`inkling-2-mini-dynamo`](https://github.com/jkuepker/inkling-2-mini-dynamo) (`p12`, `turbo-v5`, `exl3`, and ModelOpt NVFP4 QAT `DFlash2`).
 
 ---
 
 ## Benchmarks (AMD Radeon AI PRO R9700 · `gfx1201` · 32 GiB GDDR6 · ROCm 10.2)
 
-### Official Cold HTTP Streamed Benchmarks (1× & 2× R9700 `DP=2` · 64K Context · QAT `DFlash2`)
+### Official Cold HTTP Streamed Benchmarks (1× & 2× R9700 `DP=2` · 64K Context · `DFlash2`)
 
 Measured over streamed OpenAI-compatible HTTP (`temperature=0`, fresh nonce-prefixed cold prompts with zero prefix-cache hits, `128..32K` prompt sweep × 3 reps + warmup, `c=4` & `c=16` concurrent streams, plus pinned 25-problem `GSM8K` real-prompt decode & accuracy):
 
-| Configuration (`v0.4.0` · `--hip-graphs`) | Weights | `GSM8K-25` *(Score · Decode · Wall)* | Sweep Decode `128 / 1K / 4K / 16K` *(Peak)* | Cold HTTP Prefill `1K / 4K / 16K` *(Server 4K/16K)* | TTFT `1K / 4K / 16K` | `c=4 / c=16` Agg *(TTFT)* |
+| Configuration (`v0.4.3` · `--hip-graphs`) | Weights | `GSM8K-25` *(Score · Decode · Wall)* | Sweep Decode `128 / 1K / 4K / 16K` *(Peak)* | Cold HTTP Prefill `1K / 4K / 16K` *(Server 4K/16K)* | TTFT `1K / 4K / 16K` | `c=4 / c=16` Agg *(TTFT)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1× R9700 `turbo-v5` + `DFlash2`** | `16.2 GB` | **`96%` · `200.0 tok/s`** *(`40.8 s`)* | **`167.9` / `148.6` / `154.8` / `141.5`** *(`478.1`)* | **`4,445` / `6,349` / `6,424`** *(`6,698 / 6,532`)* | **`0.23 / 0.65 / 2.56 s`** | **`162.8` / `284.0`** *(`0.80 / 2.55 s`)* |
+| **1× R9700 `FITQ 2.89bpw` + `DFlash2`** | **`10.1 GB`** | **`96%` · `224.9 tok/s`** *(`41.8 s`)* | **`166.2` / `135.2` / `152.5` / `130.2`** *(**`424.1`**, burst **`689.2`**)* | `4,191` / **`5,459`** / **`5,535`** *(`5,705 / 5,647`)* | **`0.25 / 0.76 / 2.97 s`** | **`166.0` / `297.2`** *(`0.81 / 2.91 s`)* |
+| **1× R9700 `FITQ 2.89bpw` + `DFlash2-6.00bpw`** | **`10.1 GB`** *(pure FITQ)* | — *(100% `T=0` exact)* | **`132.5` / `137.8` / `115.7` / `120.3`** *(`254.1`)* | `4,127` / **`5,425`** / **`5,548`** *(`5,701 / 5,636`)* | **`0.25 / 0.76 / 2.96 s`** | **`167.6` / `294.0`** *(`0.82 / 2.97 s`)* |
+| **1× R9700 `FITQ 4.70bpw` + `DFlash2`** | `15.9 GB` | **`96%` · `176.9 tok/s`** *(`43.8 s`)* | `140.7 / 113.2 / 111.9 / 120.6` *(`234.3`)* | `3,115 / 4,416 / 4,543` *(`4,594 / 4,602`)* | `0.33 / 0.93 / 3.62 s` | `129.0 / 240.2` *(`1.05 / 3.67 s`)* |
+| **2× R9700 `DP=2` `FITQ 2.89bpw` + `DFlash2`** | **`2× 10.1 GB`** | — *(>20 GiB/card KV)* | **`161.1` / `139.9` / `150.7` / `119.0`** *(`329.1`, burst `428.6`)* | `4,289` / **`5,424`** / **`5,582`** *(`5,799 / 5,662`)* | **`0.24 / 0.76 / 2.94 s`** | **`225.5` / `443.7`** *(**`0.45 / 1.48 s`**)* |
+| **1× R9700 `turbo-v5` + `DFlash2`** | `16.2 GB` | **`96%` · `200.0 tok/s`** *(`40.8 s`)* | **`167.9` / `148.6` / `154.8` / `141.5`** *(`478.1`)* | **`4,445` / `6,349` / `6,424`** *(`6,698 / 6,532`)* | **`0.23 / 0.65 / 2.56 s`** | `162.8 / 284.0` *(`0.80 / 2.55 s`)* |
 | **1× R9700 `p12` Lossless + `DFlash2`** | `19.4 GB` | **`96%` · `176.9 tok/s`** *(`44.6 s`)* | **`149.5` / `126.9` / `132.5` / `122.1`** *(`340.6`)* | `4,356 /` **`6,200`** `/` **`6,306`** *(`6,558 / 6,410`)* | **`0.24 / 0.67 / 2.61 s`** | `151.2 / 255.4` *(`0.75 / 2.61 s`)* |
-| **1× R9700 `EXL3` 2.49 bpw + `DFlash2`** | **`9.69 GB`** | **`96%` · `167.2 tok/s`** *(`48.1 s`)* | `143.1 / 128.6 / 121.8 / 113.6` *(`304.5`)* | `3,545 /` **`5,456`** `/` **`5,517`** *(`5,721 / 5,600`)* | `0.29 / 0.76 / 2.98 s` | `142.9 /` **`256.5`** *(`0.83 / 2.93 s`)* |
+| **1× R9700 `EXL3` 2.49 bpw + `DFlash2`** | **`9.69 GB`** | **`96%` · `167.2 tok/s`** *(`48.1 s`)* | `143.1 / 128.6 / 121.8 / 113.6` *(`304.5`)* | `3,545 /` **`5,456`** `/` **`5,517`** *(`5,721 / 5,600`)* | `0.29 / 0.76 / 2.98 s` | `142.9 /` `256.5` *(`0.83 / 2.93 s`)* |
 | **1× R9700 `WHT-Q4` 32K + `DFlash2`** | `3.5× KV` | — *(65K ctx, 3,460 pages)* | `143.2 / 147.3 / 134.2 /` **`112.1`** *(1K–32K; `238.1` @ 32K)* | `4,302 / 5,928 / 5,893 /` **`5,551`** *(1K–32K)* | `0.24 / 0.70 / 2.79 /` **`6.00 s`** | `159.2 / 264.2` *(`0.74 / 2.61 s`)* |
 | **2× R9700 `DP=2` `turbo-v5` + `DFlash2`** | `2× 16.2 GB` | **`96%` · `195.5 tok/s`** *(`40.9 s`)* | **`183.1` / `136.8` / `153.8` / `143.8`** *(**`495.9`**)* | `4,385 /` **`6,248`** `/` **`6,373`** *(**`6,741`** srv)* | **`0.24 / 0.66 / 2.58 s`** | **`226.6` / `452.0`** *(**`0.42 / 1.33 s`**)* |
 | **2× R9700 `DP=2` `EXL3` + `DFlash2`** | **`2× 9.69 GB`** | — | `141.4 / 121.8 / 123.8 / 116.1` *(`333.0`)* | `4,009 /` **`5,430`** `/` **`5,577`** *(`5,869 / 5,712`)* | `0.26 / 0.76 / 2.95 s` | `194.8 /` **`389.6`** *(**`0.49 / 1.52 s`**)* |
@@ -32,14 +36,16 @@ Measured over streamed OpenAI-compatible HTTP (`temperature=0`, fresh nonce-pref
 | Milestone | Tier | Plain `c=1` Decode `128 / 1K / 4K / 16K` | `DFlash2` `c=1` `128 / 1K / 4K / 16K` | Pure `c=4 / c=16` Decode | Native Prefill `1K / 4K / 16K` | Verification Gates |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | Phase 2 Bring-Up | `turbo-v5` | `52.4 / 51.9 / 51.1 / 43.9` | — | `42.6 / 42.8` *(serial)* | `1,088 / 1,103 / 1,087` | G0–G3 PASS (`nonfinite=0`) |
-| **v0.4.0 (`p12`)** | Lossless `19.4 GB` | `84.4 / 80.3 / 79.3 / 74.4` | `149.5 / 126.9 / 132.5 / 122.1` *(HTTP)* | **`190.7` / `384.3`** *(plain)* | `— /` **`6,634`** `/` **`6,182`** | G2 **`1.63e-3`** (`0/360`), 4K `9.72e-3 (3/8226)` |
-| **v0.4.0 (`turbo-v5`)** | `16.2 GB` | **`102.5`** *(128)* | **`189.4` / `157.6b` / `170.3` / `159.9b`** | **`211.6` / `445.6`** *(plain)* · `576` *(df)* | `— /` **`6,693`** `/` **`6,227`** | G3 **`8.38e-3`** (`0/364`), `T=0` `100%`, **`100%` HG** |
+| **v0.4.3 (`FITQ 2.89bpw`)** | Native FITQ `10.1 GB` | **`92.4 / 87.7 / 83.8 / 77.1`** | **`172.6(306.4b) / 142.7(165.8b) / 168.7 / 137.7`** | **`224.2` / `514.0`** *(plain)* | **`4,674` / `5,827` / `5,460`** | **`T=0` 100%** (`c=1/4/16`, both drafters), **`100%` HG** |
+| **v0.4.3 (`FITQ 4.70bpw`)** | Native FITQ `15.9 GB` | **`77.7 / 74.3 / 71.6 / 66.5`** | **`172.9 / 132.3(151.4b) / 137.2 / 126.1`** | **`175.1` / `417.9`** *(plain)* | **`3,386` / `4,646` / `4,410`** | G3 4K **`1.12e-2`** (`3/8226`), **`T=0` 100%**, **`100%` HG** |
+| **v0.4.0 (`p12`)** | Lossless `19.4 GB` | `84.4 / 80.3 / 79.3 / 74.4` | `149.5 / 126.9 / 132.5 / 122.1` *(HTTP)* | `190.7 / 384.3` *(plain)* | `— /` **`6,634`** `/` **`6,182`** | G2 **`1.63e-3`** (`0/360`), 4K `9.72e-3 (3/8226)` |
+| **v0.4.0 (`turbo-v5`)** | `16.2 GB` | **`102.5`** *(128)* | **`189.4` / `157.6b` / `170.3` / `159.9b`** | `211.6 / 445.6` *(plain)* · `576` *(df)* | `— /` **`6,693`** `/` **`6,227`** | G3 **`8.38e-3`** (`0/364`), `T=0` `100%`, **`100%` HG** |
 | **v0.4.0 (`WHT-Q4`)** | `3.5× KV` | — | `143.2 / 147.3 / 134.2 /` **`128.0b`** *(1K–32K)* | — | `4,302 / 5,928 / 5,893 /` **`5,390`** | G3 **`8.38e-3`** (`0.000000` Δ vs BF16), `6.00s` 32K |
-| **v0.4.0 (`exl3`)** | `9.69 GB` | `96.9 / 91.8 / 90.2 / 84.0` | `205.5b / 134.7 / 127.7 / 115.9` | **`198.4` / `483.9`** *(plain)* · `594` *(df)* | **`4,583` / `5,783` / `5,454`** | `nonfinite=0`, `T=0` `100%` |
+| **v0.4.0 (`exl3`)** | `9.69 GB` | `96.9 / 91.8 / 90.2 / 84.0` | `205.5b / 134.7 / 127.7 / 115.9` | `198.4 / 483.9` *(plain)* · `594` *(df)* | `4,583 / 5,783 / 5,454` | `nonfinite=0`, `T=0` `100%` |
 
-- **100% `T=0` Bitwise Speculative Parity (`c=1` through `c=16`):** Identical greedy token IDs (`spec=off == spec=dflash` across `128 / 1K / 4K / 16K` on `p12`, `turbo-v5`, and `exl3`, `dflash-tree` on `turbo-v5`, plus multi-slot batched `--strict-rows-exact` at `c=4, 16`).
+- **100% `T=0` Bitwise Speculative Parity (`c=1` through `c=16`):** Identical greedy token IDs (`spec=off == spec=dflash` across `128 / 1K / 4K / 16K` on `FITQ 2.89bpw`, `FITQ 4.70bpw`, native `DFlash2-FITQ-6.00bpw`, `p12`, `turbo-v5`, and `exl3`, `dflash-tree` on `turbo-v5`, plus multi-slot batched `--strict-rows-exact` at `c=4, 16`).
 - **Zero-Bias Sampling (`T > 0`):** Exact Mode B Plackett-Luce rejection (`N = 4096` chi-square `1.994` vs critical `16.266`) with mandatory `30.0 * tanh(x / 30.0)` softcap.
-- **Zero Register Spills & Zero Warnings:** `PRIV=0, VSP=0, SSP=0` across all **664/664** compiled `.hip` kernels (`llvm-readelf --notes`), `-Wall -Wextra -Werror` clean across all targets.
+- **Zero Register Spills & Zero Warnings:** `PRIV=0, VSP=0, SSP=0, g_inv=0` across all **722/722** compiled `.hip` kernels (`147/147` FITQ + `575/575` `.dynamo`/core, `llvm-readelf --notes`), `-Wall -Wextra -Werror` clean across all targets.
 
 ### Native FITQ v1.0 Backend (`gfx1201` RDNA 4 `v_dot4_i32_iu8` & `v_wmma_i32_16x16x16_iu8`)
 
@@ -93,13 +99,24 @@ This builds:
 - `build/magneto-bench` — native decode, prefill, `parity-check`, `tiny-check`, and `golden-dump` CLI
 - `build/test_*` — CPU (`ctest -L cpu`) and GPU (`ctest -L gpu`) G0/G1 verification suites
 
-### 2. Weights (`.dynamo` v1 Format)
+### 2. Weights (Native `.fitq` v1.0 & `.dynamo` v1 Formats)
 
-`inkling-2-mini-magneto` loads `.dynamo` v1 weight bundles (`inkling2-p12.dynamo`, `inkling2-turbo-v5.dynamo`, `inkling2-exl3-2.5bpw.dynamo`) and ModelOpt NVFP4 QAT `DFlash2` checkpoints unmodified. Pack weights from HuggingFace (`thinkingmachines/Inkling-2-Mini`, `grant-ai/Inkling-2-Mini-EXL3`) using the `.dynamo` v1 packer in [`inkling-2-mini-dynamo`](https://github.com/jkuepker/inkling-2-mini-dynamo).
+`inkling-2-mini-magneto` auto-detects and loads both:
+- **Native FITQ v1.0 (`.fitq`)** checkpoints (`Morrowmake/Inkling-2-Mini-FITQ-2.89bpw`, `4.70bpw`, and native `Inkling-2-Mini-DFlash2-FITQ-6.00bpw` drafters) directly with zero conversion.
+- **`.dynamo` v1 weight bundles** (`inkling2-p12.dynamo`, `inkling2-turbo-v5.dynamo`, `inkling2-exl3-2.5bpw.dynamo`) and ModelOpt NVFP4 QAT `DFlash2` checkpoints unmodified. Pack weights from HuggingFace (`thinkingmachines/Inkling-2-Mini`, `grant-ai/Inkling-2-Mini-EXL3`) using the `.dynamo` v1 packer in [`inkling-2-mini-dynamo`](https://github.com/jkuepker/inkling-2-mini-dynamo).
 
 ### 3. Serve (Single Card or Dual-Card `DP=2`)
 
 ```bash
+# Single R9700 — Native FITQ 2.89bpw + DFlash2 + HipGraphs (10.1 GB VRAM, 224.9 tok/s GSM8K, 297.2 c=16)
+HIP_VISIBLE_DEVICES=0 ./build/magneto-serve \
+  --model /path/to/Inkling-2-Mini-FITQ-2.89bpw-Morrowmake.fitq \
+  --tokenizer-dir /path/to/Inkling-2-Mini \
+  --spec dflash \
+  --dflash-model /path/to/dflash2-nvfp4-qat \
+  --hip-graphs \
+  --host 0.0.0.0 --port 8080
+
 # Single R9700 (turbo-v5 + QAT DFlash2 + HipGraphs)
 HIP_VISIBLE_DEVICES=0 ./build/magneto-serve \
   --model /path/to/inkling2-turbo-v5.dynamo \

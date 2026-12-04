@@ -723,6 +723,13 @@ private:
                           uint32_t num_rows,
                           uint32_t hidden_size);
 
+    // Unified `.dynamo` / native FITQ v1.0 projection & MoE dispatchers
+    void dispatch_in_proj(uint32_t layer_idx, const InProjDispatch& ip);
+    void dispatch_visit_prep_inproj(uint32_t layer_idx, const VisitPrepInProjDispatch& vp);
+    void dispatch_wo_proj(uint32_t layer_idx, const WoProjDispatch& wo);
+    void dispatch_moe(uint32_t layer_idx, const MoeExpertDispatch& moe);
+    void dispatch_lm_head(const LmHeadFullDispatch& lm);
+
     Status emit_batched_decode_graph_body(uint32_t batch_size,
                                           KVDtype kv_dtype,
                                           uint32_t bucket_max_pos,
@@ -905,6 +912,13 @@ private:
     DeviceView d_plp_out_ids_;       // [max_plp_rows, 65] I32
     DeviceView d_plp_out_logprobs_;  // [max_plp_rows, 65] F32
     DeviceView d_plp_out_ranks_;     // [max_plp_rows, 65] I32
+
+    // Native FITQ v1.0 arena scratch views (allocated ONLY when `weights_.is_fitq()`)
+    DeviceView fitq_a8_;             // [T, max(q_dim, D)] I8 rotated A8 activations
+    DeviceView fitq_amax_;           // [T] F32 per-token amax
+    DeviceView fitq_suma_;           // [T] I32 per-token sum_a
+    DeviceView fitq_moe_meta_;       // 2 MiB: counts/off/tok_pair_pos/sorted_src/amax/suma/wts/mid_amax/mid_suma
+    DeviceView fitq_moe_ypair_;      // [T * 8, D] BF16 per-pair MoE down output (prefill & decode)
 
     // Pre-allocated bounded pinned staging buffers (total < 650 KiB from 512 MiB PinnedPool!)
     PinnedBuffer pinned_step_params_;   // kStepParamsRingDepth * sizeof(StepParams)

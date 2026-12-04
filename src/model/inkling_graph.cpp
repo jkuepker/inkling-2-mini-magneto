@@ -13,6 +13,7 @@
 
 #include "inkling_graph.hpp"
 
+#include "../../kernels/fitq_launchers.hpp"
 #include "../cache/cache_internal.hpp"
 #include "../cache/kv_pool_views.hpp"
 
@@ -204,6 +205,15 @@ ArenaPlan compute_arena_plan(const ModelConfig& mcfg,
     add(static_cast<uint64_t>(p.max_plp_rows) * 65ULL * sizeof(int32_t));
     add(static_cast<uint64_t>(p.max_plp_rows) * 65ULL * sizeof(float));
     add(static_cast<uint64_t>(p.max_plp_rows) * 65ULL * sizeof(int32_t));
+
+    // Native FITQ v1.0 arena scratch (allocated ONLY when WeightTier::FITQ; 0 B overhead for .dynamo)
+    if (mcfg.weight_tier == WeightTier::FITQ) {
+        add(T * std::max<uint64_t>(q_dim, D));         // fitq_a8_
+        add(T * sizeof(float));                        // fitq_amax_
+        add(T * sizeof(int32_t));                      // fitq_suma_
+        add(2ULL << 20);                               // fitq_moe_meta_ (2 MiB)
+        add(T * Ktop * D * sizeof(uint16_t));          // fitq_moe_ypair_
+    }
 
     // Small headroom for base alignment padding
     p.total_bytes = align_up_256(sum + (4ULL << 20));
@@ -449,6 +459,14 @@ Status InklingGraph::init() {
     if (!(st = alloc_dev(static_cast<uint64_t>(max_plp_rows_) * 65ULL * sizeof(float), &d_plp_out_logprobs_)).ok()) return st;
     if (!(st = alloc_dev(static_cast<uint64_t>(max_plp_rows_) * 65ULL * sizeof(int32_t), &d_plp_out_ranks_)).ok()) return st;
 
+    if (mcfg.weight_tier == WeightTier::FITQ) {
+        if (!(st = alloc_dev(T * std::max<uint64_t>(q_dim, D), &fitq_a8_)).ok()) return st;
+        if (!(st = alloc_dev(T * sizeof(float), &fitq_amax_)).ok()) return st;
+        if (!(st = alloc_dev(T * sizeof(int32_t), &fitq_suma_)).ok()) return st;
+        if (!(st = alloc_dev(2ULL << 20, &fitq_moe_meta_)).ok()) return st;
+        if (!(st = alloc_dev(T * Ktop * D * sizeof(uint16_t), &fitq_moe_ypair_)).ok()) return st;
+    }
+
     // Pre-allocate small bounded pinned staging buffers (< 650 KiB total from 512 MiB PinnedPool).
     const uint64_t batch_slots_frame_bytes = num_visits * Bmax * sizeof(BatchSlotDescAbi);
     if (!(st = device_.alloc_pinned(kStepParamsRingDepth * sizeof(StepParams), &pinned_step_params_)).ok()) return st;
@@ -486,7 +504,7 @@ Status InklingGraph::init() {
             want_nvfp4_hs = true;
         }
     }
-    if (want_nvfp4_hs && ext_kernels_ != nullptr &&
+    if (want_nvfp4_hs && !weights_.is_fitq() && ext_kernels_ != nullptr &&
         !ext_kernels_->has_nvfp4_head_screen() &&
         weights_.globals().unembed.data.valid()) {
         Status hst = ext_kernels_->build_nvfp4_head_screen(stream_, weights_.globals().unembed);
@@ -923,6 +941,446 @@ uint64_t InklingGraph::resolve_rng_seed(const SamplingParams& sp) noexcept {
 }
 
 // ============================================================================
+// Unified `.dynamo` / Native FITQ v1.0 Projection, MoE & LM-Head Dispatchers
+// ============================================================================
+namespace {
+uint32_t fitq_env_u32(const char* name, uint32_t def_val) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return def_val;
+    char* end = nullptr;
+    unsigned long x = std::strtoul(v, &end, 10);
+    return (end != v && x <= 1024ul) ? static_cast<uint32_t>(x) : def_val;
+}
+} // namespace
+
+void InklingGraph::dispatch_in_proj(uint32_t layer_idx, const InProjDispatch& ip) {
+    if (!weights_.is_fitq()) {
+        kernels_.launch_in_proj(stream_, ip);
+        return;
+    }
+    const uint32_t M = ip.num_rows;
+    if (M == 0u) return;
+
+    const FitqLayerWeights& fl = weights_.fitq_layers()[layer_idx];
+    const uint32_t D           = weights_.config().dims.hidden_size;
+    void* st                   = stream_.native_handle();
+    // FITQ INT8 WMMA (`BM=16/64/128`) is IEEE-strict 0-bit-diff with SIMT (`rel_l2=0`), so `exact_rows`
+    // never needs to block WMMA! Default `M >= 8` keeps M=1..7 on our fused Plain8 inproj4 SIMT kernel
+    // (+15.1 tok/s at c=4!) while unlocking BM=16 WMMA for VerifyChain (R=8) and c>=8 batches.
+    static const uint32_t kDenseWmmaMinM = fitq_env_u32("MAGNETO_FITQ_DENSE_WMMA_MIN_M", 8u);
+    const bool use_simt        = (M < kDenseWmmaMinM);
+
+    const DeviceView xk = ip.x_k.valid() ? ip.x_k : ip.x_q;
+    const DeviceView xv = ip.x_v.valid() ? ip.x_v : ip.x_q;
+
+    if (use_simt && M <= 8u && fl.has_stacked5 &&
+        fl.in_proj5.kind == FitqStorageKind::Plain8 &&
+        fl.in_proj5.rows == 8576u && fl.in_proj5.cols == D && fl.in_proj5.rot_out == 128u) {
+        kernels::launch_fitq_rotate_quant_a8(
+            st, ip.x_q.dev_ptr, fl.in_proj5.sign_in.dev_ptr,
+            fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            M, fl.in_proj5.cols, fl.in_proj5.rot_in);
+        kernels::launch_fitq_plain8_inproj5_fused(
+            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            fl.in_proj5.payload.dev_ptr, fl.in_proj5.s_row.dev_ptr, fl.in_proj5.out_signs.dev_ptr,
+            scratch_deq_.dev_ptr,
+            ip.out_q.dev_ptr, ip.out_gate.dev_ptr, ip.out_k.dev_ptr, ip.out_v.dev_ptr, ip.out_r.dev_ptr,
+            M, D);
+    } else if (use_simt && M <= 8u && !fl.has_stacked5 && D == 2304u &&
+               fl.wq_du.kind == FitqStorageKind::Plain8 && fl.wq_du.rot_in == 256u && fl.wq_du.rot_out == 128u &&
+               fl.wk_dv.kind == FitqStorageKind::Plain8 && fl.wk_dv.rot_in == 256u && fl.wk_dv.rot_out == 128u &&
+               fl.wv_dv.kind == FitqStorageKind::Plain8 && fl.wv_dv.rot_in == 256u && fl.wv_dv.rot_out == 128u &&
+               fl.gate_r.kind == FitqStorageKind::Plain8 && fl.gate_r.rot_in == 256u && fl.gate_r.rot_out == 128u) {
+        kernels::FitqInProj4Params fp{};
+        fp.x_q_bf16          = ip.x_q.dev_ptr;
+        fp.x_k_bf16          = xk.dev_ptr;
+        fp.x_v_bf16          = xv.dev_ptr;
+        fp.wq_payload        = fl.wq_du.payload.dev_ptr;
+        fp.wq_srow_f16       = fl.wq_du.s_row.dev_ptr;
+        fp.wq_sign_in_u32    = fl.wq_du.sign_in.dev_ptr;
+        fp.wq_osigns_u32     = fl.wq_du.out_signs.dev_ptr;
+        fp.wk_payload        = fl.wk_dv.payload.dev_ptr;
+        fp.wk_srow_f16       = fl.wk_dv.s_row.dev_ptr;
+        fp.wk_sign_in_u32    = fl.wk_dv.sign_in.dev_ptr;
+        fp.wk_osigns_u32     = fl.wk_dv.out_signs.dev_ptr;
+        fp.wv_payload        = fl.wv_dv.payload.dev_ptr;
+        fp.wv_srow_f16       = fl.wv_dv.s_row.dev_ptr;
+        fp.wv_sign_in_u32    = fl.wv_dv.sign_in.dev_ptr;
+        fp.wv_osigns_u32     = fl.wv_dv.out_signs.dev_ptr;
+        fp.wgr_payload       = fl.gate_r.payload.dev_ptr;
+        fp.wgr_srow_f16      = fl.gate_r.s_row.dev_ptr;
+        fp.wgr_sign_in_u32   = fl.gate_r.sign_in.dev_ptr;
+        fp.wgr_osigns_u32    = fl.gate_r.out_signs.dev_ptr;
+        fp.a8_quad_scratch   = fitq_a8_.dev_ptr;
+        fp.amax_quad_scratch = fitq_amax_.dev_ptr;
+        fp.suma_quad_scratch = fitq_suma_.dev_ptr;
+        fp.partial_i32_ws    = scratch_deq_.dev_ptr;
+        fp.out_q_bf16        = ip.out_q.dev_ptr;
+        fp.out_gate_bf16     = ip.out_gate.dev_ptr;
+        fp.out_k_bf16        = ip.out_k.dev_ptr;
+        fp.out_v_bf16        = ip.out_v.dev_ptr;
+        fp.out_r_bf16        = ip.out_r.dev_ptr;
+        fp.M                 = M;
+        kernels::launch_fitq_plain8_inproj4_fused(st, fp);
+    } else {
+        auto run_dense = [&](const FitqDenseMatrixView& w, const DeviceView& x_bf16, const DeviceView& y_bf16) {
+            kernels::launch_fitq_rotate_quant_a8(
+                st, x_bf16.dev_ptr, w.sign_in.dev_ptr,
+                fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+                M, w.cols, w.rot_in);
+            kernels::FitqDenseParams dp{};
+            dp.M          = M;
+            dp.N          = w.rows;
+            dp.K          = w.cols;
+            dp.rot_in     = w.rot_in;
+            dp.rot_out    = w.rot_out;
+            dp.unit       = w.unit;
+            dp.kind       = w.kind;
+            dp.code       = w.code;
+            dp.out_is_f32 = false;
+            if (use_simt) {
+                kernels::launch_fitq_dense_a8_simt(
+                    st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+                    w.payload.dev_ptr, w.s_row.dev_ptr, w.out_signs.dev_ptr,
+                    y_bf16.dev_ptr, dp, scratch_deq_.dev_ptr);
+            } else {
+                kernels::launch_fitq_dense_a8_wmma(
+                    st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+                    w.payload.dev_ptr, w.s_row.dev_ptr, w.out_signs.dev_ptr,
+                    y_bf16.dev_ptr, dp);
+            }
+        };
+
+        if (fl.has_stacked5) {
+            run_dense(fl.in_proj5, ip.x_q, scratch_moe_mid_);
+            kernels::launch_fitq_split_inproj5_bf16(
+                st, scratch_moe_mid_.dev_ptr,
+                ip.out_q.dev_ptr, ip.out_gate.dev_ptr,
+                ip.out_k.dev_ptr, ip.out_v.dev_ptr, ip.out_r.dev_ptr, M);
+        } else {
+            run_dense(fl.wq_du,  ip.x_q, ip.out_q);
+            run_dense(fl.wk_dv,  xk,     ip.out_k);
+            run_dense(fl.wv_dv,  xv,     ip.out_v);
+            run_dense(fl.gate_r, ip.x_q, scratch_moe_mid_);
+            kernels::launch_fitq_split_inproj2_bf16(
+                st, scratch_moe_mid_.dev_ptr, ip.out_gate.dev_ptr, ip.out_r.dev_ptr, M);
+        }
+    }
+
+    // Exact BF16 `sink_proj` [24, D] + full-layer dynamic KV taps (`k_taps [32, D]`, `v_taps [32, D]`):
+    //   - M < 16: single fused launch across all 3 projections (-32 launches/token on full visits!)
+    //   - M >= 16: BF16 WMMA (`v_wmma_f32_16x16x16_bf16`, >20x faster on 4K prefill!)
+    const bool has_sink = ip.w_sink.data.valid() && ip.out_sink.valid();
+    const bool has_taps = ip.is_full_layer && ip.w_kv_taps.data.valid() &&
+                          ip.out_k_taps.valid() && ip.out_v_taps.valid();
+    const uint64_t half_w_bytes = static_cast<uint64_t>(kDynTapDim) * D * sizeof(uint16_t);
+    if (M < 16u && has_sink) {
+        kernels::launch_fitq_aux_bf16_proj_fused(
+            st, ip.x_q.dev_ptr, xk.dev_ptr, xv.dev_ptr,
+            ip.w_sink.data.dev_ptr,
+            has_taps ? ip.w_kv_taps.data.slice(0, half_w_bytes).dev_ptr : nullptr,
+            has_taps ? ip.w_kv_taps.data.slice(half_w_bytes, half_w_bytes).dev_ptr : nullptr,
+            ip.out_sink.dev_ptr,
+            has_taps ? ip.out_k_taps.dev_ptr : nullptr,
+            has_taps ? ip.out_v_taps.dev_ptr : nullptr,
+            M, D, has_taps);
+    } else {
+        if (has_sink) {
+            kernels::launch_fitq_small_bf16_proj_wmma(
+                st, ip.x_q.dev_ptr, ip.w_sink.data.dev_ptr,
+                ip.out_sink.dev_ptr, M, kNumQHeads, D);
+        }
+        if (has_taps) {
+            kernels::launch_fitq_small_bf16_proj_wmma(
+                st, xk.dev_ptr, ip.w_kv_taps.data.slice(0, half_w_bytes).dev_ptr,
+                ip.out_k_taps.dev_ptr, M, kDynTapDim, D);
+            kernels::launch_fitq_small_bf16_proj_wmma(
+                st, xv.dev_ptr, ip.w_kv_taps.data.slice(half_w_bytes, half_w_bytes).dev_ptr,
+                ip.out_v_taps.dev_ptr, M, kDynTapDim, D);
+        }
+    }
+}
+
+void InklingGraph::dispatch_visit_prep_inproj(uint32_t layer_idx, const VisitPrepInProjDispatch& vp) {
+    if (!weights_.is_fitq()) {
+        kernels_.launch_visit_prep_inproj(stream_, vp);
+        return;
+    }
+    const ModelConfig& mcfg = weights_.config();
+    const uint32_t D        = mcfg.dims.hidden_size;
+    if (vp.is_layer0) {
+        if (ext_kernels_ != nullptr) {
+            ext_kernels_->launch_rmsnorm(stream_,
+                                         vp.partial,
+                                         vp.norm_w[0],
+                                         vp.in_proj.x_q,
+                                         vp.in_proj.num_rows,
+                                         D,
+                                         mcfg.dims.rms_norm_eps);
+        }
+    } else if (ext_kernels_ != nullptr) {
+        NextVisitMixBatchedDispatch nm{};
+        nm.blocks         = vp.blocks;
+        nm.partial        = vp.partial;
+        nm.next_attn_q    = vp.attn_q;
+        nm.next_msgs_qkv  = vp.msgs_qkv;
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            nm.ctrl_down[c]   = vp.ctrl_down[c];
+            nm.ctrl_gain[c]   = vp.ctrl_gain[c];
+            nm.ctrl_forget[c] = vp.ctrl_forget[c];
+            nm.next_norm_w[c] = vp.norm_w[c];
+        }
+        nm.out_x_q        = vp.in_proj.x_q;
+        nm.out_x_k        = vp.in_proj.x_k;
+        nm.out_x_v        = vp.in_proj.x_v;
+        nm.out_tap        = vp.out_tap;
+        nm.scratch_ws     = scratch_deq_;
+        nm.scratch_ws2    = scratch_moe_mid_;
+        nm.next_blocks    = vp.num_blocks;
+        nm.num_rows       = vp.in_proj.num_rows;
+        nm.hidden_size    = D;
+        nm.next_is_full   = vp.in_proj.is_full_layer;
+        nm.next_is_looped = vp.looped_pass;
+        nm.is_final_visit = false;
+        nm.export_tap     = vp.export_tap;
+        nm.exact_rows     = vp.in_proj.exact_rows;
+        ext_kernels_->launch_next_visit_mix_batched(stream_, nm);
+    }
+    dispatch_in_proj(layer_idx, vp.in_proj);
+}
+
+void InklingGraph::dispatch_wo_proj(uint32_t layer_idx, const WoProjDispatch& wo) {
+    if (!weights_.is_fitq()) {
+        kernels_.launch_wo_proj(stream_, wo);
+        return;
+    }
+    const uint32_t M = wo.num_rows;
+    if (M == 0u) return;
+
+    const FitqDenseMatrixView& w = weights_.fitq_layers()[layer_idx].wo_ud;
+    void* st = stream_.native_handle();
+    kernels::launch_fitq_rotate_quant_a8(
+        st, wo.attn_out.dev_ptr, w.sign_in.dev_ptr,
+        fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+        M, w.cols, w.rot_in);
+
+    kernels::FitqDenseParams dp{};
+    dp.M          = M;
+    dp.N          = w.rows;
+    dp.K          = w.cols;
+    dp.rot_in     = w.rot_in;
+    dp.rot_out    = w.rot_out;
+    dp.unit       = w.unit;
+    dp.kind       = w.kind;
+    dp.code       = w.code;
+    dp.out_is_f32 = false;
+
+    static const uint32_t kDenseWmmaMinM = fitq_env_u32("MAGNETO_FITQ_DENSE_WMMA_MIN_M", 8u);
+    if (M < kDenseWmmaMinM) {
+        kernels::launch_fitq_dense_a8_simt(
+            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            w.payload.dev_ptr, w.s_row.dev_ptr, w.out_signs.dev_ptr,
+            wo.out_proj.dev_ptr, dp, scratch_deq_.dev_ptr);
+    } else {
+        kernels::launch_fitq_dense_a8_wmma(
+            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            w.payload.dev_ptr, w.s_row.dev_ptr, w.out_signs.dev_ptr,
+            wo.out_proj.dev_ptr, dp);
+    }
+}
+
+void InklingGraph::dispatch_moe(uint32_t layer_idx, const MoeExpertDispatch& moe) {
+    if (!weights_.is_fitq()) {
+        kernels_.launch_moe(stream_, moe);
+        return;
+    }
+    const uint32_t M = moe.num_rows;
+    if (M == 0u) return;
+
+    const ModelConfig& mcfg    = weights_.config();
+    const uint32_t D           = mcfg.dims.hidden_size;
+    const uint32_t I           = mcfg.dims.intermediate_size;
+    const uint32_t E           = mcfg.dims.num_experts;
+    const uint32_t Ktop        = mcfg.dims.top_k_experts;
+    const uint32_t total_pairs = M * Ktop;
+    const FitqLayerWeights& fl = weights_.fitq_layers()[layer_idx];
+    void* st                   = stream_.native_handle();
+
+    // 1. Rotate & dynamically A8-quantize `mlp_in [M, D]` once using shared w13 `sign_in`
+    kernels::launch_fitq_rotate_quant_a8(
+        st, moe.mlp_in.dev_ptr, fl.w13.sign_in.dev_ptr,
+        fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+        M, D, fl.w13.rot_in);
+
+    kernels::FitqMoeParams mp13{};
+    mp13.num_rows    = M;
+    mp13.num_experts = E;
+    mp13.topk        = Ktop;
+    mp13.hidden_size = D;
+    mp13.inter_size  = I;
+    mp13.rot_in      = fl.w13.rot_in;
+    mp13.rot_out     = fl.w13.rot_out;
+    mp13.gate_cap    = kMlpGateSoftcap;
+    mp13.up_cap      = kMlpUpSoftcap;
+
+    kernels::FitqMoeParams mp2 = mp13;
+    mp2.rot_in  = fl.w2.rot_in;
+    mp2.rot_out = fl.w2.rot_out;
+
+    const uint64_t half_mid = scratch_moe_mid_.size / 2ULL;
+
+    static const uint32_t kMoeWmmaMinM = fitq_env_u32("MAGNETO_FITQ_MOE_WMMA_MIN_M", 6u);
+    if (M < kMoeWmmaMinM) {
+        // SIMT IEEE-strict `rows_exact` decode / verify path (100% HIP-Graph capture-safe!)
+        uint64_t m_off = 0ULL;
+        auto carve_meta = [&](uint64_t bytes) -> DeviceView {
+            const uint64_t al = align_up_256(std::max<uint64_t>(bytes, kDeviceArenaAlign));
+            DeviceView v = fitq_moe_meta_.slice(m_off, bytes);
+            m_off += al;
+            return v;
+        };
+        const DeviceView mid_amax     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+        const DeviceView mid_suma     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+        const DeviceView mid_bf16_tmp = scratch_moe_mid_.slice(0, static_cast<uint64_t>(total_pairs) * I * sizeof(uint16_t));
+        const DeviceView mid_a8_out   = scratch_moe_mid_.slice(half_mid, static_cast<uint64_t>(total_pairs) * I);
+
+        kernels::launch_fitq_moe_w13_het_a8_simt(
+            st,
+            fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            moe.expert_ids.dev_ptr, moe.expert_wts.dev_ptr,
+            fl.w13.slab.dev_ptr,
+            static_cast<const kernels::FitqExpertDesc*>(fl.w13.descs.dev_ptr),
+            fl.w13.code_mask,
+            fl.w13.s_row.dev_ptr, fl.w13.out_signs.dev_ptr,
+            fl.w2.sign_in.dev_ptr, fl.w2.rot_in,
+            mid_bf16_tmp.dev_ptr, mid_a8_out.dev_ptr,
+            mid_amax.dev_ptr, mid_suma.dev_ptr, mp13);
+
+        kernels::launch_fitq_moe_w2_het_a8_simt(
+            st,
+            mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
+            moe.expert_ids.dev_ptr,
+            fl.w2.slab.dev_ptr,
+            static_cast<const kernels::FitqExpertDesc*>(fl.w2.descs.dev_ptr),
+            fl.w2.code_mask,
+            fl.w2.s_row.dev_ptr, fl.w2.out_signs.dev_ptr,
+            fitq_moe_ypair_.dev_ptr, mp2);
+
+        kernels::launch_fitq_moe_combine_bf16(
+            st, fitq_moe_ypair_.dev_ptr, moe.out_moe.dev_ptr, M, Ktop, D);
+        return;
+    }
+
+    // High-throughput INT8 WMMA grouped MoE prefill (`M > 16`, zero D2H syncs, zero atomics on combine)
+    uint64_t m_off = 0ULL;
+    auto carve_meta = [&](uint64_t bytes) -> DeviceView {
+        const uint64_t al = align_up_256(std::max<uint64_t>(bytes, kDeviceArenaAlign));
+        DeviceView v = fitq_moe_meta_.slice(m_off, bytes);
+        m_off += al;
+        return v;
+    };
+    const DeviceView counts_i32      = carve_meta(static_cast<uint64_t>(E) * sizeof(int32_t));
+    const DeviceView off_i32         = carve_meta(static_cast<uint64_t>(E + 1u) * sizeof(int32_t));
+    const DeviceView tok_pair_pos    = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+    const DeviceView sorted_src_pair = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+    const DeviceView amax_sorted     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+    const DeviceView suma_sorted     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+    const DeviceView wts_sorted      = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+    const DeviceView mid_amax        = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+    const DeviceView mid_suma        = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+
+    // `scratch_moe_mid_` layout:
+    //   Phase A (`gather` -> `w13`): `[0..half)` = `a_sorted_i8` (`total_pairs * D`), `[half..2*half)` = `mid_bf16_tmp` (`total_pairs * I * 2`).
+    //   Phase B (`rot_quant_expert` -> `w2`): `[half..2*half)` = `mid_bf16_tmp` -> `[0..half)` = `mid_a8_out` (`total_pairs * I`).
+    const DeviceView a_sorted_i8  = scratch_moe_mid_.slice(0, static_cast<uint64_t>(total_pairs) * D);
+    const DeviceView mid_bf16_tmp = scratch_moe_mid_.slice(half_mid, static_cast<uint64_t>(total_pairs) * I * sizeof(uint16_t));
+    const DeviceView mid_a8_out   = scratch_moe_mid_.slice(0, static_cast<uint64_t>(total_pairs) * I);
+
+    kernels::launch_fitq_moe_group_prep(
+        st, moe.expert_ids.dev_ptr, counts_i32.dev_ptr, off_i32.dev_ptr,
+        tok_pair_pos.dev_ptr, sorted_src_pair.dev_ptr, M, E, Ktop);
+
+    kernels::launch_fitq_moe_gather_a8(
+        st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+        moe.expert_wts.dev_ptr, sorted_src_pair.dev_ptr,
+        a_sorted_i8.dev_ptr, amax_sorted.dev_ptr, suma_sorted.dev_ptr, wts_sorted.dev_ptr,
+        total_pairs, Ktop, D);
+
+    const void* b13_ptrs[kFitqNumCodeTypes]{};
+    const void* b2_ptrs[kFitqNumCodeTypes]{};
+    for (uint32_t ct = 0u; ct < kFitqNumCodeTypes; ++ct) {
+        b13_ptrs[ct] = fl.w13.bucket_eids[ct].dev_ptr;
+        b2_ptrs[ct]  = fl.w2.bucket_eids[ct].dev_ptr;
+    }
+
+    // Upper bound on rows per single expert = M (every token routes to 8 distinct experts).
+    kernels::launch_fitq_moe_w13_het_a8_wmma(
+        st,
+        a_sorted_i8.dev_ptr, amax_sorted.dev_ptr, suma_sorted.dev_ptr, wts_sorted.dev_ptr,
+        off_i32.dev_ptr,
+        fl.w13.slab.dev_ptr,
+        static_cast<const kernels::FitqExpertDesc*>(fl.w13.descs.dev_ptr),
+        fl.w13.bucket_counts, b13_ptrs,
+        fl.w13.s_row.dev_ptr, fl.w13.out_signs.dev_ptr,
+        fl.w2.sign_in.dev_ptr, fl.w2.rot_in,
+        mid_bf16_tmp.dev_ptr, mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
+        total_pairs, M, mp13);
+
+    kernels::launch_fitq_moe_w2_het_a8_wmma(
+        st,
+        mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
+        off_i32.dev_ptr,
+        fl.w2.slab.dev_ptr,
+        static_cast<const kernels::FitqExpertDesc*>(fl.w2.descs.dev_ptr),
+        fl.w2.bucket_counts, b2_ptrs,
+        fl.w2.s_row.dev_ptr, fl.w2.out_signs.dev_ptr,
+        fitq_moe_ypair_.dev_ptr, M, mp2);
+
+    kernels::launch_fitq_moe_scatter_combine_bf16(
+        st, fitq_moe_ypair_.dev_ptr, tok_pair_pos.dev_ptr, moe.out_moe.dev_ptr, M, Ktop, D);
+}
+
+void InklingGraph::dispatch_lm_head(const LmHeadFullDispatch& lm) {
+    if (!weights_.is_fitq()) {
+        kernels_.launch_lm_head_full(stream_, lm);
+        return;
+    }
+    const uint32_t M = lm.num_rows;
+    if (M == 0u) return;
+
+    const FitqDenseMatrixView& u = weights_.fitq_globals().unembed;
+    void* st = stream_.native_handle();
+    kernels::launch_fitq_rotate_quant_a8(
+        st, lm.hidden.dev_ptr, u.sign_in.dev_ptr,
+        fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+        M, u.cols, u.rot_in);
+
+    kernels::FitqDenseParams dp{};
+    dp.M          = M;
+    dp.N          = u.rows;
+    dp.K          = u.cols;
+    dp.rot_in     = u.rot_in;
+    dp.rot_out    = u.rot_out;
+    dp.unit       = u.unit;
+    dp.kind       = u.kind;
+    dp.code       = u.code;
+    dp.out_is_f32 = true;
+
+    static const uint32_t kLmHeadWmmaMinM = fitq_env_u32("MAGNETO_FITQ_LMHEAD_WMMA_MIN_M", 8u);
+    if (M < kLmHeadWmmaMinM) {
+        kernels::launch_fitq_dense_a8_simt(
+            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            u.payload.dev_ptr, u.s_row.dev_ptr, u.out_signs.dev_ptr,
+            lm.out_logits.dev_ptr, dp);
+    } else {
+        kernels::launch_fitq_dense_a8_wmma(
+            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            u.payload.dev_ptr, u.s_row.dev_ptr, u.out_signs.dev_ptr,
+            lm.out_logits.dev_ptr, dp);
+    }
+}
+
+// ============================================================================
 // Core 48-Visit `inkling2_loop` Forward Graph
 // ============================================================================
 Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
@@ -984,7 +1442,7 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
     }
 
     const bool is_prefill = (num_tokens > 16u);
-    const bool use_macro  = cfg_.enable_macro_fused && !is_prefill && (num_tokens <= 8u);
+    const bool use_macro  = !weights_.is_fitq() && cfg_.enable_macro_fused && !is_prefill && (num_tokens <= 8u);
     const bool exact_rows = is_prefill
                                 ? false
                                 : (num_tokens == 1u || open_verify || force_exact_rows || cfg_.strict_rows_exact);
@@ -1317,7 +1775,7 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
                                                  mcfg.dims.rms_norm_eps);
                     InProjDispatch ip{};
                     fill_in_proj(ip);
-                    kernels_.launch_in_proj(stream_, ip);
+                    dispatch_in_proj(ve.layer_idx, ip);
                 } else if (ve.is_loop_restart && is_prefill && ext_kernels_ != nullptr &&
                            ext_kernels_->supports_batched_visit_ops()) {
                     // Phase 7: On prefill v18 & v30 loop restarts, use fused WMMA LoopBlend +
@@ -1354,7 +1812,7 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
 
                     InProjDispatch ip{};
                     fill_in_proj(ip);
-                    kernels_.launch_in_proj(stream_, ip);
+                    dispatch_in_proj(ve.layer_idx, ip);
                 } else {
                     VisitPrepInProjDispatch vp{};
                     vp.blocks   = blocks_buf_;
@@ -1377,13 +1835,13 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
                     vp.num_blocks  = ve.num_blocks_entering;
                     vp.is_layer0   = (ve.layer_idx == 0u);
                     vp.looped_pass = ve.is_looped;
-                    kernels_.launch_visit_prep_inproj(stream_, vp);
+                    dispatch_visit_prep_inproj(ve.layer_idx, vp);
                 }
             } else {
                 // Previous visit's ConvNextMixFused already populated scratch_x_q / x_k / x_v!
                 InProjDispatch ip{};
                 fill_in_proj(ip);
-                kernels_.launch_in_proj(stream_, ip);
+                dispatch_in_proj(ve.layer_idx, ip);
             }
 
             // Step 2: Attention (BF16 Flash Prefill for T > 16; Wave32 Split-K for R <= 16)
@@ -1477,7 +1935,7 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
                 wo.num_rows    = num_tokens;
                 wo.fuse_gate   = false;
                 wo.exact_rows  = exact_rows;
-                kernels_.launch_wo_proj(stream_, wo);
+                dispatch_wo_proj(ve.layer_idx, wo);
             }
 
             // Step 4: Mix + Route (attn_sconv + MLP AttnRes + LoopBlend + mlp_norm + top-8 router)
@@ -1530,7 +1988,7 @@ Status InklingGraph::launch_forward_48_visits(SequenceKVState& slot,
                 moe.exact_rows    = exact_rows;
                 moe.use_wmma_fp8  = is_prefill && cfg_.enable_fp8_wmma_moe;
                 moe.use_wmma_bf16 = is_prefill && !cfg_.enable_fp8_wmma_moe;
-                kernels_.launch_moe(stream_, moe);
+                dispatch_moe(ve.layer_idx, moe);
             }
 
             // Step 6: ConvNextMixFused (mlp_sconv + exact residual update + next-visit AttnRes/norm OR final v48 norm!)
@@ -1742,7 +2200,7 @@ void InklingGraph::launch_head_and_sample(const DeviceView& h_rows,
     lm.scratch_deq = scratch_deq_;
     lm.num_rows    = num_rows;
     lm.exact_rows  = (num_rows <= 16u);
-    kernels_.launch_lm_head_full(stream_, lm);
+    dispatch_lm_head(lm);
     if (trace) ++trace->full_lm_head_calls;
 
     // Mandatory 30.0 * tanh(x / 30.0) softcap before ANY T > 0 sampling / verify!
@@ -2285,7 +2743,7 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             fill_packed_in_proj(ip);
             ip.x_k = scratch_x_q_;
             ip.x_v = scratch_x_q_;
-            kernels_.launch_in_proj(stream_, ip);
+            dispatch_in_proj(ve.layer_idx, ip);
         } else if (ve.is_loop_restart) {
             VisitPrepInProjDispatch vp{};
             vp.blocks   = blocks_buf_;
@@ -2306,11 +2764,11 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             vp.num_blocks  = ve.num_blocks_entering;
             vp.is_layer0   = false;
             vp.looped_pass = true;
-            kernels_.launch_visit_prep_inproj(stream_, vp);
+            dispatch_visit_prep_inproj(ve.layer_idx, vp);
         } else {
             InProjDispatch ip{};
             fill_packed_in_proj(ip);
-            kernels_.launch_in_proj(stream_, ip);
+            dispatch_in_proj(ve.layer_idx, ip);
         }
 
         // Step 2: Packed Multi-Request Attention Prefill via crisp seam `launch_attn_prefill_packed`!
@@ -2366,7 +2824,7 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             wo.num_rows    = total_T;
             wo.fuse_gate   = false;
             wo.exact_rows  = packed_exact_rows;
-            kernels_.launch_wo_proj(stream_, wo);
+            dispatch_wo_proj(ve.layer_idx, wo);
         }
 
         // Step 4: Per-sequence causal `attn_sconv` + ONE batched MLP AttnResMix + LoopBlend + Top-8 Router!
@@ -2430,7 +2888,7 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             moe.exact_rows    = packed_exact_rows;
             moe.use_wmma_bf16 = !packed_exact_rows && !cfg_.enable_fp8_wmma_moe;
             moe.use_wmma_fp8  = !packed_exact_rows && cfg_.enable_fp8_wmma_moe;
-            kernels_.launch_moe(stream_, moe);
+            dispatch_moe(ve.layer_idx, moe);
         }
 
         // Step 6: Bulk block save (if block_first) + per-sequence causal `mlp_sconv` + ONE batched NextVisitMix!
@@ -2682,7 +3140,7 @@ Status InklingGraph::run_prefill_packed(const std::vector<PackedPrefillItem>& it
             lm.scratch_deq = scratch_deq_;
             lm.num_rows    = M_fin;
             lm.exact_rows  = (M_fin < 8u) || cfg_.strict_rows_exact;
-            kernels_.launch_lm_head_full(stream_, lm);
+            dispatch_lm_head(lm);
             if (out_trace) ++out_trace->full_lm_head_calls;
 
             if (all_fin_greedy_clean && ext_kernels_ != nullptr) {
@@ -3082,7 +3540,7 @@ Status InklingGraph::emit_batched_decode_graph_body(uint32_t B,
             ip.is_full_layer   = lw.is_full_layer;
             ip.split_sensitive = lw.split_sensitive;
             ip.exact_rows      = batch_exact_rows;
-            kernels_.launch_in_proj(stream_, ip);
+            dispatch_in_proj(ve.layer_idx, ip);
         } else if (ve.is_loop_restart) {
             VisitPrepInProjDispatch vp{};
             vp.blocks   = blocks_buf_;
@@ -3123,7 +3581,7 @@ Status InklingGraph::emit_batched_decode_graph_body(uint32_t B,
             vp.num_blocks  = ve.num_blocks_entering;
             vp.is_layer0   = false;
             vp.looped_pass = true;
-            kernels_.launch_visit_prep_inproj(stream_, vp);
+            dispatch_visit_prep_inproj(ve.layer_idx, vp);
         } else {
             InProjDispatch ip{};
             ip.x_q             = scratch_x_q_;
@@ -3147,7 +3605,7 @@ Status InklingGraph::emit_batched_decode_graph_body(uint32_t B,
             ip.is_full_layer   = lw.is_full_layer;
             ip.split_sensitive = lw.split_sensitive;
             ip.exact_rows      = batch_exact_rows;
-            kernels_.launch_in_proj(stream_, ip);
+            dispatch_in_proj(ve.layer_idx, ip);
         }
 
         // Step 2: Graph-invariant Attention Decode reading fixed-address `d_batch_slots_`
@@ -3188,7 +3646,7 @@ Status InklingGraph::emit_batched_decode_graph_body(uint32_t B,
             wo.num_rows    = B;
             wo.fuse_gate   = false;
             wo.exact_rows  = batch_exact_rows;
-            kernels_.launch_wo_proj(stream_, wo);
+            dispatch_wo_proj(ve.layer_idx, wo);
         }
 
         // Step 4: `attn_sconv` + MLP AttnResMix + LoopBlend + Router (+ Option-A Union for non-EXL3!)
@@ -3241,7 +3699,7 @@ Status InklingGraph::emit_batched_decode_graph_body(uint32_t B,
 
         // Step 5: Batched MoE (non-EXL3 reuses router's Option-A UnionTable -> saves 48 launches/step!
         // EXL3 B>=8 uses `launch_moe` for BM=16 FP16 WMMA!)
-        if (use_simt_union_layer) {
+        if (!weights_.is_fitq() && use_simt_union_layer) {
             MoeFusedTailDispatch mf{};
             mf.mlp_in      = scratch_mlp_in_;
             mf.expert_ids  = scratch_expert_ids_;
@@ -3270,7 +3728,7 @@ Status InklingGraph::emit_batched_decode_graph_body(uint32_t B,
             moe.exact_rows    = batch_exact_rows;
             moe.use_wmma_bf16 = !batch_exact_rows && !cfg_.enable_fp8_wmma_moe;
             moe.use_wmma_fp8  = !batch_exact_rows && cfg_.enable_fp8_wmma_moe;
-            kernels_.launch_moe(stream_, moe);
+            dispatch_moe(ve.layer_idx, moe);
         }
 
         // Step 6: `mlp_sconv` + residual update + next-visit AttnResMix (+ fused v05->v06 prelude save!)
@@ -3367,7 +3825,7 @@ Status InklingGraph::emit_batched_decode_graph_body(uint32_t B,
         lm.scratch_deq = scratch_deq_;
         lm.num_rows    = B;
         lm.exact_rows  = batch_exact_rows;
-        kernels_.launch_lm_head_full(stream_, lm);
+        dispatch_lm_head(lm);
         if (out_trace) ++out_trace->full_lm_head_calls;
 
         const uint32_t ign_bits = first_ignore_eos ? ((B >= 32u) ? ~0u : ((1u << B) - 1u)) : 0u;
@@ -3631,7 +4089,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                 ip.is_full_layer   = lw.is_full_layer;
                 ip.split_sensitive = lw.split_sensitive;
                 ip.exact_rows      = batch_exact_rows;
-                kernels_.launch_in_proj(stream_, ip);
+                dispatch_in_proj(ve.layer_idx, ip);
             } else if (ve.is_loop_restart) {
                 if (use_batched_ops) {
                     VisitPrepInProjDispatch vp{};
@@ -3673,7 +4131,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                     vp.num_blocks  = ve.num_blocks_entering;
                     vp.is_layer0   = false;
                     vp.looped_pass = true;
-                    kernels_.launch_visit_prep_inproj(stream_, vp);
+                    dispatch_visit_prep_inproj(ve.layer_idx, vp);
                 } else {
                     for (uint32_t b = 0; b < B; ++b) {
                         const DeviceView blocks_b  = batch_blocks_buf_.slice(static_cast<uint64_t>(b) * slot_blk_b, slot_blk_b);
@@ -3720,7 +4178,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                         vp.num_blocks  = ve.num_blocks_entering;
                         vp.is_layer0   = false;
                         vp.looped_pass = true;
-                        kernels_.launch_visit_prep_inproj(stream_, vp);
+                        dispatch_visit_prep_inproj(ve.layer_idx, vp);
                     }
                 }
             } else {
@@ -3746,7 +4204,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                 ip.is_full_layer   = lw.is_full_layer;
                 ip.split_sensitive = lw.split_sensitive;
                 ip.exact_rows      = batch_exact_rows;
-                kernels_.launch_in_proj(stream_, ip);
+                dispatch_in_proj(ve.layer_idx, ip);
             }
 
             // Step 2: Attention Decode (host-descriptor `grid.z = B`)
@@ -3806,7 +4264,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                 wo.num_rows    = B;
                 wo.fuse_gate   = false;
                 wo.exact_rows  = batch_exact_rows;
-                kernels_.launch_wo_proj(stream_, wo);
+                dispatch_wo_proj(ve.layer_idx, wo);
             }
 
             // Step 4: `attn_sconv` + ONE batched MLP AttnResMix + LoopBlend + Top-8 Router (+ UnionTable!)
@@ -3902,7 +4360,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
             // Step 5: Batched MoE across all B slots:
             //   - Non-EXL3 or `strict_rows_exact`: reuses router's Option-A `UnionTable` (saves 48 union-build launches/step!)
             //   - EXL3 B >= 8 (!strict_rows_exact): `launch_moe` (`exact_rows=false`) unlocking BM=16 FP16 WMMA MoE!
-            if (use_batched_ops && use_simt_union_layer) {
+            if (!weights_.is_fitq() && use_batched_ops && use_simt_union_layer) {
                 MoeFusedTailDispatch mf{};
                 mf.mlp_in      = scratch_mlp_in_;
                 mf.expert_ids  = scratch_expert_ids_;
@@ -3931,7 +4389,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                 moe.exact_rows    = batch_exact_rows;
                 moe.use_wmma_bf16 = !batch_exact_rows && !cfg_.enable_fp8_wmma_moe;
                 moe.use_wmma_fp8  = !batch_exact_rows && cfg_.enable_fp8_wmma_moe;
-                kernels_.launch_moe(stream_, moe);
+                dispatch_moe(ve.layer_idx, moe);
             }
 
             // Step 6: `mlp_sconv` + residual update + ONE batched next-visit AttnResMix + LoopBlend!
@@ -4120,7 +4578,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
             lm.scratch_deq = scratch_deq_;
             lm.num_rows    = B;
             lm.exact_rows  = batch_exact_rows;
-            kernels_.launch_lm_head_full(stream_, lm);
+            dispatch_lm_head(lm);
             if (out_trace) ++out_trace->full_lm_head_calls;
         }
 
@@ -4967,7 +5425,7 @@ Status InklingGraph::run_dflash_step(SequenceKVState& slot,
             lm.scratch_deq = scratch_deq_;
             lm.num_rows    = R;
             lm.exact_rows  = true;
-            kernels_.launch_lm_head_full(stream_, lm);
+            dispatch_lm_head(lm);
             if (out_trace) ++out_trace->full_lm_head_calls;
         }
 
@@ -5679,7 +6137,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
                 fill_verify_in_proj(ip);
                 ip.x_k = scratch_x_q_;
                 ip.x_v = scratch_x_q_;
-                kernels_.launch_in_proj(stream_, ip);
+                dispatch_in_proj(ve.layer_idx, ip);
             } else if (ve.is_loop_restart) {
                 VisitPrepInProjDispatch vp{};
                 vp.blocks   = blocks_buf_;
@@ -5700,11 +6158,11 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
                 vp.num_blocks  = ve.num_blocks_entering;
                 vp.is_layer0   = false;
                 vp.looped_pass = true;
-                kernels_.launch_visit_prep_inproj(stream_, vp);
+                dispatch_visit_prep_inproj(ve.layer_idx, vp);
             } else {
                 InProjDispatch ip{};
                 fill_verify_in_proj(ip);
-                kernels_.launch_in_proj(stream_, ip);
+                dispatch_in_proj(ve.layer_idx, ip);
             }
 
             // Multi-row batched causal decode/verify attention (`rows_per_slot = R_s, open_verify = use_open`)!
@@ -5789,7 +6247,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
                 wo.num_rows    = total_R;
                 wo.fuse_gate   = false;
                 wo.exact_rows  = batch_verify_exact;
-                kernels_.launch_wo_proj(stream_, wo);
+                dispatch_wo_proj(ve.layer_idx, wo);
             }
 
             // Multi-row batched causal `attn_sconv` (`rows_per_slot = R_s, open_verify = use_open`)!
@@ -5852,7 +6310,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
             }
 
             // Batched MoE across all `total_R = B * R_s` rows (grouped WMMA MoE at R >= 17!).
-            if (use_simt_union) {
+            if (!weights_.is_fitq() && use_simt_union) {
                 MoeFusedTailDispatch mf{};
                 mf.mlp_in      = scratch_mlp_in_;
                 mf.expert_ids  = scratch_expert_ids_;
@@ -5881,7 +6339,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
                 moe.exact_rows    = batch_verify_exact;
                 moe.use_wmma_bf16 = !batch_verify_exact && !cfg_.enable_fp8_wmma_moe;
                 moe.use_wmma_fp8  = !batch_verify_exact && cfg_.enable_fp8_wmma_moe;
-                kernels_.launch_moe(stream_, moe);
+                dispatch_moe(ve.layer_idx, moe);
             }
 
             // Multi-row batched `mlp_sconv` + residual update + next-visit AttnResMix!
@@ -6024,7 +6482,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
             lm.scratch_deq = scratch_deq_;
             lm.num_rows    = total_R;
             lm.exact_rows  = batch_verify_exact;
-            kernels_.launch_lm_head_full(stream_, lm);
+            dispatch_lm_head(lm);
             if (out_trace) ++out_trace->full_lm_head_calls;
         }
 
@@ -6343,7 +6801,7 @@ Status InklingGraph::eval_prompt_logprobs(SequenceKVState& slot,
             lm.scratch_deq = scratch_deq_;
             lm.num_rows    = sub;
             lm.exact_rows  = (sub <= 16u);
-            kernels_.launch_lm_head_full(stream_, lm);
+            dispatch_lm_head(lm);
 
             // 2. Upload actual target token IDs `prompt_tokens[row_start + 1 + r]`
             auto* p_targets = pinned_plp_prompt_.view().as<int32_t>();
