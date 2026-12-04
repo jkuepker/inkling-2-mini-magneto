@@ -182,7 +182,9 @@ struct FitqLayerWeights {
 };
 
 struct FitqGlobalWeights {
-    FitqDenseMatrixView unembed;  // [200058, 2304] plain8 (rot_in=256, rot_out=1)
+    FitqDenseMatrixView unembed;           // [unembed.rows, 2304] plain8 (full V or EP=2 vocab slice)
+    uint32_t            unembed_row_start = 0u;
+    uint32_t            unembed_full_rows = 0u;
 };
 
 struct WeightLoadOptions {
@@ -193,6 +195,9 @@ struct WeightLoadOptions {
     bool     skip_unused_mtp             = true;  // Skip uploading `mtp.*` DSpark tensors (~476-620 MiB VRAM saved)
     bool     unpack_ctrl_bf16            = true;  // Unpack 144 P12 loop controllers -> BF16 (~54 MiB VRAM)
     uint64_t staging_bytes               = 64ULL << 20; // Reusable pinned staging buffer cap (default 64 MiB)
+    uint32_t ep_rank                     = 0u;    // Expert-Parallel rank (0 .. ep_world-1)
+    uint32_t ep_world                    = 1u;    // 1 = full single-GPU; 2 = EP=2 MoE + Vocab-Parallel unembed
+    bool     ep_peer_only                = false; // True on GPU 1: load ONLY local experts + unembed slice
 };
 
 // Bit-exact lossless CPU decoder for `QuantKind::P12_Lossless` (Plane A/B + aux escape table)
@@ -230,6 +235,8 @@ public:
     std::string_view                 json_metadata() const noexcept { return json_meta_; }
 
     bool     is_fitq() const noexcept { return is_fitq_; }
+    uint32_t ep_rank() const noexcept { return ep_rank_; }
+    uint32_t ep_world() const noexcept { return ep_world_; }
     const FitqGlobalWeights&             fitq_globals() const noexcept { return fitq_globals_; }
     const std::vector<FitqLayerWeights>& fitq_layers() const noexcept { return fitq_layers_; }
 
@@ -237,7 +244,9 @@ public:
     // in ~1.2 ms on GPU so QAT `DFlash2Drafter` binds unmodified with FITQ target models.
     Status build_fitq_dflash_fp8_head(HipDevice& device,
                                       HipStream& stream,
-                                      QuantWeightView* out) const;
+                                      QuantWeightView* out,
+                                      const DynamoWeightsVram* ep_peer_weights = nullptr,
+                                      HipDevice* ep_peer_device = nullptr) const;
 
     bool     has_ctrl_bf16() const noexcept { return has_ctrl_bf16_; }
     uint64_t vram_bytes_allocated() const noexcept { return vram_bytes_allocated_; }
@@ -270,6 +279,8 @@ private:
     mutable DeviceBuffer      dflash_fp8_scale_buf_;
 
     bool     is_fitq_              = false;
+    uint32_t ep_rank_              = 0u;
+    uint32_t ep_world_             = 1u;
     bool     has_ctrl_bf16_        = false;
     uint64_t vram_bytes_allocated_ = 0;
     uint64_t skipped_mtp_bytes_    = 0;

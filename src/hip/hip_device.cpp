@@ -126,6 +126,28 @@ public:
         return hip_detail::hip_status(hipSetDevice(caps_.device_id), "hipSetDevice");
     }
 
+    Status enable_peer_access(int32_t peer_device_id) override {
+        if (peer_device_id == caps_.device_id) return Status::Ok();
+        hip_detail::ScopedHipDevice dev_guard(caps_.device_id);
+        int can = 0;
+        hipError_t err = hipDeviceCanAccessPeer(&can, caps_.device_id, peer_device_id);
+        if (err != hipSuccess) {
+            return hip_detail::hip_status(err, "hipDeviceCanAccessPeer");
+        }
+        if (can == 0) {
+            return Status::Err(ErrorCode::Unsupported,
+                               "HipDevice::enable_peer_access: P2P not supported between dev " +
+                                   std::to_string(caps_.device_id) + " and dev " +
+                                   std::to_string(peer_device_id));
+        }
+        err = hipDeviceEnablePeerAccess(peer_device_id, 0);
+        if (err == hipErrorPeerAccessAlreadyEnabled) {
+            (void)hipGetLastError();
+            return Status::Ok();
+        }
+        return hip_detail::hip_status(err, "hipDeviceEnablePeerAccess");
+    }
+
     Status alloc_device(uint64_t bytes, DeviceBuffer* out) override {
         if (out == nullptr) {
             return Status::Err(ErrorCode::InvalidArgument, "HipDevice::alloc_device: out is null");

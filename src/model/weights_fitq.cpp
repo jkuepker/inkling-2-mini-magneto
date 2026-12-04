@@ -291,11 +291,12 @@ struct DensePlan {
     FitqVramAllocator::Handle sign_in;
     FitqVramAllocator::Handle out_signs;
     std::vector<const FitqTensorRecord*> sources; // 1 for single matrix, >1 for row-stacked Plain8
-    uint32_t rows    = 0;
-    uint32_t cols    = 0;
-    uint32_t rot_in  = 1;
-    uint32_t rot_out = 1;
-    float    unit    = 1.0f;
+    uint32_t row_start = 0;
+    uint32_t rows      = 0;
+    uint32_t cols      = 0;
+    uint32_t rot_in    = 1;
+    uint32_t rot_out   = 1;
+    float    unit      = 1.0f;
     FitqStorageKind kind = FitqStorageKind::Plain8;
     FitqCodeType    code = FitqCodeType::T3;
 };
@@ -322,18 +323,21 @@ struct MoePlan {
 DensePlan plan_dense_single(FitqVramAllocator& alloc,
                             const FitqFile& ff,
                             const FitqTensorRecord& rec,
-                            uint32_t trim_rows = 0u) {
+                            uint32_t trim_rows = 0u,
+                            uint32_t row_start = 0u) {
     DensePlan dp{};
-    dp.sources = {&rec};
-    dp.kind    = rec.kind;
-    dp.code    = (rec.kind == FitqStorageKind::Packed) ? rec.code : FitqCodeType::T3;
-    dp.rows    = (trim_rows > 0u) ? trim_rows : static_cast<uint32_t>(rec.shape[0]);
-    dp.cols    = static_cast<uint32_t>(rec.shape[1]);
-    dp.rot_in  = rec.rot_in;
-    dp.rot_out = rec.rot_out;
-    dp.unit    = (rec.kind == FitqStorageKind::Packed) ? rec.unit : 1.0f;
+    dp.sources   = {&rec};
+    dp.kind      = rec.kind;
+    dp.code      = (rec.kind == FitqStorageKind::Packed) ? rec.code : FitqCodeType::T3;
+    dp.row_start = row_start;
+    dp.rows      = (trim_rows > 0u) ? trim_rows : (static_cast<uint32_t>(rec.shape[0]) - row_start);
+    dp.cols      = static_cast<uint32_t>(rec.shape[1]);
+    dp.rot_in    = rec.rot_in;
+    dp.rot_out   = rec.rot_out;
+    dp.unit      = (rec.kind == FitqStorageKind::Packed) ? rec.unit : 1.0f;
 
-    const uint64_t p_bytes = (trim_rows > 0u && rec.kind == FitqStorageKind::Plain8)
+    const bool sliced_p8 = ((trim_rows > 0u || row_start > 0u) && rec.kind == FitqStorageKind::Plain8);
+    const uint64_t p_bytes = sliced_p8
                                  ? (static_cast<uint64_t>(dp.rows) * dp.cols)
                                  : dense_payload_bytes(rec);
     const uint64_t sr_bytes = static_cast<uint64_t>(dp.rows) * sizeof(uint16_t);
@@ -404,11 +408,15 @@ Status upload_dense_plan(const FitqFile& ff,
         const FitqTensorRecord& rec = *dp.sources[0];
         const char* pkey = (rec.kind == FitqStorageKind::Plain8) ? "u8" : "streams";
         const auto& pspan = require_part(rec, pkey);
-        Status st = up.upload_file_span(pspan.offset, dp.payload.size, out->payload);
+        const uint64_t p_rel_off = (rec.kind == FitqStorageKind::Plain8)
+                                       ? (static_cast<uint64_t>(dp.row_start) * dp.cols)
+                                       : 0ULL;
+        Status st = up.upload_file_span(pspan.offset + p_rel_off, dp.payload.size, out->payload);
         if (!st.ok()) return st;
 
         const auto& srspan = require_part(rec, "s_row");
-        st = up.upload_file_span(srspan.offset, dp.s_row.size, out->s_row);
+        const uint64_t sr_rel_off = static_cast<uint64_t>(dp.row_start) * sizeof(uint16_t);
+        st = up.upload_file_span(srspan.offset + sr_rel_off, dp.s_row.size, out->s_row);
         if (!st.ok()) return st;
 
         if (dp.sign_in.size > 0ULL) {
@@ -461,16 +469,27 @@ MoePlan plan_moe_group(FitqVramAllocator& alloc,
                        uint32_t num_experts,
                        uint32_t expected_rows,
                        uint32_t expected_cols,
-                       bool shared_sign_in) {
+                       bool shared_sign_in,
+                       uint32_t ep_lo = 0u,
+                       uint32_t ep_hi = 0u) {
     MoePlan mp{};
-    mp.experts.resize(num_experts);
+    mp.experts.resize(num_experts, nullptr);
     mp.host_descs.resize(num_experts);
     mp.rows_per_expert = expected_rows;
     mp.cols_per_expert = expected_cols;
     mp.shared_sign_in  = shared_sign_in;
+    const uint32_t hi  = (ep_hi == 0u || ep_hi > num_experts) ? num_experts : ep_hi;
 
     uint64_t slab_u32 = 0ULL;
+    bool first_local  = true;
     for (uint32_t e = 0u; e < num_experts; ++e) {
+        if (e < ep_lo || e >= hi) {
+            mp.experts[e]                       = nullptr;
+            mp.host_descs[e].payload_offset_u32 = 0u;
+            mp.host_descs[e].unit               = 0.0f;
+            mp.host_descs[e].code_type          = 255u; // Non-local EP shard: skipped in 1 inst by all kernels!
+            continue;
+        }
         const std::string name = "model.llm.layers." + std::to_string(layer) +
                                  ".mlp.experts." + std::to_string(e) + "." + suffix;
         const FitqTensorRecord& rec = ff.require_tensor(name, true);
@@ -484,9 +503,10 @@ MoePlan plan_moe_group(FitqVramAllocator& alloc,
         if (ct >= kFitqNumCodeTypes) {
             throw std::runtime_error("FITQ MoE expert unsupported code type: " + name);
         }
-        if (e == 0u) {
+        if (first_local) {
             mp.rot_in  = rec.rot_in;
             mp.rot_out = rec.rot_out;
+            first_local = false;
         } else if (rec.rot_in != mp.rot_in || rec.rot_out != mp.rot_out) {
             throw std::runtime_error("FITQ MoE expert rotation mismatch across experts: " + name);
         }
@@ -563,7 +583,9 @@ Status upload_moe_plan(const FitqFile& ff,
     std::vector<uint32_t> host_sign_in(
         mp.rot_in > 1u ? (static_cast<size_t>(mp.shared_sign_in ? 1u : E) * si_words) : 0u, 0u);
 
+    bool loaded_shared_si = false;
     for (uint32_t e = 0u; e < E; ++e) {
+        if (mp.experts[e] == nullptr) continue;
         const FitqTensorRecord& rec = *mp.experts[e];
         const auto& sp = require_part(rec, "streams");
         const uint64_t dst_off = mp.host_descs[e].payload_offset_u32 * sizeof(uint32_t);
@@ -586,7 +608,7 @@ Status upload_moe_plan(const FitqFile& ff,
                 return Status::Err(ErrorCode::IoError, "FITQ MoE out_signs pread failed: " + rec.name);
             }
         }
-        if (mp.rot_in > 1u && rec.has_sign_in && (!mp.shared_sign_in || e == 0u)) {
+        if (mp.rot_in > 1u && rec.has_sign_in && (!mp.shared_sign_in || !loaded_shared_si)) {
             const auto& sip = require_signs_part(ff, rec.sign_in);
             const size_t dst_idx = mp.shared_sign_in ? 0u : (static_cast<size_t>(e) * si_words);
             if (!read_exact_pread_fitq(up.fd(),
@@ -595,6 +617,7 @@ Status upload_moe_plan(const FitqFile& ff,
                                        up.payload_base() + sip.offset)) {
                 return Status::Err(ErrorCode::IoError, "FITQ MoE sign_in pread failed: " + rec.sign_in);
             }
+            if (mp.shared_sign_in) loaded_shared_si = true;
         }
     }
 
@@ -630,7 +653,10 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
         FitqFile ff = FitqFile::open(path, fopts);
 
         auto w = std::make_unique<DynamoWeightsVram>();
-        w->is_fitq_ = true;
+        w->is_fitq_  = true;
+        w->ep_world_ = (opts.ep_world >= 2u) ? 2u : 1u;
+        w->ep_rank_  = (opts.ep_rank < w->ep_world_) ? opts.ep_rank : 0u;
+        const bool peer_only = (w->ep_world_ == 2u && opts.ep_peer_only);
 
         // Populate synthetic valid DynamoHeader so ModelConfig / build fingerprint / ServerInfo work natively.
         std::memcpy(w->header_.magic, kDynamoMagic, sizeof(kDynamoMagic));
@@ -659,6 +685,15 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
         const uint32_t I         = d.intermediate_size;// 1152
         const uint32_t core_len  = d.core_end - d.core_start;
         const float    inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
+        const uint32_t ep_lo = (w->ep_world_ == 2u) ? (w->ep_rank_ * (E / 2u)) : 0u;
+        const uint32_t ep_hi = (w->ep_world_ == 2u) ? ((w->ep_rank_ + 1u) * (E / 2u)) : E;
+        const uint32_t v0_split = ((V_real / 2u) + 127u) & ~127u; // 100096 = 782 * 128 (exact BN=128 multiple)
+        const uint32_t u_row_start = (w->ep_world_ == 2u && w->ep_rank_ == 1u) ? v0_split : 0u;
+        const uint32_t u_row_count = (w->ep_world_ == 2u)
+                                         ? ((w->ep_rank_ == 0u) ? v0_split : (V_real - v0_split))
+                                         : V_real;
+        w->fitq_globals_.unembed_row_start = u_row_start;
+        w->fitq_globals_.unembed_full_rows = V_real;
 
         // 1. Validate mandatory tensors & build complete VRAM allocation plan.
         FitqVramAllocator alloc;
@@ -680,25 +715,30 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
             return Status::Err(ErrorCode::FormatError, "FITQ: unexpected model.llm.unembed.weight shape/kind");
         }
 
-        const auto h_embed      = alloc.reserve(static_cast<uint64_t>(V_real) * D * sizeof(uint16_t));
-        const auto h_embed_norm = alloc.reserve(require_part(r_embed_norm, "data").nbytes);
-        const auto h_norm       = alloc.reserve(require_part(r_norm, "data").nbytes);
-        const auto h_out_q      = alloc.reserve(require_part(r_out_q, "data").nbytes);
-        const auto h_loop_msgs  = alloc.reserve(static_cast<uint64_t>(core_len) * 4ULL * D * sizeof(float));
-
-        const DensePlan dp_unembed = plan_dense_single(alloc, ff, r_unembed, V_real);
-
-        std::vector<const FitqTensorRecord*> r_attn_q(d.num_layers - 1u);
-        std::vector<FitqVramAllocator::Handle> h_attn_q(d.num_layers - 1u);
-        for (uint32_t i = 0u; i + 1u < d.num_layers; ++i) {
-            r_attn_q[i] = &ff.require_tensor("model.llm.attn_res.attn_queries." + std::to_string(i), true);
-            h_attn_q[i] = alloc.reserve(require_part(*r_attn_q[i], "data").nbytes);
+        FitqVramAllocator::Handle h_embed{}, h_embed_norm{}, h_norm{}, h_out_q{}, h_loop_msgs{};
+        if (!peer_only) {
+            h_embed      = alloc.reserve(static_cast<uint64_t>(V_real) * D * sizeof(uint16_t));
+            h_embed_norm = alloc.reserve(require_part(r_embed_norm, "data").nbytes);
+            h_norm       = alloc.reserve(require_part(r_norm, "data").nbytes);
+            h_out_q      = alloc.reserve(require_part(r_out_q, "data").nbytes);
+            h_loop_msgs  = alloc.reserve(static_cast<uint64_t>(core_len) * 4ULL * D * sizeof(float));
         }
-        std::vector<const FitqTensorRecord*> r_mlp_q(d.num_layers);
+
+        const DensePlan dp_unembed = plan_dense_single(alloc, ff, r_unembed, u_row_count, u_row_start);
+
+        std::vector<const FitqTensorRecord*> r_attn_q(d.num_layers - 1u, nullptr);
+        std::vector<FitqVramAllocator::Handle> h_attn_q(d.num_layers - 1u);
+        std::vector<const FitqTensorRecord*> r_mlp_q(d.num_layers, nullptr);
         std::vector<FitqVramAllocator::Handle> h_mlp_q(d.num_layers);
-        for (uint32_t i = 0u; i < d.num_layers; ++i) {
-            r_mlp_q[i] = &ff.require_tensor("model.llm.attn_res.mlp_queries." + std::to_string(i), true);
-            h_mlp_q[i] = alloc.reserve(require_part(*r_mlp_q[i], "data").nbytes);
+        if (!peer_only) {
+            for (uint32_t i = 0u; i + 1u < d.num_layers; ++i) {
+                r_attn_q[i] = &ff.require_tensor("model.llm.attn_res.attn_queries." + std::to_string(i), true);
+                h_attn_q[i] = alloc.reserve(require_part(*r_attn_q[i], "data").nbytes);
+            }
+            for (uint32_t i = 0u; i < d.num_layers; ++i) {
+                r_mlp_q[i] = &ff.require_tensor("model.llm.attn_res.mlp_queries." + std::to_string(i), true);
+                h_mlp_q[i] = alloc.reserve(require_part(*r_mlp_q[i], "data").nbytes);
+            }
         }
 
         struct LayerPlan {
@@ -724,69 +764,71 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
             lp.is_full = (((d.local_layer_mask >> l) & 1u) == 0u);
             lp.is_core = (l >= d.core_start && l < d.core_end);
 
-            const std::string p = "model.llm.layers." + std::to_string(l) + ".";
-            const FitqTensorRecord& r_wq   = ff.require_tensor(p + "attn.wq_du.weight", true);
-            const FitqTensorRecord& r_gate = ff.require_tensor(p + "attn.gate_attn.weight", true);
-            const FitqTensorRecord& r_wk   = ff.require_tensor(p + "attn.wk_dv.weight", true);
-            const FitqTensorRecord& r_wv   = ff.require_tensor(p + "attn.wv_dv.weight", true);
-            const FitqTensorRecord& r_wr   = ff.require_tensor(p + "attn.wr_du.weight", true);
-            const FitqTensorRecord& r_wo   = ff.require_tensor(p + "attn.wo_ud.weight", true);
+            if (!peer_only) {
+                const std::string p = "model.llm.layers." + std::to_string(l) + ".";
+                const FitqTensorRecord& r_wq   = ff.require_tensor(p + "attn.wq_du.weight", true);
+                const FitqTensorRecord& r_gate = ff.require_tensor(p + "attn.gate_attn.weight", true);
+                const FitqTensorRecord& r_wk   = ff.require_tensor(p + "attn.wk_dv.weight", true);
+                const FitqTensorRecord& r_wv   = ff.require_tensor(p + "attn.wv_dv.weight", true);
+                const FitqTensorRecord& r_wr   = ff.require_tensor(p + "attn.wr_du.weight", true);
+                const FitqTensorRecord& r_wo   = ff.require_tensor(p + "attn.wo_ud.weight", true);
 
-            const std::vector<const FitqTensorRecord*> stack5 = {&r_wq, &r_gate, &r_wk, &r_wv, &r_wr};
-            if (!lp.is_full && !lp.is_core && can_stack_dense(stack5)) {
-                lp.has_stacked5 = true;
-                lp.in_proj5     = plan_dense_stacked(alloc, ff, stack5);
-            } else {
-                lp.has_stacked5 = false;
-                lp.wq_du        = plan_dense_single(alloc, ff, r_wq);
-                lp.wk_dv        = plan_dense_single(alloc, ff, r_wk);
-                lp.wv_dv        = plan_dense_single(alloc, ff, r_wv);
-                const std::vector<const FitqTensorRecord*> stack2 = {&r_gate, &r_wr};
-                if (!can_stack_dense(stack2)) {
-                    return Status::Err(ErrorCode::FormatError,
-                                       "FITQ: gate_attn and wr_du must share plain8 sign_in on layer " + std::to_string(l));
+                const std::vector<const FitqTensorRecord*> stack5 = {&r_wq, &r_gate, &r_wk, &r_wv, &r_wr};
+                if (!lp.is_full && !lp.is_core && can_stack_dense(stack5)) {
+                    lp.has_stacked5 = true;
+                    lp.in_proj5     = plan_dense_stacked(alloc, ff, stack5);
+                } else {
+                    lp.has_stacked5 = false;
+                    lp.wq_du        = plan_dense_single(alloc, ff, r_wq);
+                    lp.wk_dv        = plan_dense_single(alloc, ff, r_wk);
+                    lp.wv_dv        = plan_dense_single(alloc, ff, r_wv);
+                    const std::vector<const FitqTensorRecord*> stack2 = {&r_gate, &r_wr};
+                    if (!can_stack_dense(stack2)) {
+                        return Status::Err(ErrorCode::FormatError,
+                                           "FITQ: gate_attn and wr_du must share plain8 sign_in on layer " + std::to_string(l));
+                    }
+                    lp.gate_r = plan_dense_stacked(alloc, ff, stack2);
                 }
-                lp.gate_r = plan_dense_stacked(alloc, ff, stack2);
-            }
-            lp.wo_ud = plan_dense_single(alloc, ff, r_wo);
+                lp.wo_ud = plan_dense_single(alloc, ff, r_wo);
 
-            lp.sink_proj   = alloc.reserve(require_part(ff.require_tensor(p + "attn.attn_sink_proj.weight", true), "data").nbytes);
-            lp.q_l2_clip   = alloc.reserve(require_part(ff.require_tensor(p + "attn.q_l2_clip.scale", true), "data").nbytes);
-            lp.rel_l2_clip = alloc.reserve(require_part(ff.require_tensor(p + "attn.rel_l2_clip.scale", true), "data").nbytes);
-            lp.rel_proj_t  = alloc.reserve(static_cast<uint64_t>(1024u) * 16u * sizeof(uint16_t));
+                lp.sink_proj   = alloc.reserve(require_part(ff.require_tensor(p + "attn.attn_sink_proj.weight", true), "data").nbytes);
+                lp.q_l2_clip   = alloc.reserve(require_part(ff.require_tensor(p + "attn.q_l2_clip.scale", true), "data").nbytes);
+                lp.rel_l2_clip = alloc.reserve(require_part(ff.require_tensor(p + "attn.rel_l2_clip.scale", true), "data").nbytes);
+                lp.rel_proj_t  = alloc.reserve(static_cast<uint64_t>(1024u) * 16u * sizeof(uint16_t));
 
-            if (lp.is_full) {
-                lp.q_norm  = alloc.reserve(require_part(ff.require_tensor(p + "q_input_norm.weight", true), "data").nbytes);
-                lp.k_norm  = alloc.reserve(require_part(ff.require_tensor(p + "k_input_norm.weight", true), "data").nbytes);
-                lp.v_norm  = alloc.reserve(require_part(ff.require_tensor(p + "v_input_norm.weight", true), "data").nbytes);
-                lp.k_sconv = alloc.reserve(require_part(ff.require_tensor(p + "attn.k_sconv.static_w", true), "data").nbytes);
-                lp.v_sconv = alloc.reserve(require_part(ff.require_tensor(p + "attn.v_sconv.static_w", true), "data").nbytes);
-                const uint64_t kt_b = require_part(ff.require_tensor(p + "attn.k_sconv.weight_proj", true), "data").nbytes;
-                const uint64_t vt_b = require_part(ff.require_tensor(p + "attn.v_sconv.weight_proj", true), "data").nbytes;
-                lp.kv_taps = alloc.reserve(kt_b + vt_b);
-            } else {
-                lp.attn_norm = alloc.reserve(require_part(ff.require_tensor(p + "attn_norm.weight", true), "data").nbytes);
-                lp.k_sconv   = alloc.reserve(static_cast<uint64_t>(4u) * 1024u * sizeof(uint16_t));
-                lp.v_sconv   = alloc.reserve(static_cast<uint64_t>(4u) * 1024u * sizeof(uint16_t));
-            }
-            lp.attn_sconv = alloc.reserve(static_cast<uint64_t>(4u) * D * sizeof(uint16_t));
-            lp.mlp_sconv  = alloc.reserve(static_cast<uint64_t>(4u) * D * sizeof(uint16_t));
-            lp.mlp_norm   = alloc.reserve(require_part(ff.require_tensor(p + "mlp_norm.weight", true), "data").nbytes);
-
-            if (lp.is_core) {
-                for (int c = 0; c < 4; ++c) {
-                    const std::string cp = p + "controllers." + kCtrlNames[c] + ".";
-                    lp.ctrl_down[c]   = alloc.reserve(require_part(ff.require_tensor(cp + "down_weight", true), "data").nbytes);
-                    lp.ctrl_gain[c]   = alloc.reserve(require_part(ff.require_tensor(cp + "gain_weight", true), "data").nbytes);
-                    lp.ctrl_forget[c] = alloc.reserve(require_part(ff.require_tensor(cp + "forget_weight", true), "data").nbytes);
+                if (lp.is_full) {
+                    lp.q_norm  = alloc.reserve(require_part(ff.require_tensor(p + "q_input_norm.weight", true), "data").nbytes);
+                    lp.k_norm  = alloc.reserve(require_part(ff.require_tensor(p + "k_input_norm.weight", true), "data").nbytes);
+                    lp.v_norm  = alloc.reserve(require_part(ff.require_tensor(p + "v_input_norm.weight", true), "data").nbytes);
+                    lp.k_sconv = alloc.reserve(require_part(ff.require_tensor(p + "attn.k_sconv.static_w", true), "data").nbytes);
+                    lp.v_sconv = alloc.reserve(require_part(ff.require_tensor(p + "attn.v_sconv.static_w", true), "data").nbytes);
+                    const uint64_t kt_b = require_part(ff.require_tensor(p + "attn.k_sconv.weight_proj", true), "data").nbytes;
+                    const uint64_t vt_b = require_part(ff.require_tensor(p + "attn.v_sconv.weight_proj", true), "data").nbytes;
+                    lp.kv_taps = alloc.reserve(kt_b + vt_b);
+                } else {
+                    lp.attn_norm = alloc.reserve(require_part(ff.require_tensor(p + "attn_norm.weight", true), "data").nbytes);
+                    lp.k_sconv   = alloc.reserve(static_cast<uint64_t>(4u) * 1024u * sizeof(uint16_t));
+                    lp.v_sconv   = alloc.reserve(static_cast<uint64_t>(4u) * 1024u * sizeof(uint16_t));
                 }
+                lp.attn_sconv = alloc.reserve(static_cast<uint64_t>(4u) * D * sizeof(uint16_t));
+                lp.mlp_sconv  = alloc.reserve(static_cast<uint64_t>(4u) * D * sizeof(uint16_t));
+                lp.mlp_norm   = alloc.reserve(require_part(ff.require_tensor(p + "mlp_norm.weight", true), "data").nbytes);
+
+                if (lp.is_core) {
+                    for (int c = 0; c < 4; ++c) {
+                        const std::string cp = p + "controllers." + kCtrlNames[c] + ".";
+                        lp.ctrl_down[c]   = alloc.reserve(require_part(ff.require_tensor(cp + "down_weight", true), "data").nbytes);
+                        lp.ctrl_gain[c]   = alloc.reserve(require_part(ff.require_tensor(cp + "gain_weight", true), "data").nbytes);
+                        lp.ctrl_forget[c] = alloc.reserve(require_part(ff.require_tensor(cp + "forget_weight", true), "data").nbytes);
+                    }
+                }
+
+                lp.router_w    = alloc.reserve(require_part(ff.require_tensor(p + "mlp.gate.weight", true), "data").nbytes);
+                lp.router_bias = alloc.reserve(require_part(ff.require_tensor(p + "mlp.gate.bias", true), "data").nbytes);
             }
 
-            lp.router_w    = alloc.reserve(require_part(ff.require_tensor(p + "mlp.gate.weight", true), "data").nbytes);
-            lp.router_bias = alloc.reserve(require_part(ff.require_tensor(p + "mlp.gate.bias", true), "data").nbytes);
-
-            lp.w13 = plan_moe_group(alloc, ff, l, "gate_up", E, 2u * I, D, /*shared_sign_in=*/true);
-            lp.w2  = plan_moe_group(alloc, ff, l, "down",    E, D,      I, /*shared_sign_in=*/false);
+            lp.w13 = plan_moe_group(alloc, ff, l, "gate_up", E, 2u * I, D, /*shared_sign_in=*/true, ep_lo, ep_hi);
+            lp.w2  = plan_moe_group(alloc, ff, l, "down",    E, D,      I, /*shared_sign_in=*/false, ep_lo, ep_hi);
         }
 
         w->layers_.resize(d.num_layers);
@@ -839,7 +881,7 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
         };
 
         // 3. Stream & decode `embed.weight` (`int8row` -> BF16 [200058, 2304]) in bounded row chunks.
-        {
+        if (!peer_only) {
             w->globals_.embed = FitqVramAllocator::resolve(w->slab_buffers_, h_embed);
             const auto& u8_span = require_part(r_embed, "u8");
             const auto& sc_span = require_part(r_embed, "scale");
@@ -883,59 +925,61 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
         }
 
         // 4. Global exact tensors + pre-scaled AttnRes & cross-pass queries + `unembed`
-        st = upload_exact_raw(r_embed_norm, h_embed_norm, &w->globals_.embed_norm);
-        if (!st.ok()) return st;
-        st = upload_exact_raw(r_norm, h_norm, &w->globals_.norm);
-        if (!st.ok()) return st;
+        if (!peer_only) {
+            st = upload_exact_raw(r_embed_norm, h_embed_norm, &w->globals_.embed_norm);
+            if (!st.ok()) return st;
+            st = upload_exact_raw(r_norm, h_norm, &w->globals_.norm);
+            if (!st.ok()) return st;
 
-        {
-            const auto scaled = scale_f32_host(ff.read_part_bytes(r_out_q, "data"), inv_sqrt_d);
-            w->globals_.output_query = FitqVramAllocator::resolve(w->slab_buffers_, h_out_q);
-            st = up.upload_host(scaled.data(), scaled.size() * sizeof(float), w->globals_.output_query);
-            if (!st.ok()) return st;
-        }
-        w->globals_.attn_queries.resize(d.num_layers - 1u);
-        for (uint32_t i = 0u; i + 1u < d.num_layers; ++i) {
-            const auto scaled = scale_f32_host(ff.read_part_bytes(*r_attn_q[i], "data"), inv_sqrt_d);
-            w->globals_.attn_queries[i] = FitqVramAllocator::resolve(w->slab_buffers_, h_attn_q[i]);
-            st = up.upload_host(scaled.data(), scaled.size() * sizeof(float), w->globals_.attn_queries[i]);
-            if (!st.ok()) return st;
-        }
-        w->globals_.mlp_queries.resize(d.num_layers);
-        for (uint32_t i = 0u; i < d.num_layers; ++i) {
-            const auto scaled = scale_f32_host(ff.read_part_bytes(*r_mlp_q[i], "data"), inv_sqrt_d);
-            w->globals_.mlp_queries[i] = FitqVramAllocator::resolve(w->slab_buffers_, h_mlp_q[i]);
-            st = up.upload_host(scaled.data(), scaled.size() * sizeof(float), w->globals_.mlp_queries[i]);
-            if (!st.ok()) return st;
+            {
+                const auto scaled = scale_f32_host(ff.read_part_bytes(r_out_q, "data"), inv_sqrt_d);
+                w->globals_.output_query = FitqVramAllocator::resolve(w->slab_buffers_, h_out_q);
+                st = up.upload_host(scaled.data(), scaled.size() * sizeof(float), w->globals_.output_query);
+                if (!st.ok()) return st;
+            }
+            w->globals_.attn_queries.resize(d.num_layers - 1u);
+            for (uint32_t i = 0u; i + 1u < d.num_layers; ++i) {
+                const auto scaled = scale_f32_host(ff.read_part_bytes(*r_attn_q[i], "data"), inv_sqrt_d);
+                w->globals_.attn_queries[i] = FitqVramAllocator::resolve(w->slab_buffers_, h_attn_q[i]);
+                st = up.upload_host(scaled.data(), scaled.size() * sizeof(float), w->globals_.attn_queries[i]);
+                if (!st.ok()) return st;
+            }
+            w->globals_.mlp_queries.resize(d.num_layers);
+            for (uint32_t i = 0u; i < d.num_layers; ++i) {
+                const auto scaled = scale_f32_host(ff.read_part_bytes(*r_mlp_q[i], "data"), inv_sqrt_d);
+                w->globals_.mlp_queries[i] = FitqVramAllocator::resolve(w->slab_buffers_, h_mlp_q[i]);
+                st = up.upload_host(scaled.data(), scaled.size() * sizeof(float), w->globals_.mlp_queries[i]);
+                if (!st.ok()) return st;
+            }
+
+            // Pack contiguous `[core_len, 4, D]` F32 cross-pass queries `[mcq[2j], mckv[2j], mckv[2j+1], mcq[2j+1]] * D^(-0.5)`
+            {
+                const auto mcq  = scale_f32_host(ff.read_part_bytes(r_mcq, "data"), inv_sqrt_d);
+                const auto mckv = scale_f32_host(ff.read_part_bytes(r_mckv, "data"), inv_sqrt_d);
+                if (mcq.size() < static_cast<size_t>(2u * core_len) * D ||
+                    mckv.size() < static_cast<size_t>(2u * core_len) * D) {
+                    return Status::Err(ErrorCode::FormatError, "FITQ: middle_cycle_cross_pass queries too small");
+                }
+                std::vector<float> packed(static_cast<size_t>(core_len) * 4u * D);
+                for (uint32_t j = 0u; j < core_len; ++j) {
+                    float* dst = packed.data() + static_cast<size_t>(j) * 4u * D;
+                    std::memcpy(dst + 0u * D, mcq.data()  + static_cast<size_t>(2u * j + 0u) * D, D * sizeof(float));
+                    std::memcpy(dst + 1u * D, mckv.data() + static_cast<size_t>(2u * j + 0u) * D, D * sizeof(float));
+                    std::memcpy(dst + 2u * D, mckv.data() + static_cast<size_t>(2u * j + 1u) * D, D * sizeof(float));
+                    std::memcpy(dst + 3u * D, mcq.data()  + static_cast<size_t>(2u * j + 1u) * D, D * sizeof(float));
+                }
+                w->globals_.all_loop_msg_queries = FitqVramAllocator::resolve(w->slab_buffers_, h_loop_msgs);
+                st = up.upload_host(packed.data(), packed.size() * sizeof(float), w->globals_.all_loop_msg_queries);
+                if (!st.ok()) return st;
+                const uint64_t one_layer_bytes = 4ULL * D * sizeof(float);
+                for (uint32_t j = 0u; j < core_len; ++j) {
+                    w->layers_[d.core_start + j].loop_msg_queries =
+                        w->globals_.all_loop_msg_queries.slice(static_cast<uint64_t>(j) * one_layer_bytes, one_layer_bytes);
+                }
+            }
         }
 
-        // Pack contiguous `[core_len, 4, D]` F32 cross-pass queries `[mcq[2j], mckv[2j], mckv[2j+1], mcq[2j+1]] * D^(-0.5)`
-        {
-            const auto mcq  = scale_f32_host(ff.read_part_bytes(r_mcq, "data"), inv_sqrt_d);
-            const auto mckv = scale_f32_host(ff.read_part_bytes(r_mckv, "data"), inv_sqrt_d);
-            if (mcq.size() < static_cast<size_t>(2u * core_len) * D ||
-                mckv.size() < static_cast<size_t>(2u * core_len) * D) {
-                return Status::Err(ErrorCode::FormatError, "FITQ: middle_cycle_cross_pass queries too small");
-            }
-            std::vector<float> packed(static_cast<size_t>(core_len) * 4u * D);
-            for (uint32_t j = 0u; j < core_len; ++j) {
-                float* dst = packed.data() + static_cast<size_t>(j) * 4u * D;
-                std::memcpy(dst + 0u * D, mcq.data()  + static_cast<size_t>(2u * j + 0u) * D, D * sizeof(float));
-                std::memcpy(dst + 1u * D, mckv.data() + static_cast<size_t>(2u * j + 0u) * D, D * sizeof(float));
-                std::memcpy(dst + 2u * D, mckv.data() + static_cast<size_t>(2u * j + 1u) * D, D * sizeof(float));
-                std::memcpy(dst + 3u * D, mcq.data()  + static_cast<size_t>(2u * j + 1u) * D, D * sizeof(float));
-            }
-            w->globals_.all_loop_msg_queries = FitqVramAllocator::resolve(w->slab_buffers_, h_loop_msgs);
-            st = up.upload_host(packed.data(), packed.size() * sizeof(float), w->globals_.all_loop_msg_queries);
-            if (!st.ok()) return st;
-            const uint64_t one_layer_bytes = 4ULL * D * sizeof(float);
-            for (uint32_t j = 0u; j < core_len; ++j) {
-                w->layers_[d.core_start + j].loop_msg_queries =
-                    w->globals_.all_loop_msg_queries.slice(static_cast<uint64_t>(j) * one_layer_bytes, one_layer_bytes);
-            }
-        }
-
-        // Global `unembed` (Plain8 `[200058, 2304]`)
+        // Global `unembed` (Plain8 `[u_row_count, 2304]`)
         st = upload_dense_plan(ff, up, w->slab_buffers_, dp_unembed, &w->fitq_globals_.unembed);
         if (!st.ok()) return st;
 
@@ -946,134 +990,136 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
             FitqLayerWeights& fl = w->fitq_layers_[l];
             const std::string p  = "model.llm.layers." + std::to_string(l) + ".";
 
-            if (lp.has_stacked5) {
-                st = upload_dense_plan(ff, up, w->slab_buffers_, lp.in_proj5, &fl.in_proj5);
-                if (!st.ok()) return st;
-            } else {
-                st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wq_du, &fl.wq_du);
-                if (!st.ok()) return st;
-                st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wk_dv, &fl.wk_dv);
-                if (!st.ok()) return st;
-                st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wv_dv, &fl.wv_dv);
-                if (!st.ok()) return st;
-                st = upload_dense_plan(ff, up, w->slab_buffers_, lp.gate_r, &fl.gate_r);
-                if (!st.ok()) return st;
-            }
-            st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wo_ud, &fl.wo_ud);
-            if (!st.ok()) return st;
-
-            // Exact `sink_proj` [24, 2304] BF16
-            {
-                DeviceView sv;
-                st = upload_exact_raw(ff.require_tensor(p + "attn.attn_sink_proj.weight", true), lp.sink_proj, &sv);
-                if (!st.ok()) return st;
-                lw.sink_proj            = QuantWeightView{};
-                lw.sink_proj.data       = sv;
-                lw.sink_proj.quant_kind = QuantKind::None;
-                lw.sink_proj.rows       = d.num_q_heads;
-                lw.sink_proj.cols       = D;
-            }
-            st = upload_exact_raw(ff.require_tensor(p + "attn.q_l2_clip.scale", true), lp.q_l2_clip, &lw.q_l2_clip);
-            if (!st.ok()) return st;
-            st = upload_exact_raw(ff.require_tensor(p + "attn.rel_l2_clip.scale", true), lp.rel_l2_clip, &lw.rel_l2_clip);
-            if (!st.ok()) return st;
-
-            {
-                const auto rp = transpose_rel_proj_host(
-                    ff.read_part_bytes(ff.require_tensor(p + "attn.rel_logits_proj.proj", true), "data"));
-                lw.rel_proj_t = FitqVramAllocator::resolve(w->slab_buffers_, lp.rel_proj_t);
-                st = up.upload_host(rp.data(), rp.size() * sizeof(uint16_t), lw.rel_proj_t);
-                if (!st.ok()) return st;
-            }
-
-            if (lp.is_full) {
-                st = upload_exact_raw(ff.require_tensor(p + "q_input_norm.weight", true), lp.q_norm, &lw.q_norm);
-                if (!st.ok()) return st;
-                st = upload_exact_raw(ff.require_tensor(p + "k_input_norm.weight", true), lp.k_norm, &lw.k_norm);
-                if (!st.ok()) return st;
-                st = upload_exact_raw(ff.require_tensor(p + "v_input_norm.weight", true), lp.v_norm, &lw.v_norm);
-                if (!st.ok()) return st;
-                st = upload_exact_raw(ff.require_tensor(p + "attn.k_sconv.static_w", true), lp.k_sconv, &lw.k_sconv);
-                if (!st.ok()) return st;
-                st = upload_exact_raw(ff.require_tensor(p + "attn.v_sconv.static_w", true), lp.v_sconv, &lw.v_sconv);
-                if (!st.ok()) return st;
-
-                // Concatenate `[k_sconv.weight_proj (32, 2304) | v_sconv.weight_proj (32, 2304)]` -> `[64, 2304]` BF16
-                DeviceView kvv = FitqVramAllocator::resolve(w->slab_buffers_, lp.kv_taps);
-                const auto& ktp = require_part(ff.require_tensor(p + "attn.k_sconv.weight_proj", true), "data");
-                const auto& vtp = require_part(ff.require_tensor(p + "attn.v_sconv.weight_proj", true), "data");
-                st = up.upload_file_span(ktp.offset, ktp.nbytes, kvv.slice(0, ktp.nbytes));
-                if (!st.ok()) return st;
-                st = up.upload_file_span(vtp.offset, vtp.nbytes, kvv.slice(ktp.nbytes, vtp.nbytes));
-                if (!st.ok()) return st;
-                lw.kv_taps            = QuantWeightView{};
-                lw.kv_taps.data       = kvv;
-                lw.kv_taps.quant_kind = QuantKind::None;
-                lw.kv_taps.rows       = 2u * kDynTapDim;
-                lw.kv_taps.cols       = D;
-            } else {
-                st = upload_exact_raw(ff.require_tensor(p + "attn_norm.weight", true), lp.attn_norm, &lw.attn_norm);
-                if (!st.ok()) return st;
-                const auto ks = pack_sconv_lag_major_host(
-                    ff.read_part_bytes(ff.require_tensor(p + "attn.k_sconv.weight", true), "data"), kKVDim);
-                lw.k_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.k_sconv);
-                st = up.upload_host(ks.data(), ks.size() * sizeof(uint16_t), lw.k_sconv);
-                if (!st.ok()) return st;
-                const auto vs = pack_sconv_lag_major_host(
-                    ff.read_part_bytes(ff.require_tensor(p + "attn.v_sconv.weight", true), "data"), kKVDim);
-                lw.v_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.v_sconv);
-                st = up.upload_host(vs.data(), vs.size() * sizeof(uint16_t), lw.v_sconv);
-                if (!st.ok()) return st;
-            }
-
-            {
-                const auto as = pack_sconv_lag_major_host(
-                    ff.read_part_bytes(ff.require_tensor(p + "attn_sconv.weight", true), "data"), D);
-                lw.attn_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.attn_sconv);
-                st = up.upload_host(as.data(), as.size() * sizeof(uint16_t), lw.attn_sconv);
-                if (!st.ok()) return st;
-                const auto ms = pack_sconv_lag_major_host(
-                    ff.read_part_bytes(ff.require_tensor(p + "mlp_sconv.weight", true), "data"), D);
-                lw.mlp_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.mlp_sconv);
-                st = up.upload_host(ms.data(), ms.size() * sizeof(uint16_t), lw.mlp_sconv);
-                if (!st.ok()) return st;
-            }
-            st = upload_exact_raw(ff.require_tensor(p + "mlp_norm.weight", true), lp.mlp_norm, &lw.mlp_norm);
-            if (!st.ok()) return st;
-
-            if (lp.is_core) {
-                for (int c = 0; c < 4; ++c) {
-                    const std::string cp = p + "controllers." + kCtrlNames[c] + ".";
-                    auto load_ctrl = [&](const char* suffix, const FitqVramAllocator::Handle& h,
-                                         uint32_t rows, uint32_t cols, QuantWeightView* dst_a, QuantWeightView* dst_b) -> Status {
-                        DeviceView dv;
-                        Status cst = upload_exact_raw(ff.require_tensor(cp + suffix, true), h, &dv);
-                        if (!cst.ok()) return cst;
-                        QuantWeightView qv{};
-                        qv.data       = dv;
-                        qv.quant_kind = QuantKind::None;
-                        qv.rows       = rows;
-                        qv.cols       = cols;
-                        *dst_a = qv;
-                        *dst_b = qv;
-                        return Status::Ok();
-                    };
-                    st = load_ctrl("down_weight", lp.ctrl_down[c], kGateRank, 2u * D,
-                                   &lw.ctrl[c].down, &lw.ctrl_bf16[c].down);
+            if (!peer_only) {
+                if (lp.has_stacked5) {
+                    st = upload_dense_plan(ff, up, w->slab_buffers_, lp.in_proj5, &fl.in_proj5);
                     if (!st.ok()) return st;
-                    st = load_ctrl("gain_weight", lp.ctrl_gain[c], D, kGateRank,
-                                   &lw.ctrl[c].gain, &lw.ctrl_bf16[c].gain);
+                } else {
+                    st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wq_du, &fl.wq_du);
                     if (!st.ok()) return st;
-                    st = load_ctrl("forget_weight", lp.ctrl_forget[c], D, kGateRank,
-                                   &lw.ctrl[c].forget, &lw.ctrl_bf16[c].forget);
+                    st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wk_dv, &fl.wk_dv);
+                    if (!st.ok()) return st;
+                    st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wv_dv, &fl.wv_dv);
+                    if (!st.ok()) return st;
+                    st = upload_dense_plan(ff, up, w->slab_buffers_, lp.gate_r, &fl.gate_r);
                     if (!st.ok()) return st;
                 }
-            }
+                st = upload_dense_plan(ff, up, w->slab_buffers_, lp.wo_ud, &fl.wo_ud);
+                if (!st.ok()) return st;
 
-            st = upload_exact_raw(ff.require_tensor(p + "mlp.gate.weight", true), lp.router_w, &lw.router_w);
-            if (!st.ok()) return st;
-            st = upload_exact_raw(ff.require_tensor(p + "mlp.gate.bias", true), lp.router_bias, &lw.router_bias);
-            if (!st.ok()) return st;
+                // Exact `sink_proj` [24, 2304] BF16
+                {
+                    DeviceView sv;
+                    st = upload_exact_raw(ff.require_tensor(p + "attn.attn_sink_proj.weight", true), lp.sink_proj, &sv);
+                    if (!st.ok()) return st;
+                    lw.sink_proj            = QuantWeightView{};
+                    lw.sink_proj.data       = sv;
+                    lw.sink_proj.quant_kind = QuantKind::None;
+                    lw.sink_proj.rows       = d.num_q_heads;
+                    lw.sink_proj.cols       = D;
+                }
+                st = upload_exact_raw(ff.require_tensor(p + "attn.q_l2_clip.scale", true), lp.q_l2_clip, &lw.q_l2_clip);
+                if (!st.ok()) return st;
+                st = upload_exact_raw(ff.require_tensor(p + "attn.rel_l2_clip.scale", true), lp.rel_l2_clip, &lw.rel_l2_clip);
+                if (!st.ok()) return st;
+
+                {
+                    const auto rp = transpose_rel_proj_host(
+                        ff.read_part_bytes(ff.require_tensor(p + "attn.rel_logits_proj.proj", true), "data"));
+                    lw.rel_proj_t = FitqVramAllocator::resolve(w->slab_buffers_, lp.rel_proj_t);
+                    st = up.upload_host(rp.data(), rp.size() * sizeof(uint16_t), lw.rel_proj_t);
+                    if (!st.ok()) return st;
+                }
+
+                if (lp.is_full) {
+                    st = upload_exact_raw(ff.require_tensor(p + "q_input_norm.weight", true), lp.q_norm, &lw.q_norm);
+                    if (!st.ok()) return st;
+                    st = upload_exact_raw(ff.require_tensor(p + "k_input_norm.weight", true), lp.k_norm, &lw.k_norm);
+                    if (!st.ok()) return st;
+                    st = upload_exact_raw(ff.require_tensor(p + "v_input_norm.weight", true), lp.v_norm, &lw.v_norm);
+                    if (!st.ok()) return st;
+                    st = upload_exact_raw(ff.require_tensor(p + "attn.k_sconv.static_w", true), lp.k_sconv, &lw.k_sconv);
+                    if (!st.ok()) return st;
+                    st = upload_exact_raw(ff.require_tensor(p + "attn.v_sconv.static_w", true), lp.v_sconv, &lw.v_sconv);
+                    if (!st.ok()) return st;
+
+                    // Concatenate `[k_sconv.weight_proj (32, 2304) | v_sconv.weight_proj (32, 2304)]` -> `[64, 2304]` BF16
+                    DeviceView kvv = FitqVramAllocator::resolve(w->slab_buffers_, lp.kv_taps);
+                    const auto& ktp = require_part(ff.require_tensor(p + "attn.k_sconv.weight_proj", true), "data");
+                    const auto& vtp = require_part(ff.require_tensor(p + "attn.v_sconv.weight_proj", true), "data");
+                    st = up.upload_file_span(ktp.offset, ktp.nbytes, kvv.slice(0, ktp.nbytes));
+                    if (!st.ok()) return st;
+                    st = up.upload_file_span(vtp.offset, vtp.nbytes, kvv.slice(ktp.nbytes, vtp.nbytes));
+                    if (!st.ok()) return st;
+                    lw.kv_taps            = QuantWeightView{};
+                    lw.kv_taps.data       = kvv;
+                    lw.kv_taps.quant_kind = QuantKind::None;
+                    lw.kv_taps.rows       = 2u * kDynTapDim;
+                    lw.kv_taps.cols       = D;
+                } else {
+                    st = upload_exact_raw(ff.require_tensor(p + "attn_norm.weight", true), lp.attn_norm, &lw.attn_norm);
+                    if (!st.ok()) return st;
+                    const auto ks = pack_sconv_lag_major_host(
+                        ff.read_part_bytes(ff.require_tensor(p + "attn.k_sconv.weight", true), "data"), kKVDim);
+                    lw.k_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.k_sconv);
+                    st = up.upload_host(ks.data(), ks.size() * sizeof(uint16_t), lw.k_sconv);
+                    if (!st.ok()) return st;
+                    const auto vs = pack_sconv_lag_major_host(
+                        ff.read_part_bytes(ff.require_tensor(p + "attn.v_sconv.weight", true), "data"), kKVDim);
+                    lw.v_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.v_sconv);
+                    st = up.upload_host(vs.data(), vs.size() * sizeof(uint16_t), lw.v_sconv);
+                    if (!st.ok()) return st;
+                }
+
+                {
+                    const auto as = pack_sconv_lag_major_host(
+                        ff.read_part_bytes(ff.require_tensor(p + "attn_sconv.weight", true), "data"), D);
+                    lw.attn_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.attn_sconv);
+                    st = up.upload_host(as.data(), as.size() * sizeof(uint16_t), lw.attn_sconv);
+                    if (!st.ok()) return st;
+                    const auto ms = pack_sconv_lag_major_host(
+                        ff.read_part_bytes(ff.require_tensor(p + "mlp_sconv.weight", true), "data"), D);
+                    lw.mlp_sconv = FitqVramAllocator::resolve(w->slab_buffers_, lp.mlp_sconv);
+                    st = up.upload_host(ms.data(), ms.size() * sizeof(uint16_t), lw.mlp_sconv);
+                    if (!st.ok()) return st;
+                }
+                st = upload_exact_raw(ff.require_tensor(p + "mlp_norm.weight", true), lp.mlp_norm, &lw.mlp_norm);
+                if (!st.ok()) return st;
+
+                if (lp.is_core) {
+                    for (int c = 0; c < 4; ++c) {
+                        const std::string cp = p + "controllers." + kCtrlNames[c] + ".";
+                        auto load_ctrl = [&](const char* suffix, const FitqVramAllocator::Handle& h,
+                                             uint32_t rows, uint32_t cols, QuantWeightView* dst_a, QuantWeightView* dst_b) -> Status {
+                            DeviceView dv;
+                            Status cst = upload_exact_raw(ff.require_tensor(cp + suffix, true), h, &dv);
+                            if (!cst.ok()) return cst;
+                            QuantWeightView qv{};
+                            qv.data       = dv;
+                            qv.quant_kind = QuantKind::None;
+                            qv.rows       = rows;
+                            qv.cols       = cols;
+                            *dst_a = qv;
+                            *dst_b = qv;
+                            return Status::Ok();
+                        };
+                        st = load_ctrl("down_weight", lp.ctrl_down[c], kGateRank, 2u * D,
+                                       &lw.ctrl[c].down, &lw.ctrl_bf16[c].down);
+                        if (!st.ok()) return st;
+                        st = load_ctrl("gain_weight", lp.ctrl_gain[c], D, kGateRank,
+                                       &lw.ctrl[c].gain, &lw.ctrl_bf16[c].gain);
+                        if (!st.ok()) return st;
+                        st = load_ctrl("forget_weight", lp.ctrl_forget[c], D, kGateRank,
+                                       &lw.ctrl[c].forget, &lw.ctrl_bf16[c].forget);
+                        if (!st.ok()) return st;
+                    }
+                }
+
+                st = upload_exact_raw(ff.require_tensor(p + "mlp.gate.weight", true), lp.router_w, &lw.router_w);
+                if (!st.ok()) return st;
+                st = upload_exact_raw(ff.require_tensor(p + "mlp.gate.bias", true), lp.router_bias, &lw.router_bias);
+                if (!st.ok()) return st;
+            }
 
             st = upload_moe_plan(ff, up, w->slab_buffers_, lp.w13, &fl.w13);
             if (!st.ok()) return st;
@@ -1096,7 +1142,9 @@ Status DynamoWeightsVram::load_fitq(const std::string& path,
 
 Status DynamoWeightsVram::build_fitq_dflash_fp8_head(HipDevice& device,
                                                      HipStream& stream,
-                                                     QuantWeightView* out) const {
+                                                     QuantWeightView* out,
+                                                     const DynamoWeightsVram* ep_peer_weights,
+                                                     HipDevice* ep_peer_device) const {
     if (!is_fitq_ || !fitq_globals_.unembed.valid() || out == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "build_fitq_dflash_fp8_head: not a loaded FITQ bundle");
     }
@@ -1105,14 +1153,20 @@ Status DynamoWeightsVram::build_fitq_dflash_fp8_head(HipDevice& device,
         return Status::Err(ErrorCode::Unsupported, "build_fitq_dflash_fp8_head: requires plain8 rot_out=1 unembed");
     }
 
+    const bool has_peer = (ep_world_ == 2u && ep_peer_weights != nullptr && ep_peer_device != nullptr &&
+                           ep_peer_weights->is_fitq() && ep_peer_weights->fitq_globals().unembed.valid());
+    const uint32_t total_rows = has_peer ? (u.rows + ep_peer_weights->fitq_globals().unembed.rows) : u.rows;
+
     if (!dflash_fp8_head_buf_.valid() || !dflash_fp8_scale_buf_.valid()) {
-        const uint64_t fp8_bytes = static_cast<uint64_t>(u.rows) * u.cols;
-        const uint64_t sc_bytes  = static_cast<uint64_t>(u.rows) * sizeof(float);
+        const uint64_t fp8_bytes = static_cast<uint64_t>(total_rows) * u.cols;
+        const uint64_t sc_bytes  = static_cast<uint64_t>(total_rows) * sizeof(float);
         Status st = device.alloc_device(fp8_bytes, &dflash_fp8_head_buf_);
         if (!st.ok()) return st;
         st = device.alloc_device(sc_bytes, &dflash_fp8_scale_buf_);
         if (!st.ok()) return st;
 
+        st = device.set_current();
+        if (!st.ok()) return st;
         kernels::launch_fitq_plain8_unrotate_to_fp8(
             stream.native_handle(),
             u.payload.dev_ptr,
@@ -1125,13 +1179,36 @@ Status DynamoWeightsVram::build_fitq_dflash_fp8_head(HipDevice& device,
             u.rot_in);
         st = stream.synchronize();
         if (!st.ok()) return st;
+
+        if (has_peer) {
+            const auto& u1 = ep_peer_weights->fitq_globals().unembed;
+            st = ep_peer_device->set_current();
+            if (!st.ok()) return st;
+            auto* dst_fp8 = static_cast<uint8_t*>(dflash_fp8_head_buf_.dev_ptr()) +
+                            static_cast<uint64_t>(u.rows) * u.cols;
+            auto* dst_sc  = static_cast<float*>(dflash_fp8_scale_buf_.dev_ptr()) + u.rows;
+            kernels::launch_fitq_plain8_unrotate_to_fp8(
+                ep_peer_device->compute_stream().native_handle(),
+                u1.payload.dev_ptr,
+                u1.s_row.dev_ptr,
+                u1.sign_in.dev_ptr,
+                dst_fp8,
+                dst_sc,
+                u1.rows,
+                u1.cols,
+                u1.rot_in);
+            st = ep_peer_device->compute_stream().synchronize();
+            if (!st.ok()) return st;
+            st = device.set_current();
+            if (!st.ok()) return st;
+        }
     }
 
     QuantWeightView q{};
     q.data       = dflash_fp8_head_buf_.view();
     q.scales     = dflash_fp8_scale_buf_.view();
     q.quant_kind = QuantKind::FP8_PerRow;
-    q.rows       = u.rows;
+    q.rows       = total_rows;
     q.cols       = u.cols;
     *out = q;
     return Status::Ok();

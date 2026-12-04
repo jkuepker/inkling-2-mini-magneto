@@ -281,6 +281,11 @@ public:
     virtual Status download_sync(const DeviceView& src, void* host_dst, uint64_t bytes) = 0;
     virtual Status download_async(const DeviceView& src, const PinnedView& dst, uint64_t bytes) = 0;
     virtual Status copy_d2d_async(const DeviceView& src, const DeviceView& dst, uint64_t bytes) = 0;
+    virtual Status copy_peer_async(const DeviceView& /*src*/, int32_t /*src_device_id*/,
+                                   const DeviceView& /*dst*/, int32_t /*dst_device_id*/,
+                                   uint64_t /*bytes*/) {
+        return Status::Err(ErrorCode::Unsupported, "HipStream::copy_peer_async: unsupported");
+    }
     virtual Status memset_async(const DeviceView& dst, uint8_t value, uint64_t bytes) = 0;
 
     // Events & synchronization
@@ -394,6 +399,9 @@ public:
     virtual const HipDeviceCapabilities& caps() const noexcept = 0;
     virtual Status                       mem_info(HipMemInfo* out) const = 0;
     virtual Status                       set_current() const = 0;
+    virtual Status                       enable_peer_access(int32_t /*peer_device_id*/) {
+        return Status::Err(ErrorCode::Unsupported, "HipDevice::enable_peer_access: unsupported");
+    }
 
     virtual Status alloc_device(uint64_t bytes, DeviceBuffer* out) = 0;
     virtual Status alloc_pinned(uint64_t bytes, PinnedBuffer* out) = 0;

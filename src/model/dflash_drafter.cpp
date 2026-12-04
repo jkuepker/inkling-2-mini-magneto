@@ -1191,10 +1191,16 @@ void DFlash2Drafter::launch_linear(HipStream& s,
                         part.payload.dev_ptr(), part.s_row.dev_ptr(), part.out_signs.dev_ptr(),
                         dst_ptr, dp, nullptr);
                 } else {
+                    void* splitk_ws = nullptr;
+                    const uint64_t a8_used = (static_cast<uint64_t>(M) * K + 255ULL) & ~255ULL;
+                    const uint64_t need_sk = 4ULL * static_cast<uint64_t>(M) * part.rows * sizeof(int32_t);
+                    if (M <= 16u && a8_used + need_sk <= scratch_fitq_a8_.size()) {
+                        splitk_ws = static_cast<uint8_t*>(scratch_fitq_a8_.dev_ptr()) + a8_used;
+                    }
                     kernels::launch_fitq_dense_a8_wmma(
                         st, scratch_fitq_a8_.dev_ptr(), scratch_fitq_amax_.dev_ptr(), scratch_fitq_suma_.dev_ptr(),
                         part.payload.dev_ptr(), part.s_row.dev_ptr(), part.out_signs.dev_ptr(),
-                        dst_ptr, dp);
+                        dst_ptr, dp, splitk_ws);
                 }
             }
             part_row0 = part_end;

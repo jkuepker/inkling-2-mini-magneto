@@ -243,6 +243,22 @@ public:
             "HipStream::copy_d2d_async");
     }
 
+    Status copy_peer_async(const DeviceView& src, int32_t src_device_id,
+                           const DeviceView& dst, int32_t dst_device_id,
+                           uint64_t bytes) override {
+        if (bytes == 0) return Status::Ok();
+        if (src.dev_ptr == nullptr || dst.dev_ptr == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "HipStream::copy_peer_async: null pointer");
+        }
+        if (bytes > src.size || bytes > dst.size) {
+            return Status::Err(ErrorCode::InvalidArgument, "HipStream::copy_peer_async: bytes exceeds view size");
+        }
+        return hip_detail::hip_status(
+            hipMemcpyPeerAsync(dst.dev_ptr, dst_device_id, src.dev_ptr, src_device_id,
+                               static_cast<size_t>(bytes), stream_),
+            "HipStream::copy_peer_async");
+    }
+
     Status memset_async(const DeviceView& dst, uint8_t value, uint64_t bytes) override {
         if (bytes == 0) return Status::Ok();
         if (dst.dev_ptr == nullptr) {

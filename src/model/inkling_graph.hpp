@@ -466,6 +466,8 @@ struct DFlashBatchOutcome {
     double                            step_ms           = 0.0;
 };
 
+struct Ep2PeerContext;
+
 // Exact 48-visit `inkling2_loop` discrete-VRAM graph executor.
 class InklingGraph {
 public:
@@ -526,6 +528,10 @@ public:
     // Attach an initialized QAT `DFlash2Drafter` (precomputes `mask_embed` with `embed_norm`).
     Status attach_dflash(DFlash2Drafter* dflash);
     DFlash2Drafter* dflash() const noexcept { return dflash_; }
+
+    // Attach an initialized EP=2 PCIe P2P peer GPU context (`ep_size == 2`, FITQ).
+    void attach_ep2_peer(Ep2PeerContext* peer) noexcept { ep2_ = peer; }
+    Ep2PeerContext* ep2_peer() const noexcept { return ep2_; }
 
     // Ingest captured target taps `{5, 23, 41, 48}` into attached `DFlash2Drafter`.
     Status ingest_dflash_taps(SequenceKVState& slot,
@@ -805,6 +811,10 @@ private:
     Status sync_stream();
     Status upload_token_ids_ring(const int32_t* tokens, uint32_t num_tokens);
 
+    Status ep2_begin_capture();
+    Status ep2_end_capture_insert(const HipGraphKey& key, bool ok_to_insert, const HipGraphExec** out_exec);
+    Status ep2_launch_graph(const HipGraphKey& key, const HipGraphExec& exec0);
+
     uint64_t resolve_rng_seed(const SamplingParams& sp) noexcept;
 
     EngineConfig             cfg_;
@@ -816,6 +826,7 @@ private:
     KVCacheManager&          kv_mgr_;
     DeviceArena&             arena_;
     DFlash2Drafter*          dflash_      = nullptr;
+    Ep2PeerContext*          ep2_         = nullptr;
 
     std::unique_ptr<HipGraphCache> graph_cache_;
     std::atomic<bool>              head_screen_enabled_{true};
@@ -919,6 +930,10 @@ private:
     DeviceView fitq_suma_;           // [T] I32 per-token sum_a
     DeviceView fitq_moe_meta_;       // 2 MiB: counts/off/tok_pair_pos/sorted_src/amax/suma/wts/mid_amax/mid_suma
     DeviceView fitq_moe_ypair_;      // [T * 8, D] BF16 per-pair MoE down output (prefill & decode)
+    DeviceView fitq_ep2_recv_;       // EP=2 P2P receive buffer on GPU 0 (max(T*D*2, 16*D*4))
+    DeviceView fitq_ep2_partial_f32_;// EP=2 exact FP32 decode/verify partial on GPU 0 (16*D*4)
+    DeviceView fitq_ep2_flags_;      // [64] U32 in GPU 0 VRAM (GPU 1 writes 1, GPU 0 spins locally & clears!)
+    uint32_t   ep2_sync_slot_ = 0u;  // Deterministic per-step slot cursor [0..63] for paired HipGraphs
 
     // Pre-allocated bounded pinned staging buffers (total < 650 KiB from 512 MiB PinnedPool!)
     PinnedBuffer pinned_step_params_;   // kStepParamsRingDepth * sizeof(StepParams)
@@ -939,6 +954,29 @@ private:
     PinnedBuffer pinned_plp_ids_;       // max_plp_rows * 65 * sizeof(int32_t)
     PinnedBuffer pinned_plp_logprobs_;  // max_plp_rows * 65 * sizeof(float)
     PinnedBuffer pinned_plp_ranks_;     // max_plp_rows * 65 * sizeof(int32_t)
+};
+
+// Direct PCIe Gen5 P2P Dual-R9700 Expert-Parallel (EP=2) + Vocab-Parallel LM-Head Peer Context.
+// Owned by `InklingEngine`, attached to `InklingGraph` (ZERO host-thread sync, ZERO RCCL!).
+struct Ep2PeerContext {
+    std::unique_ptr<HipDevice>         device;
+    std::unique_ptr<DynamoWeightsVram> weights;
+    std::unique_ptr<DeviceArena>       arena;
+    std::unique_ptr<HipEvent>          ev0_ready;
+    std::unique_ptr<HipEvent>          ev1_done;
+    std::unique_ptr<HipGraphCache>     graph_cache;
+
+    DeviceView a8;            // [T, D] I8
+    DeviceView amax;          // [T] F32
+    DeviceView suma;          // [T] I32
+    DeviceView expert_ids;    // [T, 8] I32
+    DeviceView expert_wts;    // [T, 8] F32
+    DeviceView scratch_deq;   // 4 MiB split-K workspace
+    DeviceView moe_meta;      // 2 MiB group-prep / sorted metadata
+    DeviceView moe_mid;       // [2 * T * 8 * I * 2] BF16
+    DeviceView moe_ypair;     // [T * 8 * D * 2] BF16
+    DeviceView moe_out_bf16;  // [T * D * 2] BF16
+    DeviceView flags_local;   // [64] U32 in GPU 1 VRAM (GPU 0 writes 1, GPU 1 spins locally & clears!)
 };
 
 // Phase 6 Adaptive Batched DFlash2 Break-Even Gate (B >= 2):

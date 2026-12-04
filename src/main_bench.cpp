@@ -961,6 +961,10 @@ BenchCli parse_cli(int argc, char** argv) {
             c.tiny_dir = need(i, "--tiny-dir");
         } else if (a == "--device") {
             c.engine_cfg.device_id = std::stoi(need(i, "--device"));
+        } else if (a == "--ep") {
+            c.engine_cfg.ep_size = static_cast<uint32_t>(std::stoul(need(i, "--ep")));
+        } else if (a == "--ep-peer-device") {
+            c.engine_cfg.ep_peer_device_id = std::stoi(need(i, "--ep-peer-device"));
         } else if (a == "--kv-dtype") {
             c.engine_cfg.kv_dtype = parse_kv_dtype(need(i, "--kv-dtype"));
         } else if (a == "--kv-budget-mb") {

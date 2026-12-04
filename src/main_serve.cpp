@@ -338,6 +338,20 @@ int main(int argc, char** argv) {
                 return 2;
             }
             engine_cfg.device_id = dev;
+        } else if (flag == "--ep") {
+            uint32_t ep = 1u;
+            if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &ep) || (ep != 1u && ep != 2u)) {
+                fmt::print(stderr, "Error: invalid --ep (must be 1 or 2): {}\n", val);
+                return 2;
+            }
+            engine_cfg.ep_size = ep;
+        } else if (flag == "--ep-peer-device") {
+            int32_t pdev = -1;
+            if (!next_val(i, flag, eq_val, &val) || !parse_i32(val, &pdev) || pdev < 0) {
+                fmt::print(stderr, "Error: invalid --ep-peer-device (must be >= 0): {}\n", val);
+                return 2;
+            }
+            engine_cfg.ep_peer_device_id = pdev;
         } else if (flag == "--devices") {
             std::string parse_err;
             if (!next_val(i, flag, eq_val, &val) ||

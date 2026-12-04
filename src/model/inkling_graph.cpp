@@ -213,6 +213,11 @@ ArenaPlan compute_arena_plan(const ModelConfig& mcfg,
         add(T * sizeof(int32_t));                      // fitq_suma_
         add(2ULL << 20);                               // fitq_moe_meta_ (2 MiB)
         add(T * Ktop * D * sizeof(uint16_t));          // fitq_moe_ypair_
+        if (cfg.ep_size >= 2u) {
+            add(std::max<uint64_t>(T * D * sizeof(uint16_t), 16ULL * D * sizeof(float))); // fitq_ep2_recv_
+            add(16ULL * D * sizeof(float));                                               // fitq_ep2_partial_f32_
+            add(256ULL);                                                                  // fitq_ep2_flags_
+        }
     }
 
     // Small headroom for base alignment padding
@@ -465,6 +470,14 @@ Status InklingGraph::init() {
         if (!(st = alloc_dev(T * sizeof(int32_t), &fitq_suma_)).ok()) return st;
         if (!(st = alloc_dev(2ULL << 20, &fitq_moe_meta_)).ok()) return st;
         if (!(st = alloc_dev(T * Ktop * D * sizeof(uint16_t), &fitq_moe_ypair_)).ok()) return st;
+        if (cfg_.ep_size >= 2u) {
+            const uint64_t recv_b = std::max<uint64_t>(T * D * sizeof(uint16_t), 16ULL * D * sizeof(float));
+            if (!(st = alloc_dev(recv_b, &fitq_ep2_recv_)).ok()) return st;
+            if (!(st = alloc_dev(16ULL * D * sizeof(float), &fitq_ep2_partial_f32_)).ok()) return st;
+            if (!(st = alloc_dev(256ULL, &fitq_ep2_flags_)).ok()) return st;
+            if (!(st = stream_.memset_async(fitq_ep2_flags_, 0u, 256ULL)).ok()) return st;
+            if (!(st = stream_.synchronize()).ok()) return st;
+        }
     }
 
     // Pre-allocate small bounded pinned staging buffers (< 650 KiB total from 512 MiB PinnedPool).
@@ -660,6 +673,74 @@ Status InklingGraph::ingest_dflash_taps_batch(const std::vector<PendingDFlashIng
     return Status::Ok();
 }
 
+Status InklingGraph::ep2_begin_capture() {
+    ep2_sync_slot_ = 0u;
+    Status st = device_.set_current();
+    if (!st.ok()) return st;
+    st = stream_.begin_capture();
+    if (!st.ok()) return st;
+    if (ep2_ != nullptr) {
+        st = ep2_->device->set_current();
+        if (!st.ok()) {
+            std::unique_ptr<HipGraphExec> dummy;
+            (void)device_.set_current();
+            (void)stream_.end_capture(&dummy);
+            return st;
+        }
+        st = ep2_->device->compute_stream().begin_capture();
+        (void)device_.set_current();
+        if (!st.ok()) {
+            std::unique_ptr<HipGraphExec> dummy;
+            (void)stream_.end_capture(&dummy);
+            return st;
+        }
+    }
+    return Status::Ok();
+}
+
+Status InklingGraph::ep2_end_capture_insert(const HipGraphKey& key,
+                                            bool ok_to_insert,
+                                            const HipGraphExec** out_exec) {
+    if (out_exec != nullptr) *out_exec = nullptr;
+    (void)device_.set_current();
+    std::unique_ptr<HipGraphExec> exec0;
+    Status end0 = stream_.end_capture(&exec0);
+    std::unique_ptr<HipGraphExec> exec1;
+    Status end1 = Status::Ok();
+    if (ep2_ != nullptr) {
+        (void)ep2_->device->set_current();
+        end1 = ep2_->device->compute_stream().end_capture(&exec1);
+        (void)device_.set_current();
+    }
+    if (!ok_to_insert) return Status::Err(ErrorCode::HipError, "ep2_end_capture_insert: capture body failed");
+    if (!end0.ok()) return end0;
+    if (!end1.ok()) return end1;
+    if (!exec0 || !exec0->valid() || exec0->node_count() == 0u) {
+        return Status::Err(ErrorCode::HipError, "ep2_end_capture_insert: empty primary graph");
+    }
+    if (ep2_ != nullptr && ep2_->graph_cache && exec1 && exec1->valid() && exec1->node_count() > 0u) {
+        (void)ep2_->graph_cache->insert(key, std::move(exec1));
+    }
+    const HipGraphExec* ins = graph_cache_->insert(key, std::move(exec0));
+    if (out_exec != nullptr) *out_exec = ins;
+    return (ins != nullptr) ? Status::Ok()
+                            : Status::Err(ErrorCode::HipError, "ep2_end_capture_insert: insert failed");
+}
+
+Status InklingGraph::ep2_launch_graph(const HipGraphKey& key, const HipGraphExec& exec0) {
+    if (ep2_ != nullptr && ep2_->graph_cache) {
+        const HipGraphExec* exec1 = ep2_->graph_cache->find(key);
+        if (exec1 != nullptr && exec1->valid() && exec1->node_count() > 0u) {
+            Status st1 = ep2_->device->set_current();
+            if (!st1.ok()) return st1;
+            st1 = ep2_->device->compute_stream().launch_graph(*exec1);
+            (void)device_.set_current();
+            if (!st1.ok()) return st1;
+        }
+    }
+    return stream_.launch_graph(exec0);
+}
+
 uint32_t InklingGraph::prewarm_decode_graphs(SequenceKVState& slot0, bool prewarm_verify) {
     if (const char* env = std::getenv("MAGNETO_PREWARM_GRAPHS");
         env != nullptr && env[0] == '0' && env[1] == '\0') {
@@ -687,17 +768,14 @@ uint32_t InklingGraph::prewarm_decode_graphs(SequenceKVState& slot0, bool prewar
     uint32_t captured = 0u;
 
     auto capture_one = [&](const HipGraphKey& key, auto&& emit_fn) -> bool {
-        Status cap_st = stream_.begin_capture();
+        Status cap_st = ep2_begin_capture();
         if (!cap_st.ok()) return false;
         cap_st = emit_fn();
-        std::unique_ptr<HipGraphExec> exec;
-        Status end_st = stream_.end_capture(&exec);
-        if (cap_st.ok() && end_st.ok() && exec && exec->valid() && exec->node_count() > 0u) {
-            // Insert directly without calling `find()` so pre-warming adds 0 misses!
-            if (graph_cache_->insert(key, std::move(exec)) != nullptr) {
-                ++captured;
-                return true;
-            }
+        const HipGraphExec* ins = nullptr;
+        Status end_st = ep2_end_capture_insert(key, cap_st.ok(), &ins);
+        if (cap_st.ok() && end_st.ok() && ins != nullptr) {
+            ++captured;
+            return true;
         }
         return false;
     };
@@ -986,7 +1064,19 @@ void InklingGraph::dispatch_in_proj(uint32_t layer_idx, const InProjDispatch& ip
             scratch_deq_.dev_ptr,
             ip.out_q.dev_ptr, ip.out_gate.dev_ptr, ip.out_k.dev_ptr, ip.out_v.dev_ptr, ip.out_r.dev_ptr,
             M, D);
-    } else if (use_simt && M <= 8u && !fl.has_stacked5 && D == 2304u &&
+    } else if (!use_simt && M <= 16u && fl.has_stacked5 &&
+               fl.in_proj5.kind == FitqStorageKind::Plain8 &&
+               fl.in_proj5.rows == 8576u && fl.in_proj5.cols == D && fl.in_proj5.rot_out == 128u) {
+        kernels::launch_fitq_rotate_quant_a8(
+            st, ip.x_q.dev_ptr, fl.in_proj5.sign_in.dev_ptr,
+            fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            M, fl.in_proj5.cols, fl.in_proj5.rot_in);
+        kernels::launch_fitq_plain8_inproj5_wmma_bm16(
+            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+            fl.in_proj5.payload.dev_ptr, fl.in_proj5.s_row.dev_ptr, fl.in_proj5.out_signs.dev_ptr,
+            ip.out_q.dev_ptr, ip.out_gate.dev_ptr, ip.out_k.dev_ptr, ip.out_v.dev_ptr, ip.out_r.dev_ptr,
+            M, D);
+    } else if (M <= 16u && !fl.has_stacked5 && D == 2304u &&
                fl.wq_du.kind == FitqStorageKind::Plain8 && fl.wq_du.rot_in == 256u && fl.wq_du.rot_out == 128u &&
                fl.wk_dv.kind == FitqStorageKind::Plain8 && fl.wk_dv.rot_in == 256u && fl.wk_dv.rot_out == 128u &&
                fl.wv_dv.kind == FitqStorageKind::Plain8 && fl.wv_dv.rot_in == 256u && fl.wv_dv.rot_out == 128u &&
@@ -1021,7 +1111,11 @@ void InklingGraph::dispatch_in_proj(uint32_t layer_idx, const InProjDispatch& ip
         fp.out_v_bf16        = ip.out_v.dev_ptr;
         fp.out_r_bf16        = ip.out_r.dev_ptr;
         fp.M                 = M;
-        kernels::launch_fitq_plain8_inproj4_fused(st, fp);
+        if (use_simt && M <= 8u) {
+            kernels::launch_fitq_plain8_inproj4_fused(st, fp);
+        } else {
+            kernels::launch_fitq_plain8_inproj4_wmma_bm16(st, fp);
+        }
     } else {
         auto run_dense = [&](const FitqDenseMatrixView& w, const DeviceView& x_bf16, const DeviceView& y_bf16) {
             kernels::launch_fitq_rotate_quant_a8(
@@ -1061,9 +1155,33 @@ void InklingGraph::dispatch_in_proj(uint32_t layer_idx, const InProjDispatch& ip
             run_dense(fl.wq_du,  ip.x_q, ip.out_q);
             run_dense(fl.wk_dv,  xk,     ip.out_k);
             run_dense(fl.wv_dv,  xv,     ip.out_v);
-            run_dense(fl.gate_r, ip.x_q, scratch_moe_mid_);
-            kernels::launch_fitq_split_inproj2_bf16(
-                st, scratch_moe_mid_.dev_ptr, ip.out_gate.dev_ptr, ip.out_r.dev_ptr, M);
+            if (!use_simt && M > 16u && fl.gate_r.rows == 3456u) {
+                // Direct-split BN=128 epilogue: eliminates scratch_moe_mid_ roundtrip + split_inproj2 launch!
+                kernels::launch_fitq_rotate_quant_a8(
+                    st, ip.x_q.dev_ptr, fl.gate_r.sign_in.dev_ptr,
+                    fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+                    M, fl.gate_r.cols, fl.gate_r.rot_in);
+                kernels::FitqDenseParams dp{};
+                dp.M          = M;
+                dp.N          = fl.gate_r.rows;
+                dp.K          = fl.gate_r.cols;
+                dp.rot_in     = fl.gate_r.rot_in;
+                dp.rot_out    = fl.gate_r.rot_out;
+                dp.unit       = fl.gate_r.unit;
+                dp.kind       = fl.gate_r.kind;
+                dp.code       = fl.gate_r.code;
+                dp.out_is_f32 = false;
+                dp.y_out2     = ip.out_r.dev_ptr;
+                dp.split_n    = 3072u;
+                kernels::launch_fitq_dense_a8_wmma(
+                    st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
+                    fl.gate_r.payload.dev_ptr, fl.gate_r.s_row.dev_ptr, fl.gate_r.out_signs.dev_ptr,
+                    ip.out_gate.dev_ptr, dp);
+            } else {
+                run_dense(fl.gate_r, ip.x_q, scratch_moe_mid_);
+                kernels::launch_fitq_split_inproj2_bf16(
+                    st, scratch_moe_mid_.dev_ptr, ip.out_gate.dev_ptr, ip.out_r.dev_ptr, M);
+            }
         }
     }
 
@@ -1227,117 +1345,229 @@ void InklingGraph::dispatch_moe(uint32_t layer_idx, const MoeExpertDispatch& moe
     mp2.rot_in  = fl.w2.rot_in;
     mp2.rot_out = fl.w2.rot_out;
 
-    const uint64_t half_mid = scratch_moe_mid_.size / 2ULL;
-
     static const uint32_t kMoeWmmaMinM = fitq_env_u32("MAGNETO_FITQ_MOE_WMMA_MIN_M", 6u);
-    if (M < kMoeWmmaMinM) {
-        // SIMT IEEE-strict `rows_exact` decode / verify path (100% HIP-Graph capture-safe!)
+
+    auto run_moe_shard = [&](void* cur_st,
+                             const FitqLayerWeights& fl_s,
+                             const DeviceView& a8_v,
+                             const DeviceView& amax_v,
+                             const DeviceView& suma_v,
+                             const DeviceView& eids_v,
+                             const DeviceView& ewts_v,
+                             const DeviceView& deq_ws_v,
+                             const DeviceView& meta_v,
+                             const DeviceView& mid_v,
+                             const DeviceView& ypair_v,
+                             const DeviceView& out_v,
+                             bool out_is_f32,
+                             uint32_t ep_lo,
+                             uint32_t ep_hi) {
+        const uint64_t half_mid = mid_v.size / 2ULL;
+        if (M < kMoeWmmaMinM) {
+            uint64_t m_off = 0ULL;
+            auto carve_meta = [&](uint64_t bytes) -> DeviceView {
+                const uint64_t al = align_up_256(std::max<uint64_t>(bytes, kDeviceArenaAlign));
+                DeviceView v = meta_v.slice(m_off, bytes);
+                m_off += al;
+                return v;
+            };
+            const DeviceView mid_amax     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+            const DeviceView mid_suma     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+            const DeviceView mid_bf16_tmp = mid_v.slice(0, static_cast<uint64_t>(total_pairs) * I * sizeof(uint16_t));
+            const DeviceView mid_a8_out   = mid_v.slice(half_mid, static_cast<uint64_t>(total_pairs) * I);
+
+            kernels::launch_fitq_moe_w13_het_a8_simt(
+                cur_st,
+                a8_v.dev_ptr, amax_v.dev_ptr, suma_v.dev_ptr,
+                eids_v.dev_ptr, ewts_v.dev_ptr,
+                fl_s.w13.slab.dev_ptr,
+                static_cast<const kernels::FitqExpertDesc*>(fl_s.w13.descs.dev_ptr),
+                fl_s.w13.code_mask,
+                fl_s.w13.s_row.dev_ptr, fl_s.w13.out_signs.dev_ptr,
+                fl_s.w2.sign_in.dev_ptr, fl_s.w2.rot_in,
+                mid_bf16_tmp.dev_ptr, mid_a8_out.dev_ptr,
+                mid_amax.dev_ptr, mid_suma.dev_ptr, mp13,
+                deq_ws_v.dev_ptr);
+
+            if (M <= 5u && Ktop == 8u && fl_s.w2.rot_out == 128u && fl_s.w2.out_signs.valid()) {
+                kernels::launch_fitq_moe_w2_het_a8_simt_combine(
+                    cur_st,
+                    mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
+                    eids_v.dev_ptr,
+                    fl_s.w2.slab.dev_ptr,
+                    static_cast<const kernels::FitqExpertDesc*>(fl_s.w2.descs.dev_ptr),
+                    fl_s.w2.code_mask,
+                    fl_s.w2.s_row.dev_ptr, fl_s.w2.out_signs.dev_ptr,
+                    deq_ws_v.dev_ptr, out_v.dev_ptr, mp2, out_is_f32);
+            } else {
+                kernels::launch_fitq_moe_w2_het_a8_simt(
+                    cur_st,
+                    mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
+                    eids_v.dev_ptr,
+                    fl_s.w2.slab.dev_ptr,
+                    static_cast<const kernels::FitqExpertDesc*>(fl_s.w2.descs.dev_ptr),
+                    fl_s.w2.code_mask,
+                    fl_s.w2.s_row.dev_ptr, fl_s.w2.out_signs.dev_ptr,
+                    ypair_v.dev_ptr, mp2);
+
+                kernels::launch_fitq_moe_combine_bf16(
+                    cur_st, ypair_v.dev_ptr, out_v.dev_ptr, M, Ktop, D);
+            }
+            return;
+        }
+
+        // High-throughput INT8 WMMA grouped MoE (`M >= 6`, zero D2H syncs, zero atomics on combine)
         uint64_t m_off = 0ULL;
         auto carve_meta = [&](uint64_t bytes) -> DeviceView {
             const uint64_t al = align_up_256(std::max<uint64_t>(bytes, kDeviceArenaAlign));
-            DeviceView v = fitq_moe_meta_.slice(m_off, bytes);
+            DeviceView v = meta_v.slice(m_off, bytes);
             m_off += al;
             return v;
         };
-        const DeviceView mid_amax     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
-        const DeviceView mid_suma     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
-        const DeviceView mid_bf16_tmp = scratch_moe_mid_.slice(0, static_cast<uint64_t>(total_pairs) * I * sizeof(uint16_t));
-        const DeviceView mid_a8_out   = scratch_moe_mid_.slice(half_mid, static_cast<uint64_t>(total_pairs) * I);
+        const DeviceView counts_i32      = carve_meta(static_cast<uint64_t>(E) * sizeof(int32_t));
+        const DeviceView off_i32         = carve_meta(static_cast<uint64_t>(E + 1u) * sizeof(int32_t));
+        const DeviceView tok_pair_pos    = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+        const DeviceView sorted_src_pair = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+        const DeviceView amax_sorted     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+        const DeviceView suma_sorted     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+        const DeviceView wts_sorted      = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+        const DeviceView mid_amax        = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
+        const DeviceView mid_suma        = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
 
-        kernels::launch_fitq_moe_w13_het_a8_simt(
-            st,
-            fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
-            moe.expert_ids.dev_ptr, moe.expert_wts.dev_ptr,
-            fl.w13.slab.dev_ptr,
-            static_cast<const kernels::FitqExpertDesc*>(fl.w13.descs.dev_ptr),
-            fl.w13.code_mask,
-            fl.w13.s_row.dev_ptr, fl.w13.out_signs.dev_ptr,
-            fl.w2.sign_in.dev_ptr, fl.w2.rot_in,
-            mid_bf16_tmp.dev_ptr, mid_a8_out.dev_ptr,
-            mid_amax.dev_ptr, mid_suma.dev_ptr, mp13);
+        const DeviceView a_sorted_i8  = mid_v.slice(0, static_cast<uint64_t>(total_pairs) * D);
+        const DeviceView mid_bf16_tmp = mid_v.slice(half_mid, static_cast<uint64_t>(total_pairs) * I * sizeof(uint16_t));
+        const DeviceView mid_a8_out   = mid_v.slice(0, static_cast<uint64_t>(total_pairs) * I);
 
-        kernels::launch_fitq_moe_w2_het_a8_simt(
-            st,
+        kernels::launch_fitq_moe_group_prep(
+            cur_st, eids_v.dev_ptr, counts_i32.dev_ptr, off_i32.dev_ptr,
+            tok_pair_pos.dev_ptr, sorted_src_pair.dev_ptr, M, E, Ktop, ep_lo, ep_hi);
+
+        const void* active_pairs_ptr =
+            (ep_lo > 0u || ep_hi < E)
+                ? static_cast<const void*>(static_cast<const int32_t*>(off_i32.dev_ptr) + E)
+                : nullptr;
+        kernels::launch_fitq_moe_gather_a8(
+            cur_st, a8_v.dev_ptr, amax_v.dev_ptr, suma_v.dev_ptr,
+            ewts_v.dev_ptr, sorted_src_pair.dev_ptr,
+            a_sorted_i8.dev_ptr, amax_sorted.dev_ptr, suma_sorted.dev_ptr, wts_sorted.dev_ptr,
+            total_pairs, Ktop, D, active_pairs_ptr);
+
+        const void* b13_ptrs[kFitqNumCodeTypes]{};
+        const void* b2_ptrs[kFitqNumCodeTypes]{};
+        for (uint32_t ct = 0u; ct < kFitqNumCodeTypes; ++ct) {
+            b13_ptrs[ct] = fl_s.w13.bucket_eids[ct].dev_ptr;
+            b2_ptrs[ct]  = fl_s.w2.bucket_eids[ct].dev_ptr;
+        }
+
+        kernels::launch_fitq_moe_w13_het_a8_wmma(
+            cur_st,
+            a_sorted_i8.dev_ptr, amax_sorted.dev_ptr, suma_sorted.dev_ptr, wts_sorted.dev_ptr,
+            off_i32.dev_ptr,
+            fl_s.w13.slab.dev_ptr,
+            static_cast<const kernels::FitqExpertDesc*>(fl_s.w13.descs.dev_ptr),
+            fl_s.w13.bucket_counts, b13_ptrs,
+            fl_s.w13.s_row.dev_ptr, fl_s.w13.out_signs.dev_ptr,
+            fl_s.w2.sign_in.dev_ptr, fl_s.w2.rot_in,
+            mid_bf16_tmp.dev_ptr, mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
+            total_pairs, M, mp13);
+
+        kernels::launch_fitq_moe_w2_het_a8_wmma(
+            cur_st,
             mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
-            moe.expert_ids.dev_ptr,
-            fl.w2.slab.dev_ptr,
-            static_cast<const kernels::FitqExpertDesc*>(fl.w2.descs.dev_ptr),
-            fl.w2.code_mask,
-            fl.w2.s_row.dev_ptr, fl.w2.out_signs.dev_ptr,
-            fitq_moe_ypair_.dev_ptr, mp2);
+            off_i32.dev_ptr,
+            fl_s.w2.slab.dev_ptr,
+            static_cast<const kernels::FitqExpertDesc*>(fl_s.w2.descs.dev_ptr),
+            fl_s.w2.bucket_counts, b2_ptrs,
+            fl_s.w2.s_row.dev_ptr, fl_s.w2.out_signs.dev_ptr,
+            ypair_v.dev_ptr, M, mp2);
 
-        kernels::launch_fitq_moe_combine_bf16(
-            st, fitq_moe_ypair_.dev_ptr, moe.out_moe.dev_ptr, M, Ktop, D);
+        kernels::launch_fitq_moe_scatter_combine_bf16(
+            cur_st, ypair_v.dev_ptr, tok_pair_pos.dev_ptr, out_v.dev_ptr, M, Ktop, D, out_is_f32);
+    };
+
+    if (ep2_ == nullptr) {
+        run_moe_shard(st, fl,
+                      fitq_a8_, fitq_amax_, fitq_suma_,
+                      moe.expert_ids, moe.expert_wts,
+                      scratch_deq_, fitq_moe_meta_, scratch_moe_mid_, fitq_moe_ypair_,
+                      moe.out_moe, /*out_is_f32=*/false, 0u, E);
         return;
     }
 
-    // High-throughput INT8 WMMA grouped MoE prefill (`M > 16`, zero D2H syncs, zero atomics on combine)
-    uint64_t m_off = 0ULL;
-    auto carve_meta = [&](uint64_t bytes) -> DeviceView {
-        const uint64_t al = align_up_256(std::max<uint64_t>(bytes, kDeviceArenaAlign));
-        DeviceView v = fitq_moe_meta_.slice(m_off, bytes);
-        m_off += al;
-        return v;
-    };
-    const DeviceView counts_i32      = carve_meta(static_cast<uint64_t>(E) * sizeof(int32_t));
-    const DeviceView off_i32         = carve_meta(static_cast<uint64_t>(E + 1u) * sizeof(int32_t));
-    const DeviceView tok_pair_pos    = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
-    const DeviceView sorted_src_pair = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
-    const DeviceView amax_sorted     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
-    const DeviceView suma_sorted     = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
-    const DeviceView wts_sorted      = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
-    const DeviceView mid_amax        = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(float));
-    const DeviceView mid_suma        = carve_meta(static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+    // Dual-R9700 Direct PCIe Gen5 P2P EP=2 MoE (GPU 0: experts [0..E/2), GPU 1: experts [E/2..E))
+    const uint32_t half_e          = E / 2u;
+    const bool     use_f32_partial = (M <= 16u);
+    const int32_t  dev0            = device_.caps().device_id;
+    const int32_t  dev1            = ep2_->device->caps().device_id;
+    const DeviceView gpu0_out      = use_f32_partial ? fitq_ep2_partial_f32_ : moe.out_moe;
 
-    // `scratch_moe_mid_` layout:
-    //   Phase A (`gather` -> `w13`): `[0..half)` = `a_sorted_i8` (`total_pairs * D`), `[half..2*half)` = `mid_bf16_tmp` (`total_pairs * I * 2`).
-    //   Phase B (`rot_quant_expert` -> `w2`): `[half..2*half)` = `mid_bf16_tmp` -> `[0..half)` = `mid_a8_out` (`total_pairs * I`).
-    const DeviceView a_sorted_i8  = scratch_moe_mid_.slice(0, static_cast<uint64_t>(total_pairs) * D);
-    const DeviceView mid_bf16_tmp = scratch_moe_mid_.slice(half_mid, static_cast<uint64_t>(total_pairs) * I * sizeof(uint16_t));
-    const DeviceView mid_a8_out   = scratch_moe_mid_.slice(0, static_cast<uint64_t>(total_pairs) * I);
+    if (M <= 16u) {
+        // Ultra-low-latency (~2 us) PCIe Gen5 system-scope release/acquire signal/wait:
+        // Zero cross-device hipEvents, zero PCIe read-polling, 100% paired single-device HipGraph native!
+        const uint32_t slot = (ep2_sync_slot_++) & 63u;
+        kernels::launch_fitq_p2p_signal_slot(st, ep2_->flags_local.dev_ptr, slot);
 
-    kernels::launch_fitq_moe_group_prep(
-        st, moe.expert_ids.dev_ptr, counts_i32.dev_ptr, off_i32.dev_ptr,
-        tok_pair_pos.dev_ptr, sorted_src_pair.dev_ptr, M, E, Ktop);
+        // Launch GPU 0 shard [0..half_e) asynchronously on stream 0
+        run_moe_shard(st, fl,
+                      fitq_a8_, fitq_amax_, fitq_suma_,
+                      moe.expert_ids, moe.expert_wts,
+                      scratch_deq_, fitq_moe_meta_, scratch_moe_mid_, fitq_moe_ypair_,
+                      gpu0_out, /*out_is_f32=*/true, 0u, half_e);
 
-    kernels::launch_fitq_moe_gather_a8(
-        st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
-        moe.expert_wts.dev_ptr, sorted_src_pair.dev_ptr,
-        a_sorted_i8.dev_ptr, amax_sorted.dev_ptr, suma_sorted.dev_ptr, wts_sorted.dev_ptr,
-        total_pairs, Ktop, D);
+        // Launch GPU 1 shard [half_e..E) in parallel on stream 1 (spins locally on GPU 1 VRAM!)
+        (void)ep2_->device->set_current();
+        void* st1 = ep2_->device->compute_stream().native_handle();
+        const FitqLayerWeights& fl1 = ep2_->weights->fitq_layers()[layer_idx];
+        kernels::launch_fitq_p2p_wait_clear_slot(st1, ep2_->flags_local.dev_ptr, slot);
+        run_moe_shard(st1, fl1,
+                      fitq_a8_, fitq_amax_, fitq_suma_,
+                      moe.expert_ids, moe.expert_wts,
+                      ep2_->scratch_deq, ep2_->moe_meta, ep2_->moe_mid, ep2_->moe_ypair,
+                      fitq_ep2_recv_, /*out_is_f32=*/true, half_e, E);
+        kernels::launch_fitq_p2p_signal_slot(st1, fitq_ep2_flags_.dev_ptr, slot);
 
-    const void* b13_ptrs[kFitqNumCodeTypes]{};
-    const void* b2_ptrs[kFitqNumCodeTypes]{};
-    for (uint32_t ct = 0u; ct < kFitqNumCodeTypes; ++ct) {
-        b13_ptrs[ct] = fl.w13.bucket_eids[ct].dev_ptr;
-        b2_ptrs[ct]  = fl.w2.bucket_eids[ct].dev_ptr;
+        // Join GPU 1 on GPU 0 stream (spins locally on GPU 0 VRAM!) & exact FP32->BF16 reduce
+        (void)device_.set_current();
+        kernels::launch_fitq_p2p_wait_clear_slot(st, fitq_ep2_flags_.dev_ptr, slot);
+        kernels::launch_fitq_p2p_sum_f32_to_bf16(
+            st, fitq_ep2_partial_f32_.dev_ptr, fitq_ep2_recv_.dev_ptr,
+            moe.out_moe.dev_ptr, static_cast<uint64_t>(M) * D);
+        return;
     }
 
-    // Upper bound on rows per single expert = M (every token routes to 8 distinct experts).
-    kernels::launch_fitq_moe_w13_het_a8_wmma(
-        st,
-        a_sorted_i8.dev_ptr, amax_sorted.dev_ptr, suma_sorted.dev_ptr, wts_sorted.dev_ptr,
-        off_i32.dev_ptr,
-        fl.w13.slab.dev_ptr,
-        static_cast<const kernels::FitqExpertDesc*>(fl.w13.descs.dev_ptr),
-        fl.w13.bucket_counts, b13_ptrs,
-        fl.w13.s_row.dev_ptr, fl.w13.out_signs.dev_ptr,
-        fl.w2.sign_in.dev_ptr, fl.w2.rot_in,
-        mid_bf16_tmp.dev_ptr, mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
-        total_pairs, M, mp13);
+    // Prefill (M > 16): hipEvent + 28.54 GB/s hipMemcpyPeerAsync into GPU 1 local VRAM
+    (void)stream_.record_event(*ep2_->ev0_ready);
+    run_moe_shard(st, fl,
+                  fitq_a8_, fitq_amax_, fitq_suma_,
+                  moe.expert_ids, moe.expert_wts,
+                  scratch_deq_, fitq_moe_meta_, scratch_moe_mid_, fitq_moe_ypair_,
+                  moe.out_moe, /*out_is_f32=*/false, 0u, half_e);
 
-    kernels::launch_fitq_moe_w2_het_a8_wmma(
-        st,
-        mid_a8_out.dev_ptr, mid_amax.dev_ptr, mid_suma.dev_ptr,
-        off_i32.dev_ptr,
-        fl.w2.slab.dev_ptr,
-        static_cast<const kernels::FitqExpertDesc*>(fl.w2.descs.dev_ptr),
-        fl.w2.bucket_counts, b2_ptrs,
-        fl.w2.s_row.dev_ptr, fl.w2.out_signs.dev_ptr,
-        fitq_moe_ypair_.dev_ptr, M, mp2);
+    (void)ep2_->device->set_current();
+    HipStream& st1 = ep2_->device->compute_stream();
+    (void)st1.wait_event(*ep2_->ev0_ready);
+    const FitqLayerWeights& fl1 = ep2_->weights->fitq_layers()[layer_idx];
 
-    kernels::launch_fitq_moe_scatter_combine_bf16(
-        st, fitq_moe_ypair_.dev_ptr, tok_pair_pos.dev_ptr, moe.out_moe.dev_ptr, M, Ktop, D);
+    (void)st1.copy_peer_async(fitq_a8_, dev0, ep2_->a8, dev1, static_cast<uint64_t>(M) * D);
+    (void)st1.copy_peer_async(fitq_amax_, dev0, ep2_->amax, dev1, static_cast<uint64_t>(M) * sizeof(float));
+    (void)st1.copy_peer_async(fitq_suma_, dev0, ep2_->suma, dev1, static_cast<uint64_t>(M) * sizeof(int32_t));
+    (void)st1.copy_peer_async(moe.expert_ids, dev0, ep2_->expert_ids, dev1, static_cast<uint64_t>(total_pairs) * sizeof(int32_t));
+    (void)st1.copy_peer_async(moe.expert_wts, dev0, ep2_->expert_wts, dev1, static_cast<uint64_t>(total_pairs) * sizeof(float));
+
+    run_moe_shard(st1.native_handle(), fl1,
+                  ep2_->a8, ep2_->amax, ep2_->suma,
+                  ep2_->expert_ids, ep2_->expert_wts,
+                  ep2_->scratch_deq, ep2_->moe_meta, ep2_->moe_mid, ep2_->moe_ypair,
+                  ep2_->moe_out_bf16, /*out_is_f32=*/false, half_e, E);
+
+    (void)st1.copy_peer_async(ep2_->moe_out_bf16, dev1, fitq_ep2_recv_, dev0,
+                              static_cast<uint64_t>(M) * D * sizeof(uint16_t));
+    (void)st1.record_event(*ep2_->ev1_done);
+
+    (void)device_.set_current();
+    (void)stream_.wait_event(*ep2_->ev1_done);
+    kernels::launch_fitq_p2p_add_bf16_inplace(
+        st, moe.out_moe.dev_ptr, fitq_ep2_recv_.dev_ptr, static_cast<uint64_t>(M) * D);
 }
 
 void InklingGraph::dispatch_lm_head(const LmHeadFullDispatch& lm) {
@@ -1349,35 +1579,88 @@ void InklingGraph::dispatch_lm_head(const LmHeadFullDispatch& lm) {
     if (M == 0u) return;
 
     const FitqDenseMatrixView& u = weights_.fitq_globals().unembed;
+    const uint32_t V_full = (weights_.fitq_globals().unembed_full_rows > 0u)
+                                ? weights_.fitq_globals().unembed_full_rows
+                                : u.rows;
     void* st = stream_.native_handle();
     kernels::launch_fitq_rotate_quant_a8(
         st, lm.hidden.dev_ptr, u.sign_in.dev_ptr,
         fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
         M, u.cols, u.rot_in);
 
-    kernels::FitqDenseParams dp{};
-    dp.M          = M;
-    dp.N          = u.rows;
-    dp.K          = u.cols;
-    dp.rot_in     = u.rot_in;
-    dp.rot_out    = u.rot_out;
-    dp.unit       = u.unit;
-    dp.kind       = u.kind;
-    dp.code       = u.code;
-    dp.out_is_f32 = true;
-
     static const uint32_t kLmHeadWmmaMinM = fitq_env_u32("MAGNETO_FITQ_LMHEAD_WMMA_MIN_M", 8u);
-    if (M < kLmHeadWmmaMinM) {
-        kernels::launch_fitq_dense_a8_simt(
-            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
-            u.payload.dev_ptr, u.s_row.dev_ptr, u.out_signs.dev_ptr,
-            lm.out_logits.dev_ptr, dp);
-    } else {
-        kernels::launch_fitq_dense_a8_wmma(
-            st, fitq_a8_.dev_ptr, fitq_amax_.dev_ptr, fitq_suma_.dev_ptr,
-            u.payload.dev_ptr, u.s_row.dev_ptr, u.out_signs.dev_ptr,
-            lm.out_logits.dev_ptr, dp);
+    auto run_lm_slice = [&](void* cur_st,
+                            const FitqDenseMatrixView& us,
+                            const DeviceView& a8_v,
+                            const DeviceView& amax_v,
+                            const DeviceView& suma_v,
+                            void* out_f32_ptr,
+                            uint32_t out_stride) {
+        kernels::FitqDenseParams dp{};
+        dp.M          = M;
+        dp.N          = us.rows;
+        dp.K          = us.cols;
+        dp.rot_in     = us.rot_in;
+        dp.rot_out    = us.rot_out;
+        dp.unit       = us.unit;
+        dp.kind       = us.kind;
+        dp.code       = us.code;
+        dp.out_is_f32 = true;
+        dp.out_stride = out_stride;
+        if (M < kLmHeadWmmaMinM) {
+            kernels::launch_fitq_dense_a8_simt(
+                cur_st, a8_v.dev_ptr, amax_v.dev_ptr, suma_v.dev_ptr,
+                us.payload.dev_ptr, us.s_row.dev_ptr, us.out_signs.dev_ptr,
+                out_f32_ptr, dp);
+        } else {
+            kernels::launch_fitq_dense_a8_wmma(
+                cur_st, a8_v.dev_ptr, amax_v.dev_ptr, suma_v.dev_ptr,
+                us.payload.dev_ptr, us.s_row.dev_ptr, us.out_signs.dev_ptr,
+                out_f32_ptr, dp);
+        }
+    };
+
+    if (ep2_ == nullptr) {
+        run_lm_slice(st, u, fitq_a8_, fitq_amax_, fitq_suma_, lm.out_logits.dev_ptr, 0u);
+        return;
     }
+
+    // Vocab-Parallel EP=2 `lm_head`: GPU 0 computes [0..V0), GPU 1 computes [V0..V_full) directly into out_logits!
+    const FitqDenseMatrixView& u1 = ep2_->weights->fitq_globals().unembed;
+    float* out_peer_ptr = static_cast<float*>(lm.out_logits.dev_ptr) + u.rows;
+
+    if (M <= 16u) {
+        const uint32_t slot = (ep2_sync_slot_++) & 63u;
+        kernels::launch_fitq_p2p_signal_slot(st, ep2_->flags_local.dev_ptr, slot);
+        run_lm_slice(st, u, fitq_a8_, fitq_amax_, fitq_suma_, lm.out_logits.dev_ptr, V_full);
+
+        (void)ep2_->device->set_current();
+        void* st1 = ep2_->device->compute_stream().native_handle();
+        kernels::launch_fitq_p2p_wait_clear_slot(st1, ep2_->flags_local.dev_ptr, slot);
+        run_lm_slice(st1, u1, fitq_a8_, fitq_amax_, fitq_suma_, out_peer_ptr, V_full);
+        kernels::launch_fitq_p2p_signal_slot(st1, fitq_ep2_flags_.dev_ptr, slot);
+
+        (void)device_.set_current();
+        kernels::launch_fitq_p2p_wait_clear_slot(st, fitq_ep2_flags_.dev_ptr, slot);
+        return;
+    }
+
+    (void)stream_.record_event(*ep2_->ev0_ready);
+    run_lm_slice(st, u, fitq_a8_, fitq_amax_, fitq_suma_, lm.out_logits.dev_ptr, V_full);
+
+    (void)ep2_->device->set_current();
+    HipStream& st1 = ep2_->device->compute_stream();
+    (void)st1.wait_event(*ep2_->ev0_ready);
+    const int32_t dev0 = device_.caps().device_id;
+    const int32_t dev1 = ep2_->device->caps().device_id;
+    (void)st1.copy_peer_async(fitq_a8_, dev0, ep2_->a8, dev1, static_cast<uint64_t>(M) * u1.cols);
+    (void)st1.copy_peer_async(fitq_amax_, dev0, ep2_->amax, dev1, static_cast<uint64_t>(M) * sizeof(float));
+    (void)st1.copy_peer_async(fitq_suma_, dev0, ep2_->suma, dev1, static_cast<uint64_t>(M) * sizeof(int32_t));
+    run_lm_slice(st1.native_handle(), u1, ep2_->a8, ep2_->amax, ep2_->suma, out_peer_ptr, V_full);
+    (void)st1.record_event(*ep2_->ev1_done);
+
+    (void)device_.set_current();
+    (void)stream_.wait_event(*ep2_->ev1_done);
 }
 
 // ============================================================================
@@ -3306,7 +3589,7 @@ Status InklingGraph::run_decode_step(SequenceKVState& slot,
 
         const HipGraphExec* cached = graph_cache_->find(key);
         if (cached != nullptr && cached->valid()) {
-            st = stream_.launch_graph(*cached);
+            st = ep2_launch_graph(key, *cached);
             if (st.ok()) {
                 launched_graph = true;
                 if (out_trace) {
@@ -3323,7 +3606,7 @@ Status InklingGraph::run_decode_step(SequenceKVState& slot,
             }
         } else {
             // Capture 48-visit decode + head/sample reading fixed-address `d_step_params_`
-            Status cap_st = stream_.begin_capture();
+            Status cap_st = ep2_begin_capture();
             if (cap_st.ok()) {
                 cap_st = launch_forward_48_visits(slot,
                                                   nullptr,
@@ -3343,18 +3626,15 @@ Status InklingGraph::run_decode_step(SequenceKVState& slot,
                                            DeviceView{}, DeviceView{}, head_sp,
                                            use_hs, out_trace);
                 }
-                std::unique_ptr<HipGraphExec> exec;
-                Status end_st = stream_.end_capture(&exec);
-                if (cap_st.ok() && end_st.ok() && exec && exec->valid() && exec->node_count() > 0u) {
-                    const HipGraphExec* ins = graph_cache_->insert(key, std::move(exec));
-                    if (ins != nullptr) {
-                        st = stream_.launch_graph(*ins);
-                        if (st.ok()) {
-                            launched_graph = true;
-                            if (out_trace) {
-                                ++out_trace->hip_graph_captures;
-                                ++out_trace->hip_graph_replays;
-                            }
+                const HipGraphExec* ins = nullptr;
+                Status end_st = ep2_end_capture_insert(key, cap_st.ok(), &ins);
+                if (cap_st.ok() && end_st.ok() && ins != nullptr) {
+                    st = ep2_launch_graph(key, *ins);
+                    if (st.ok()) {
+                        launched_graph = true;
+                        if (out_trace) {
+                            ++out_trace->hip_graph_captures;
+                            ++out_trace->hip_graph_replays;
                         }
                     }
                 }
@@ -4683,7 +4963,7 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
 
         const HipGraphExec* cached = graph_cache_->find(key);
         if (cached != nullptr && cached->valid()) {
-            st = stream_.launch_graph(*cached);
+            st = ep2_launch_graph(key, *cached);
             if (st.ok()) {
                 launched_graph = true;
                 if (out_trace) {
@@ -4698,23 +4978,20 @@ Status InklingGraph::run_decode_batch(const std::vector<DecodeBatchItem>& items,
                 }
             }
         } else {
-            Status cap_st = stream_.begin_capture();
+            Status cap_st = ep2_begin_capture();
             if (cap_st.ok()) {
                 cap_st = emit_batched_decode_graph_body(
                     B, first_kv_dtype, bucket_max_pos, batch_exact_rows,
                     first_ignore_eos, use_batch_nvfp4_hs, out_trace);
-                std::unique_ptr<HipGraphExec> exec;
-                Status end_st = stream_.end_capture(&exec);
-                if (cap_st.ok() && end_st.ok() && exec && exec->valid() && exec->node_count() > 0u) {
-                    const HipGraphExec* ins = graph_cache_->insert(key, std::move(exec));
-                    if (ins != nullptr) {
-                        st = stream_.launch_graph(*ins);
-                        if (st.ok()) {
-                            launched_graph = true;
-                            if (out_trace) {
-                                ++out_trace->hip_graph_captures;
-                                ++out_trace->hip_graph_replays;
-                            }
+                const HipGraphExec* ins = nullptr;
+                Status end_st = ep2_end_capture_insert(key, cap_st.ok(), &ins);
+                if (cap_st.ok() && end_st.ok() && ins != nullptr) {
+                    st = ep2_launch_graph(key, *ins);
+                    if (st.ok()) {
+                        launched_graph = true;
+                        if (out_trace) {
+                            ++out_trace->hip_graph_captures;
+                            ++out_trace->hip_graph_replays;
                         }
                     }
                 }
@@ -4870,7 +5147,7 @@ Status InklingGraph::launch_linear_verify_step_gpu(SequenceKVState& slot,
 
         const HipGraphExec* cached = graph_cache_->find(key);
         if (cached != nullptr && cached->valid()) {
-            st = stream_.launch_graph(*cached);
+            st = ep2_launch_graph(key, *cached);
             if (st.ok()) {
                 launched_graph = true;
                 if (out_trace) {
@@ -4884,7 +5161,7 @@ Status InklingGraph::launch_linear_verify_step_gpu(SequenceKVState& slot,
                 }
             }
         } else {
-            Status cap_st = stream_.begin_capture();
+            Status cap_st = ep2_begin_capture();
             if (cap_st.ok()) {
                 cap_st = launch_forward_48_visits(slot,
                                                   nullptr,
@@ -4905,18 +5182,15 @@ Status InklingGraph::launch_linear_verify_step_gpu(SequenceKVState& slot,
                                            cand_ids_view, cand_probs_view, cand_stride,
                                            step_seed, /*has_seed_override=*/true);
                 }
-                std::unique_ptr<HipGraphExec> exec;
-                Status end_st = stream_.end_capture(&exec);
-                if (cap_st.ok() && end_st.ok() && exec && exec->valid() && exec->node_count() > 0u) {
-                    const HipGraphExec* ins = graph_cache_->insert(key, std::move(exec));
-                    if (ins != nullptr) {
-                        st = stream_.launch_graph(*ins);
-                        if (st.ok()) {
-                            launched_graph = true;
-                            if (out_trace) {
-                                ++out_trace->hip_graph_captures;
-                                ++out_trace->hip_graph_replays;
-                            }
+                const HipGraphExec* ins = nullptr;
+                Status end_st = ep2_end_capture_insert(key, cap_st.ok(), &ins);
+                if (cap_st.ok() && end_st.ok() && ins != nullptr) {
+                    st = ep2_launch_graph(key, *ins);
+                    if (st.ok()) {
+                        launched_graph = true;
+                        if (out_trace) {
+                            ++out_trace->hip_graph_captures;
+                            ++out_trace->hip_graph_replays;
                         }
                     }
                 }
@@ -5523,7 +5797,7 @@ Status InklingGraph::run_dflash_step(SequenceKVState& slot,
         const bool exact_topo_match = (rit != tree_graph_records_.end() && rit->second == rec);
         const HipGraphExec* cached = exact_topo_match ? graph_cache_->find(key) : nullptr;
         if (cached != nullptr && cached->valid()) {
-            st = stream_.launch_graph(*cached);
+            st = ep2_launch_graph(key, *cached);
             if (st.ok()) {
                 launched_tree_graph = true;
                 if (out_trace) {
@@ -5538,22 +5812,19 @@ Status InklingGraph::run_dflash_step(SequenceKVState& slot,
                 }
             }
         } else if (rit == tree_graph_records_.end() || exact_topo_match) {
-            Status cap_st = stream_.begin_capture();
+            Status cap_st = ep2_begin_capture();
             if (cap_st.ok()) {
                 cap_st = emit_tree_forward_and_sample(d_step_params_);
-                std::unique_ptr<HipGraphExec> exec;
-                Status end_st = stream_.end_capture(&exec);
-                if (cap_st.ok() && end_st.ok() && exec && exec->valid() && exec->node_count() > 0u) {
-                    const HipGraphExec* ins = graph_cache_->insert(key, std::move(exec));
-                    if (ins != nullptr) {
-                        tree_graph_records_[key] = rec;
-                        st = stream_.launch_graph(*ins);
-                        if (st.ok()) {
-                            launched_tree_graph = true;
-                            if (out_trace) {
-                                ++out_trace->hip_graph_captures;
-                                ++out_trace->hip_graph_replays;
-                            }
+                const HipGraphExec* ins = nullptr;
+                Status end_st = ep2_end_capture_insert(key, cap_st.ok(), &ins);
+                if (cap_st.ok() && end_st.ok() && ins != nullptr) {
+                    tree_graph_records_[key] = rec;
+                    st = ep2_launch_graph(key, *ins);
+                    if (st.ok()) {
+                        launched_tree_graph = true;
+                        if (out_trace) {
+                            ++out_trace->hip_graph_captures;
+                            ++out_trace->hip_graph_replays;
                         }
                     }
                 }
@@ -6607,7 +6878,7 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
 
         const HipGraphExec* cached = graph_cache_->find(key);
         if (cached != nullptr && cached->valid()) {
-            st = stream_.launch_graph(*cached);
+            st = ep2_launch_graph(key, *cached);
             if (st.ok()) {
                 launched_batch_graph = true;
                 if (out_trace) {
@@ -6617,21 +6888,18 @@ Status InklingGraph::run_dflash_batch(const std::vector<DFlashBatchItem>& items,
                 }
             }
         } else {
-            Status cap_st = stream_.begin_capture();
+            Status cap_st = ep2_begin_capture();
             if (cap_st.ok()) {
                 cap_st = emit_verify_batch_pass(/*use_dev_slots=*/true, bucket_max_pos);
-                std::unique_ptr<HipGraphExec> exec;
-                Status end_st = stream_.end_capture(&exec);
-                if (cap_st.ok() && end_st.ok() && exec && exec->valid() && exec->node_count() > 0u) {
-                    const HipGraphExec* ins = graph_cache_->insert(key, std::move(exec));
-                    if (ins != nullptr) {
-                        st = stream_.launch_graph(*ins);
-                        if (st.ok()) {
-                            launched_batch_graph = true;
-                            if (out_trace) {
-                                ++out_trace->hip_graph_captures;
-                                ++out_trace->hip_graph_replays;
-                            }
+                const HipGraphExec* ins = nullptr;
+                Status end_st = ep2_end_capture_insert(key, cap_st.ok(), &ins);
+                if (cap_st.ok() && end_st.ok() && ins != nullptr) {
+                    st = ep2_launch_graph(key, *ins);
+                    if (st.ok()) {
+                        launched_batch_graph = true;
+                        if (out_trace) {
+                            ++out_trace->hip_graph_captures;
+                            ++out_trace->hip_graph_replays;
                         }
                     }
                 }

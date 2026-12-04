@@ -312,6 +312,8 @@ struct EngineConfig {
     uint64_t    ssd_cache_max_bytes    = 64ULL * 1024 * 1024 * 1024; // 64 GiB default NVMe SSD cache cap
     uint64_t    ram_cache_max_bytes    = 8ULL * 1024 * 1024 * 1024;  // 8 GiB unpinned L1 RAM radix tier
     int32_t     device_id              = 0;      // Pinned R9700 card index (honors HIP_VISIBLE_DEVICES)
+    uint32_t    ep_size                = 1;      // 1 = single-card; 2 = dual-card PCIe P2P EP=2 MoE + Vocab-Parallel lm_head
+    int32_t     ep_peer_device_id      = -1;     // Peer GPU index for ep_size==2 (<0 => device_id + 1)
     uint32_t    pinned_staging_mb      = 512;    // Hard cap on hipHostMalloc pinned staging pool (MiB)
     uint32_t    kv_budget_mb           = 0;      // 0 = auto-size from free VRAM after weights + arena
     uint32_t    max_model_len          = 65536;

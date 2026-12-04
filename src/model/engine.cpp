@@ -208,6 +208,7 @@ public:
         std::unique_ptr<KVCacheManager>    kv_mgr;
         std::unique_ptr<KernelRegistry>    kernels;
         std::unique_ptr<DFlash2Drafter>    dflash;
+        std::unique_ptr<Ep2PeerContext>    ep2_peer;
         std::unique_ptr<Tokenizer>         tokenizer;
     };
 
@@ -230,6 +231,10 @@ public:
             *deps_.kv_mgr, *deps_.arena);
         Status st = graph_->init();
         if (!st.ok()) return st;
+
+        if (deps_.ep2_peer) {
+            graph_->attach_ep2_peer(deps_.ep2_peer.get());
+        }
 
         if (deps_.dflash && deps_.dflash->is_ready()) {
             st = graph_->attach_dflash(deps_.dflash.get());
@@ -1447,7 +1452,8 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
     Status st = HipDevice::create(cfg_eff.device_id, pinned_cap, &deps.device);
     if (!st.ok()) return st;
 
-    // 1. Stream `.dynamo` v1 weights into discrete VRAM (never mmap-resident in host RAM).
+    // 1. Stream weights into discrete VRAM (never mmap-resident in host RAM).
+    const bool wants_ep2 = (cfg_eff.ep_size >= 2u);
     WeightLoadOptions wopts{};
     wopts.require_exact_inkling2_dims = true;
     wopts.verify_xxh64_checksums      = false;
@@ -1456,8 +1462,54 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
     wopts.skip_unused_mtp             = cfg_eff.skip_unused_mtp && (cfg_eff.spec.mode != SpecMode::DSpark);
     wopts.unpack_ctrl_bf16            = cfg_eff.unpack_ctrl_bf16;
     wopts.staging_bytes               = 64ULL << 20;
+    if (wants_ep2) {
+        wopts.ep_rank  = 0u;
+        wopts.ep_world = 2u;
+    }
     st = DynamoWeightsVram::load(cfg_eff.model_path, deps.device.get(), wopts, &deps.weights);
     if (!st.ok()) return st;
+
+    if (wants_ep2 && !deps.weights->is_fitq()) {
+        return Status::Err(ErrorCode::Unsupported,
+                           "Engine::create: --ep 2 currently requires a FITQ model checkpoint");
+    }
+
+    // 1b. Optional Dual-R9700 PCIe Gen5 P2P EP=2 Peer Bootstrap (GPU 1 holds experts [64..127] + vocab [V0..V))
+    if (wants_ep2) {
+        const int32_t peer_dev_id = (cfg_eff.ep_peer_device_id >= 0)
+                                        ? cfg_eff.ep_peer_device_id
+                                        : (cfg_eff.device_id + 1);
+        auto peer = std::make_unique<Ep2PeerContext>();
+        st = HipDevice::create(peer_dev_id, std::min<uint64_t>(pinned_cap, 128ULL << 20), &peer->device);
+        if (!st.ok()) return st;
+
+        st = deps.device->enable_peer_access(peer_dev_id);
+        if (!st.ok()) return st;
+        st = peer->device->enable_peer_access(cfg_eff.device_id);
+        if (!st.ok()) return st;
+
+        WeightLoadOptions peer_wopts = wopts;
+        peer_wopts.ep_rank      = 1u;
+        peer_wopts.ep_world     = 2u;
+        peer_wopts.ep_peer_only = true;
+        st = DynamoWeightsVram::load(cfg_eff.model_path, peer->device.get(), peer_wopts, &peer->weights);
+        if (!st.ok()) return st;
+
+        st = deps.device->set_current();
+        if (!st.ok()) return st;
+        st = HipEvent::create(/*enable_timing=*/false, &peer->ev0_ready);
+        if (!st.ok()) return st;
+
+        st = peer->device->set_current();
+        if (!st.ok()) return st;
+        st = HipEvent::create(/*enable_timing=*/false, &peer->ev1_done);
+        if (!st.ok()) return st;
+
+        st = deps.device->set_current();
+        if (!st.ok()) return st;
+        peer->graph_cache = HipGraphCache::create();
+        deps.ep2_peer = std::move(peer);
+    }
 
     // 2. Resolve VRAM-aware max prefill chunk rows (4224 default; falls back to 2304 if < 4 GiB
     //    would remain for the full-attention KV page pool) and pre-allocate static `DeviceArena`.
@@ -1502,6 +1554,52 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
     st = DeviceArena::create(*deps.device, arena_bytes, &deps.arena);
     if (!st.ok()) return st;
 
+    // 2b. Allocate compact MoE scratch arena on EP=2 peer GPU 1 (~240 MiB at T=4224; zero KV/attn!).
+    if (deps.ep2_peer) {
+        const DynamoModelDims& md = deps.weights->config().dims;
+        const uint64_t T = eff_chunk_rows;
+        const uint64_t D = md.hidden_size;
+        const uint64_t I = md.intermediate_size;
+        const uint64_t Ktop = md.top_k_experts;
+        auto a256 = [](uint64_t b) { return (b + kDeviceArenaAlign - 1ULL) & ~(kDeviceArenaAlign - 1ULL); };
+        const uint64_t peer_arena_bytes =
+            a256(T * D) +
+            a256(T * sizeof(float)) +
+            a256(T * sizeof(int32_t)) +
+            a256(T * Ktop * sizeof(int32_t)) +
+            a256(T * Ktop * sizeof(float)) +
+            a256(4ULL << 20) +
+            a256(2ULL << 20) +
+            a256(2ULL * T * Ktop * I * sizeof(uint16_t)) +
+            a256(T * Ktop * D * sizeof(uint16_t)) +
+            a256(T * D * sizeof(uint16_t)) +
+            (4ULL << 20);
+        st = DeviceArena::create(*deps.ep2_peer->device, peer_arena_bytes, &deps.ep2_peer->arena);
+        if (!st.ok()) return st;
+        auto palloc = [&](uint64_t bytes, DeviceView* dv) {
+            return deps.ep2_peer->arena->alloc(bytes, kDeviceArenaAlign, dv);
+        };
+        if (!(st = palloc(T * D, &deps.ep2_peer->a8)).ok()) return st;
+        if (!(st = palloc(T * sizeof(float), &deps.ep2_peer->amax)).ok()) return st;
+        if (!(st = palloc(T * sizeof(int32_t), &deps.ep2_peer->suma)).ok()) return st;
+        if (!(st = palloc(T * Ktop * sizeof(int32_t), &deps.ep2_peer->expert_ids)).ok()) return st;
+        if (!(st = palloc(T * Ktop * sizeof(float), &deps.ep2_peer->expert_wts)).ok()) return st;
+        if (!(st = palloc(4ULL << 20, &deps.ep2_peer->scratch_deq)).ok()) return st;
+        if (!(st = palloc(2ULL << 20, &deps.ep2_peer->moe_meta)).ok()) return st;
+        if (!(st = palloc(2ULL * T * Ktop * I * sizeof(uint16_t), &deps.ep2_peer->moe_mid)).ok()) return st;
+        if (!(st = palloc(T * Ktop * D * sizeof(uint16_t), &deps.ep2_peer->moe_ypair)).ok()) return st;
+        if (!(st = palloc(T * D * sizeof(uint16_t), &deps.ep2_peer->moe_out_bf16)).ok()) return st;
+        if (!(st = palloc(256ULL, &deps.ep2_peer->flags_local)).ok()) return st;
+        st = deps.ep2_peer->device->set_current();
+        if (!st.ok()) return st;
+        st = deps.ep2_peer->device->compute_stream().memset_async(deps.ep2_peer->flags_local, 0u, 256ULL);
+        if (!st.ok()) return st;
+        st = deps.ep2_peer->device->compute_stream().synchronize();
+        if (!st.ok()) return st;
+        st = deps.device->set_current();
+        if (!st.ok()) return st;
+    }
+
     // 3. Initialize HIP KernelRegistry (sizing AttnDispatcher for `eff_chunk_rows`) BEFORE KV auto-sizing.
     st = create_kernel_registry(*deps.device, eff_chunk_rows, &deps.kernels);
     if (!st.ok()) return st;
@@ -1519,7 +1617,9 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
             if (deps.weights->is_fitq()) {
                 QuantWeightView fp8_head{};
                 Status hst = deps.weights->build_fitq_dflash_fp8_head(
-                    *deps.device, deps.device->compute_stream(), &fp8_head);
+                    *deps.device, deps.device->compute_stream(), &fp8_head,
+                    deps.ep2_peer ? deps.ep2_peer->weights.get() : nullptr,
+                    deps.ep2_peer ? deps.ep2_peer->device.get() : nullptr);
                 if (!hst.ok()) {
                     if (require_dflash) return hst;
                 } else {
